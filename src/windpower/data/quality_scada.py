@@ -8,11 +8,11 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import numpy as np
 
-STEP = timedelta(minutes=10)
+from windpower.data.scada_grid import STEP, STEP_MINUTES
 
 # 已核实的哨兵/占位值：进风口温度1/2 只有 0 与 847 两种取值，847 非物理温度。
 SENTINEL_TEMP_847 = 847.0
@@ -25,7 +25,7 @@ RULES = {
     'yaw_position_canonical_abs_deg': 360.0, # 超出 ±360° 为累计角度/编码异常，原值保留
     'ambient_temp_physical_c': (-40.0, 50.0),
     'wind_speed_physical_ms': (0.0, 60.0),
-    'state_step_h': 1.0 / 6.0,               # 单条记录覆盖一个 10 分钟区间
+    'state_step_h': STEP_MINUTES / 60.0,               # 单条记录覆盖一个 10 分钟区间
 }
 
 # 第一轮特征排除的列类别（原因随 quality_report 公开）。
@@ -125,7 +125,7 @@ def row_flags(values: dict, prev_time: datetime | None, observed_at: datetime) -
         # 长状态时长可能汇总了缺失时段，须对照时间缺口，不单独判错。
         flags['state_duration_exceeds_step'] = max(long_states.values())
     if prev_time is not None and (observed_at - prev_time) != STEP:
-        flags['after_time_gap'] = int((observed_at - prev_time).total_seconds() // 600)
+        flags['after_time_gap'] = (observed_at - prev_time) // STEP
     return flags
 
 
@@ -135,8 +135,8 @@ def time_axis_report(times: list[datetime]) -> dict:
     if n == 0:
         raise ValueError('No rows')
     deltas = [(b - a).total_seconds() / 60.0 for a, b in zip(times, times[1:])]
-    expected = int((times[-1] - times[0]).total_seconds() // 600) + 1
-    gap_events = [(times[i], times[i + 1], d) for i, d in enumerate(deltas) if d != 10.0]
+    expected = (times[-1] - times[0]) // STEP + 1
+    gap_events = [(times[i], times[i + 1], d) for i, d in enumerate(deltas) if d != STEP_MINUTES]
     return {
         'start': str(times[0]), 'end': str(times[-1]),
         'rows': n,

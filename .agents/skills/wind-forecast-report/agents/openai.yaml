@@ -1,0 +1,4 @@
+interface:
+  display_name: "风电功率预测项目汇报"
+  short_description: "用清华紫与三栏导航制作风电项目汇报，附逐页讲稿和备用问答"
+  default_prompt: "用 $wind-forecast-report 整理本次风电功率预测汇报 PPT。"

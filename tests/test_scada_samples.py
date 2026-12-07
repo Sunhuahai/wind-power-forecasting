@@ -135,3 +135,13 @@ def test_time_semantics_not_silently_converted(config):
     samples, _ = _build(config)
     assert samples['issue_at'].dtype == pl.Datetime('us')
     assert samples.schema['valid_at'] == pl.Datetime('us')
+
+
+def test_native_grid_and_registered_dataset_agree_with_frozen_experiment():
+    from windpower.data.scada_f01 import EXPECTED_SHA256
+    from windpower.data.scada_grid import STEP_MINUTES
+
+    cfg = json.loads(Path('configs/f01_experiment.json').read_text())
+    overlay = json.loads(Path('configs/f01_data_semantics.json').read_text())
+    assert cfg['dataset']['file_sha256'] == EXPECTED_SHA256 == overlay['dataset_sha256']
+    assert cfg['lead_minutes'] == [STEP_MINUTES * k for k in range(1, cfg['leads_steps'] + 1)]

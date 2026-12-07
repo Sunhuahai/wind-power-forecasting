@@ -1,3 +1,4 @@
+import hashlib
 import json
 from unittest.mock import MagicMock
 
@@ -41,6 +42,8 @@ def test_baseline_and_validation_cli_only_load_registered_pretest_rows(tmp_path,
     @event.listens_for(db, 'before_cursor_execute')
     def capture_read(conn, cursor, statement, parameters, context, executemany):
         reads.append((statement, parameters))
+        # 查询边界已选定，随后构样/切分必须沿用同一份配置快照。
+        config_path.unlink()
 
     runner = CliRunner()
     out_dir = tmp_path / 'artifacts' / 'f01-validation'
@@ -49,6 +52,11 @@ def test_baseline_and_validation_cli_only_load_registered_pretest_rows(tmp_path,
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)['gate']['status'] == 'fail'
     summary = json.loads((out_dir / 'summary.json').read_text())
+    manifest = json.loads((out_dir / 'run_manifest.json').read_text())
+    assert manifest['config_sha256'] == hashlib.sha256(json.dumps(config).encode()).hexdigest()
+    assert manifest['code_commit'] == summary['code_commit']
+    assert manifest['command'] == ['windpower', 'baseline-f01', '--turbine-id', '1',
+                                   '--out-dir', 'artifacts/f01-validation']
     cutoff = T0 + 576 * STEP
     assert summary['coverage']['observed_before'] == config['splits']['validation'][1]
     assert summary['coverage']['splits']['validation']['target_max'] == str(cutoff - STEP)
@@ -57,6 +65,7 @@ def test_baseline_and_validation_cli_only_load_registered_pretest_rows(tmp_path,
     assert summary['test_set']['rows'] is None
     before = {p: p.read_bytes() for p in out_dir.rglob('*') if p.is_file()}
 
+    config_path.write_text(json.dumps(config))
     replay = runner.invoke(app, ['final-test-f01', '--split', 'validation', *output_option])
     assert replay.exit_code == 0, replay.output
     assert json.loads(replay.stdout) == {

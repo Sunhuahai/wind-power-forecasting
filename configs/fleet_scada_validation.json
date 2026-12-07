@@ -1,0 +1,16 @@
+{
+  "task": "FLEET_NATIVE_10M_POWER_ONLY_VALIDATION_V1",
+  "archive_sha256": "8cd0b6f5736aefddf9b9fb5a2759bffa61f32c922cb9075a1dcc78c2badcd2e2",
+  "partition": "24年12月-25年12月",
+  "turbines": ["F01", "F02", "F05", "F06", "F08", "F11", "F12", "F13", "F14", "F15"],
+  "train_start": "2024-12-12T00:00:00",
+  "validation_start": "2025-07-01T00:00:00",
+  "validation_end": "2025-12-11T00:00:00",
+  "lag_steps": [1, 2, 3, 6, 12, 36, 72, 144],
+  "lead_steps": 24,
+  "ridge_alpha": 100.0,
+  "visibility": "Source wall-clock grid; at issue T the last admissible value is T-10 minutes. No arrival timestamps are provided.",
+  "comparison": "Persistence versus a separate fixed standardized multi-output Ridge per turbine, on the same complete 24-hour history and 24-target issue windows.",
+  "data_roles": "Only the selected archive partition is opened for modelling. No power value outside the stated train and validation window is parsed or used. Forecasts crossing the train/validation boundary are excluded.",
+  "policy_scope": "Turbine net active power in kW, including negatives. No official site score."
+}

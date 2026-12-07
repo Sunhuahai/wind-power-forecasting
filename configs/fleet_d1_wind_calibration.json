@@ -1,0 +1,10 @@
+{
+  "experiment": "FLEET_D1_WIND_CALIBRATION_V1",
+  "reference_protocol": "configs/fleet_d1_accuracy80.json",
+  "quantiles": [0.15, 0.50, 0.85],
+  "scenario_weights": [0.25, 0.50, 0.25],
+  "wind_tree": {"n_estimators": 150, "learning_rate": 0.05, "num_leaves": 15, "min_child_samples": 30, "reg_lambda": 10, "random_state": 20261203, "n_jobs": 1, "verbosity": -1},
+  "evaluation": "Fit the wind calibrator on training-period observed hourly nacelle wind. Use only calibrated forecast wind for validation. Fit the power response independently on historical observed winds and prior issue state. Compare center and policy-weighted scenario integration. Include their equal mixes with the previous state curve/tree development winner.",
+  "diagnostic": "Check wind timing shifts from −8 through +8 h on training data only, without changing any timestamps. Separately report hourly wind forecast error against measured validation wind.",
+  "holdout": "No new test or scoring on any previously opened holdout."
+}

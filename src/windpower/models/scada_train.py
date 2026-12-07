@@ -14,7 +14,7 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from windpower.features.scada_samples import FEATURE_COLUMNS
+from windpower.features.scada_matrix import FEATURE_COLUMNS
 
 
 class Persistence:

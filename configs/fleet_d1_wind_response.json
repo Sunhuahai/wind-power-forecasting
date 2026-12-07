@@ -1,0 +1,19 @@
+{
+  "experiment": "FLEET_D1_WIND_RESPONSE_V1",
+  "base_protocol": "configs/fleet_scada_validation.json",
+  "curve_protocol": "configs/fleet_day_ahead_curve.json",
+  "fit_end_exclusive": "2025-06-30T00:00:00",
+  "baseline": {"model": "curve", "exponent": 2, "weather": "delivered"},
+  "candidate_order": ["wind_blend_25", "wind_blend_50", "context_curve", "context_blend_25", "context_blend_50", "context_tree", "context_tree_blend"],
+  "wind_ramp": {"lower_quantile": 0.60, "upper_quantile": 0.85},
+  "blend": "Mix toward the corresponding ordinary-error curve by at most 25% or 50% above the wind ramp. The tree blend is an equal mixture of the context tree and the frozen curve. Extra wind columns are averaged over the ten export rows at each hour.",
+  "weather_columns": ["wind_speed_10m", "wind_gusts_10m"],
+  "recent_power": {"hour": 8, "last_source_minute": 30, "lookback_steps": 36, "minimum_observations": 18},
+  "context": "Use forecast near-surface shear, gust excess, within-day forecast wind tendency and the median fleet output in the six hours ending at D-1 08:30. Missing extra wind components contribute zero contrast; missing recent power is filled by the training median. All transforms fit on training only. The original 48-hour input and coverage define eligibility.",
+  "tree": {"n_estimators": 180, "learning_rate": 0.05, "num_leaves": 15, "min_child_samples": 144, "reg_lambda": 10, "random_state": 20261203, "n_jobs": 1, "verbosity": -1},
+  "selection": "Compare all fixed candidates on the existing 2025 validation window, on exactly the same native labels and complete days as the frozen curve. Only candidates passing all gates are eligible. Choose highest unrounded mean daily policy proxy, tie-break by lower RMSE, then candidate order. Report two earlier chronological training-only folds for context and the outer validation for selection.",
+  "gates": {"minimum_daily_accuracy_gain": 0.0, "minimum_change_in_passing_days": 0, "minimum_middle_mae_gain_mw": 0.10, "maximum_low_mae_increase_mw": 0.10, "maximum_rmse_ci_upper_mw": -0.0002},
+  "statistics": "Use the curve protocol's paired 7-day circular block bootstrap. The gate applies to candidate minus baseline RMSE. Validation is reused for selection and intervals there are descriptive, with independent confirmation on holdout.",
+  "holdout": {"partition": "25年12月-", "context_start": "2025-12-11T00:00:00", "start": "2025-12-13T00:00:00", "end_exclusive": "2026-10-19T00:00:00", "rule": "Read holdout power and weather values only after a validation gate passes. Freeze the chosen method, model fit, weather, and training capacity. Evaluate chosen method and baseline once on common points; do not tune or replace the choice using these scores."},
+  "policy_scope": "10-minute ten-turbine sum, research proxy; report raw MAE, RMSE, bias, passing days, complete coverage and bands. Larger actual-output bands are diagnostic only. Delivered-weather issue and field receipt remain unverified."
+}

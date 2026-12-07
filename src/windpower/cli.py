@@ -144,7 +144,7 @@ def evaluate_guangxi(
     rule_version: str = typer.Option('GX_WIND_PUBLIC_2025',
                                      help='正式公开版或单列草案版'),
     as_of: str | None = typer.Option(None, help='评价可见截止时间（带时区 ISO 8601）'),
-    save: bool = typer.Option(False, help='显式追加保存研究评价记录'),
+    save: Annotated[bool, typer.Option(help='显式追加保存研究评价记录')] = False,
 ):
     """真实 15 分钟 MW 数据的广西政策回放；缺报或豁免口径不明时不给正式分。"""
     from datetime import date
@@ -159,8 +159,36 @@ def evaluate_guangxi(
     )
     emit(result)
 
+@app.command('gx-assessment-component')
+def gx_assessment_component(item: str, recognized_percent: str, capacity_mw: str):
+    """按正式版折算一个已认定百分数的封顶前电量，百分数输入如 58.4。"""
+    from decimal import Decimal, InvalidOperation
+    from windpower.evaluation.guangxi_assessment import assessment_component
+
+    try:
+        result = assessment_component(item, Decimal(recognized_percent), Decimal(capacity_mw))
+    except (InvalidOperation, ValueError) as exc:
+        raise typer.BadParameter(f'无效的考核项目、百分数或容量：{exc}') from exc
+    emit(result)
+
+
+@app.command('fit-guangxi-blend')
+def fit_guangxi_blend(panel: Path, validation_start: str, validation_end: str,
+                      product: str, rule_version: str = 'GX_WIND_PUBLIC_2025'):
+    """在指定场站的完整验证窗选择融合权重；结束日期不含。"""
+    from datetime import date
+    from hashlib import sha256
+    from windpower.models.guangxi_blend import select_blend
+
+    payload = panel.read_bytes()
+    result = select_blend(json.loads(payload), date.fromisoformat(validation_start),
+                          date.fromisoformat(validation_end), product, rule_version)
+    result['panel_sha256'] = sha256(payload).hexdigest()
+    emit(result)
+
+
 @contextmanager
-def _f01_errors():
+def _data_errors():
     try:
         yield
     except (FileNotFoundError, ValueError) as exc:
@@ -168,11 +196,28 @@ def _f01_errors():
         raise typer.Exit(1) from exc
 
 
+@app.command('audit-nwp')
+def audit_nwp(
+    csv_file: Path,
+    source: str = typer.Option(..., help='单个场站交付文件中的 NWP 来源'),
+    start: str = typer.Option(..., help='首个北京时间目标日 YYYY-MM-DD'),
+    end: str = typer.Option(..., help='截止目标日 YYYY-MM-DD，不含该日'),
+    cutoff: str = typer.Option(..., help='目标日前一日的北京时间截止钟点 HH:MM'),
+):
+    """只读核对逐小时天气预报在日前业务截止前的可用覆盖。"""
+    from datetime import date, time
+    from windpower.data.nwp_delivery import audit_day_ahead
+
+    with _data_errors():
+        emit(audit_day_ahead(csv_file, source=source, start=date.fromisoformat(start),
+                             end=date.fromisoformat(end), cutoff_local=time.fromisoformat(cutoff)))
+
+
 @app.command('audit-f01')
 def audit_f01(out_dir: F01OutputDir = F01_OUTPUT_DIR):
     """只读审计 F01 十分钟 CSV：编码、时间网格、54 列画像与规则命中。"""
     from windpower.data.scada_f01 import audit, write_quality_report
-    with _f01_errors():
+    with _data_errors():
         report = audit()
         output = write_quality_report(report, out_dir)
     emit({**{k: report[k] for k in ('file', 'identity', 'time_axis', 'label_candidate',
@@ -183,7 +228,7 @@ def audit_f01(out_dir: F01OutputDir = F01_OUTPUT_DIR):
 def import_f01(out_dir: F01OutputDir = F01_OUTPUT_DIR):
     """审计并版本化入库 F01 SCADA；重复导入幂等，不产生重复记录。"""
     from windpower.data.scada_f01 import ingest
-    with _f01_errors():
+    with _data_errors():
         report = ingest(out_dir=out_dir)
     emit({k: report[k] for k in ('file', 'time_axis', 'row_flag_hits', 'database')})
 
@@ -192,7 +237,7 @@ def baseline_f01(turbine_id: int = typer.Option(1, help='风机 ID'),
                  *, out_dir: F01OutputDir = F01_OUTPUT_DIR):
     """F01 原生 10 分钟基线：样本 -> 训练 -> 验证评价 -> 统一报告（测试集保持关闭）。"""
     from windpower.models.scada_baseline import run_baseline
-    with _f01_errors():
+    with _data_errors():
         emit(run_baseline(turbine_id=turbine_id, out_dir=out_dir))
 
 @app.command('final-test-f01')
@@ -201,7 +246,7 @@ def final_test_f01(turbine_id: int = typer.Option(1, help='风机 ID'),
                    *, out_dir: F01OutputDir = F01_OUTPUT_DIR):
     """加载保存的模型做只读验证回放，或检查一次性评分状态。"""
     from windpower.models.scada_baseline import run_final_test
-    with _f01_errors():
+    with _data_errors():
         summary = run_final_test(turbine_id=turbine_id, out_dir=out_dir,
                                  split_name=split, write=(split == 'test'))
     if split == 'test':

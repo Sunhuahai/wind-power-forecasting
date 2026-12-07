@@ -1,0 +1,14 @@
+{
+  "experiment": "FLEET_D1_WEATHER_SOURCES_V1",
+  "scada_protocol": "configs/fleet_scada_validation.json",
+  "curve_protocol": "configs/fleet_day_ahead_curve.json",
+  "gfs_snapshot": "1FHQ2G46NVB9HG3TYFJ0",
+  "start": "2023-12-11",
+  "fit_end_exclusive": "2025-06-30",
+  "development_start": "2025-07-01",
+  "development_end_exclusive": "2025-12-11",
+  "late_start": "2025-12-13",
+  "end_exclusive": "2026-10-20",
+  "comparison": "For each turbine fit the weighted 18Z curve, add the 12Z cycle, add the IFS winds, then add delivered winds. Each fit uses the same observations, this turbine's 48h lag, and the same training weights. Score all versions only where target and all inputs are present. Report each turbine and ten-turbine equal means; do not use the later period to pick inputs or tune parameters.",
+  "interpretation": "Public GFS archive times are checked against the prior-day 08:45 cutoff. IFS fixed runs and delivered weather enter the research comparison with their historical receipt unverified. A previous aggregate forecast study has used parts of the later period."
+}

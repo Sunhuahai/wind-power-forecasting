@@ -1,0 +1,9 @@
+{
+  "experiment": "FLEET_D1_IFS_HRES_V1",
+  "reference": "configs/fleet_d1_accuracy80.json",
+  "weather_model": "Open-Meteo ECMWF IFS HRES (ecmwf_ifs), 9 km per provider; 2025 runs described as IFS Cycle 49R1 hindcasts",
+  "location": "Private verified fleet centroid rounded to 0.05 degrees locally, nearest cell, elevation correction disabled. No original site coordinates are requested or printed.",
+  "run": "D-2 12 UTC, f028-f051. Use hourly native 100m and 10m wind speed and direction in m/s and degrees. Retain exact init, valid time, response SHA-256 and readback. Public availability and field receipt at the historical deadline are not verified here.",
+  "comparison": "Same fixed training/validation window; baseline is previous aggregate state curve/tree. Fit IFS-only curve using the same weather/context structure, add IFS as a second source to learned curve and tree, and compare an equal mix of the latter predictions plus an equal mix with the previous best. Do not retime data or access holdout.",
+  "target": 0.80
+}

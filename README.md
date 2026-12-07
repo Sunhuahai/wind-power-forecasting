@@ -1,8 +1,31 @@
 # 风电功率预测
 
-当前主线使用 F01 单台风机的 10 分钟 SCADA，完成原始数据审计、版本化入库、短期滚动预测和验证评价。GEFCom2014 公开数据实验已归档，历史 CLI 命令仍可用。[GEFCom2014 归档](docs/归档/gefcom2014/README.md)
+[周进展](周进展/README.md) · [文档索引](docs/README.md)
+
+当前主线是逐台风机的日前功率预测。模型从开发库读取 NOAA GFS 18Z 预报和对应机组的历史 SCADA，输出该机组次日每十分钟的网侧有功功率。十台风机分别拟合，使用最长可用训练时段，验证和测试各半年。[十机研究记录](docs/研究记录/fleet-scada-delivery-and-baseline.md) · [文档索引](docs/README.md)
 
 ## 快速开始
+
+### 十机日前预测研究
+
+在项目根目录运行。该实验从本机开发库查询十机三段实测和全时段 GFS 18Z 快照。
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python -m scripts.run_fleet_d1_gfs_turbines
+```
+
+训练使用 2023-12-11 至 2025-10-18 的资料，首个可能的训练目标是 2023-12-13。验证为 2025-10-20 至 2026-04-19，测试为 2026-04-20 至 2026-10-19。报告比较加权曲线、等效物理曲线和固定参数的 LightGBM，包含逐台误差、配对样本数，以及按广西日前公式计算的逐台和十机求和研究准确率。[逐台实验配置](configs/fleet_d1_gfs_turbines.json)
+
+可指定验证或测试日期，导出每台当天 144 个按时间排列的预测位置。CSV 单位为 kW，空值对应缺失输入。
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python -m scripts.run_fleet_d1_gfs_turbines \
+  --target-day 2025-10-21 > turbine-forecast.csv
+```
+
+默认导出加权曲线结果，也可指定 `--model physics_curve` 或 `--model lightgbm`。[十机研究记录](docs/研究记录/fleet-scada-delivery-and-baseline.md)
+
+### F01 单机基线
 
 在项目根目录运行，需要 Python 3.13 和 `uv`。审计直接读取私有 CSV。入库和基线需要已迁移的 PostgreSQL 18.6 开发库。
 
@@ -49,5 +72,5 @@ uv run pytest -q
 | [scripts/README.md](scripts/README.md) | 实验、报告和仪表盘脚本 |
 | [docs/README.md](docs/README.md) | 文档索引 |
 
-- F01 实测与设计见 [数据审计](docs/研究记录/f01-data-audit.md)、[首轮基线](docs/研究记录/f01-baseline-first-round.md)和[真实数据架构](docs/周进展/2026-W47（11-16～11-22）/03_真实数据项目架构总览.md)。
-- 广西现场部署采用 PostgreSQL + TimescaleDB，按历史发布和接收时间回放。正式评分需要 15 分钟场站参考功率、装机容量、历史预测发布及豁免等数据。F01 单机评价中的 `GX_policy_accuracy` 为 `null`。[广西生产库与数据契约](docs/部署与工程/guangxi-operational-storage.md)
+- F01 实测与设计见 [数据审计](docs/研究记录/f01-data-audit.md)、[首轮基线](docs/研究记录/f01-baseline-first-round.md)和[真实数据架构](周进展/2026-W47（11-16～11-22）/03_真实数据项目架构总览.md)。
+- 公开小时级实验见 [GEFCom2014 归档](docs/归档/gefcom2014/README.md)。

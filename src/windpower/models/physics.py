@@ -26,13 +26,15 @@ class PhysicsCurve:
         return asdict(self)
 
     @classmethod
-    def fit(cls, speed, actual, settings):
+    def fit(cls, speed, actual, settings, *, allow_negative_labels=False):
         """Training arrays only. Bounded grid, analytical LS plateau, deterministic ties."""
         speed, actual = np.asarray(speed, float), np.asarray(actual, float)
         if speed.ndim != 1 or speed.shape != actual.shape or not len(speed):
             raise ValueError('Need equally sized nonempty one-dimensional arrays')
-        if not np.isfinite(actual).all() or (actual < 0).any() or (actual > 1).any():
-            raise ValueError('Training labels must be finite normalized power')
+        if not np.isfinite(actual).all() or (actual > 1).any():
+            raise ValueError('Training labels must be finite power scaled by a positive upper bound')
+        if not allow_negative_labels and (actual < 0).any():
+            raise ValueError('Training labels must be nonnegative unless signed net power is enabled')
         step = settings['grid_step']
         if step <= 0 or not 0 <= settings['plateau_min'] <= settings['plateau_max'] <= 1:
             raise ValueError('Invalid grid or plateau bounds')

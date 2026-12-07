@@ -1,0 +1,16 @@
+{
+  "experiment": "FLEET_D1_GFS_PER_TURBINE_V3",
+  "scada_protocol": "configs/fleet_scada_validation.json",
+  "curve_protocol": "configs/fleet_day_ahead_curve.json",
+  "physics_protocol": "configs/physics-experiment.json",
+  "tree_protocol": "configs/fleet_d1_wind_response.json",
+  "gfs_snapshot": "1FHQ2G46NVB9HG3TYFJ0",
+  "gfs_cycle_utc": 18,
+  "data_start": "2023-12-11",
+  "fit_end_exclusive": "2025-10-19",
+  "validation_start": "2025-10-20",
+  "test_start": "2026-04-20",
+  "test_end_exclusive": "2026-10-20",
+  "comparison": "Fit each turbine separately. Compare its GFS weighted spline, a LightGBM model with the same six underlying wind, time and 48-hour-power features and the same training weights, and an effective physical cubic curve that uses GFS speed only. Reuse the registered tree hyperparameters without tuning. All fits use the same training targets per turbine. The physical parameters use training MSE, training maximum power as scale, and preserve signed observed net power in the objective. Physical predictions represent nonnegative generation.",
+  "evaluation": "Use common paired 10-minute samples within each turbine and score separately on the two consecutive six-month windows. Fit once before both windows. Report per-turbine metrics and ten-turbine equal means, including GX_WIND_PUBLIC_2025 daily accuracy proxies on complete common days for each turbine and the sum of the individual forecasts. Capacity proxies use only training observations. The later period overlaps previous research. No official site score."
+}

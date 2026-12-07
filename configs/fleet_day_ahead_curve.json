@@ -1,0 +1,19 @@
+{
+  "experiment": "GX_FLEET_D1_WIND_CURVE_V1",
+  "base_protocol": "configs/fleet_scada_validation.json",
+  "inner_windows": [
+    ["2025-04-01", "2025-05-16"],
+    ["2025-05-16", "2025-06-30"]
+  ],
+  "fit_gap_days": 1,
+  "curve_quantile_knots": 6,
+  "curve_degree": 2,
+  "ridge_alpha": 1.0,
+  "inverse_denominator_exponents": [0, 1, 2],
+  "features": "Shared target-hour 100m wind speed (quadratic spline), speed times sin/cos(direction), native ten-turbine sum 48h earlier, daily sin/cos. No target power or run-time clipping.",
+  "fit": "Expanding training before D-1 00:00 for each first evaluation day D. Fit all transforms on eligible training rows. Weight squared errors by inverse powers of max(training target power, 0.2 times the maximum simultaneous training power), normalize weights to mean one.",
+  "selection": "Across both inner windows maximize equal-day mean GX_WIND_PUBLIC_2025 D+1 proxy accuracy on common complete days. On a tie take the smaller exponent. Freeze before evaluating July to December.",
+  "comparison": "Same evaluation grid as registered forecast diagnostic. Compare the frozen curve, its unweighted ablation, original per-turbine forecast Ridge, and that Ridge refitted with the same D-1 cutoff as the curve.",
+  "advance": "Keep as a research candidate only if both mean daily proxy accuracy and passing-day count strictly exceed both Ridge comparators on the same complete days. Always disclose raw MAE, RMSE and bias. No test opening.",
+  "uncertainty": {"calendar_block_days": 7, "replicates": 2000, "seed": 20261203}
+}

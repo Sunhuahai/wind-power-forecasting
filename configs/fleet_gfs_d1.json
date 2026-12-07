@@ -1,0 +1,15 @@
+{
+  "experiment": "FLEET_D1_PUBLIC_GFS_V1",
+  "base_protocol": "configs/fleet_scada_validation.json",
+  "curve_protocol": "configs/fleet_day_ahead_curve.json",
+  "source": "NOAA NCEP GFS 0.25-degree pgrb2, 100 m U and V, via dynamical.org v0.2.7",
+  "timezone_assumption": "Interpret existing source wall time as Asia/Shanghai, conditional on the delivery's still unconfirmed clock semantics. Keep raw timestamps unchanged.",
+  "weather_window": "All native hourly targets of every date in the signed SCADA train and validation windows. Take D-2 12 UTC fixed run, forecast hours 28 through 51.",
+  "spatial_rule": "Confirm ten workbook and weather-export coordinates agree to 1e-5 degrees and map to the same nearest 0.25 degree grid cell. Use this single cell; preserve original coordinates privately.",
+  "availability_rule": "Require the matching original NOAA GRIB object and its S3 LastModified at or before the previous day 08:45+08:00. Store that timestamp and ETag separately from ingestion time; they are public archive evidence, not field receipt.",
+  "fit_end_exclusive": "2025-06-30T00:00:00",
+  "comparison": "Fit the same fixed per-turbine Ridge on identical finite training rows: history only, history plus delivered weather, history plus public GFS. Sum all ten model outputs. Also compare the pre-existing fixed p=2 weighted fleet curve between the two weather sources with common training rows. Use common native validation points and complete days, no candidate selection.",
+  "curve_exponent": 2,
+  "paired_uncertainty": "Use the existing 7-day calendar-block bootstrap settings of the curve protocol. Estimate GFS minus delivered RMSE and MAE for each model family, and GFS minus history for Ridge.",
+  "report": "MAE, RMSE and Bias on all common points. D+1 GX_WIND_PUBLIC_2025 research proxy and passing count on complete 144-point local days, plus missing points, lead times and power bands. No new test scores or formal site scores."
+}

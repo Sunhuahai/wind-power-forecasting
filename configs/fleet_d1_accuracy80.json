@@ -1,0 +1,16 @@
+{
+  "experiment": "FLEET_D1_ACCURACY80_V1",
+  "target_mean_daily_proxy_accuracy": 0.80,
+  "reference_protocol": "configs/fleet_d1_wind_response.json",
+  "public_gfs_snapshot": "MGG576ER6XPH8ZNDZ6CG",
+  "data_boundary": "Reuse the 2024-12-12 to 2025-06-30 exclusive training fit and the 2025-07-01 to 2025-12-11 exclusive development validation. The previously scored later holdout and other source partitions remain sealed.",
+  "availability": "All SCADA summaries end at or before D-1 08:30 source time. Target-day weather is the delivered forecast under the existing availability assumption and, where available, the NOAA archive-selected GFS fixed cycle. No target-day SCADA input in candidate models.",
+  "state_windows": [36, 144, 288],
+  "weather_columns": ["wind_speed_10m", "wind_gusts_10m", "temperature_2m", "relative_humidity_2m", "surface_pressure", "cloud_cover", "boundary_layer_height"],
+  "daily_irls_iterations": 16,
+  "daily_normalized_rmse_floor": 0.1,
+  "candidate_order": ["daily_context", "state_curve", "daily_state_curve", "state_tree", "dual_weather_curve", "dual_weather_tree", "state_curve_tree_mix", "weather_tree_mix"],
+  "mixtures": "The two named mixtures give equal weight to the state curve and state tree, or to the state and dual-weather trees, respectively.",
+  "selection": "Compare all candidates with the existing context curve on the same native validation points and complete days, ranking by unrounded mean daily accuracy then RMSE. 80% applies to the mean, not the passing-day share. A validation hit is exploratory until reproduced on a fresh untouched period.",
+  "diagnostic": "Separately replace target-day forecast winds by target-day observed median nacelle winds and fit an observed-wind curve on training only. This oracle uses future observations, is excluded from candidates, and diagnoses how much wind information is missing. It is not a ceiling."
+}

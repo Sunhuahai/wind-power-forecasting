@@ -19,15 +19,13 @@ import joblib
 
 from windpower.db.core import engine
 from windpower.db.turbine_schema import feature_snapshot_manifest
-from windpower.evaluation.scada_eval import (
-    evaluate_split, train_thresholds, write_reports,
-)
-from windpower.features.scada_samples import (
-    FEATURE_COLUMNS, build_samples, load_turbine_frame, split_by_target,
-)
+from windpower.evaluation.scada_eval import write_reports
+from windpower.evaluation.scada_scores import evaluate_split, train_thresholds
+from windpower.features.scada_matrix import FEATURE_COLUMNS, build_samples, split_by_target
+from windpower.features.scada_samples import DEFAULT_CONFIG, load_turbine_frame
 from windpower.models.scada_train import make_bundles, predict
 
-CONFIG_PATH = Path('configs/f01_experiment.json')
+CONFIG_PATH = Path(DEFAULT_CONFIG)
 OUT_DIR = Path('artifacts/f01')
 
 
@@ -47,7 +45,7 @@ def _load_samples(turbine_id: int, cfg: dict, *, validation_only: bool):
     cutoff = datetime.fromisoformat(cfg['splits']['validation'][1]) if validation_only else None
     frame = load_turbine_frame(turbine_id, file_id=cfg['dataset']['file_sha256'],
                                observed_before=cutoff)
-    return build_samples(frame, config_path=CONFIG_PATH, turbine_id=turbine_id)
+    return build_samples(frame, cfg=cfg, turbine_id=turbine_id)
 
 
 def _has_test_evidence(out_dir: Path) -> bool:
@@ -82,7 +80,7 @@ def run_final_test(turbine_id: int = 1, out_dir: Path = OUT_DIR,
             raise FileNotFoundError(f'{path} missing; run baseline-f01 --out-dir {out_dir} first')
         bundles[name] = joblib.load(path)
     samples, coverage = _load_samples(turbine_id, cfg, validation_only=validation_only)
-    part = split_by_target(samples, split_name, config_path=CONFIG_PATH)
+    part = split_by_target(samples, split_name, cfg=cfg)
     if part.is_empty():
         raise ValueError(f'Empty {split_name} split; check database ingestion')
     preds, runtimes = {}, {}
@@ -133,10 +131,11 @@ def run_baseline(turbine_id: int = 1, out_dir: Path = OUT_DIR) -> dict:
     out_dir = Path(out_dir)
     if _has_test_evidence(out_dir):
         raise ValueError(f'{out_dir} 已保存一次性测试证据；请用 --out-dir 指定新的运行目录')
-    cfg = json.loads(CONFIG_PATH.read_text())
+    config_bytes = CONFIG_PATH.read_bytes()
+    cfg = json.loads(config_bytes)
     samples, coverage = _load_samples(turbine_id, cfg, validation_only=True)
-    train = split_by_target(samples, 'train', config_path=CONFIG_PATH)
-    validation = split_by_target(samples, 'validation', config_path=CONFIG_PATH)
+    train = split_by_target(samples, 'train', cfg=cfg)
+    validation = split_by_target(samples, 'validation', cfg=cfg)
     if train.is_empty() or validation.is_empty():
         raise ValueError('Empty train/validation split; check database ingestion')
     thresholds = train_thresholds(train, cfg)
@@ -183,6 +182,10 @@ def run_baseline(turbine_id: int = 1, out_dir: Path = OUT_DIR) -> dict:
         dataset_file_sha256=cfg['dataset']['file_sha256'],
         turbine_id=turbine_id,
         config=str(CONFIG_PATH),
+        config_sha256=hashlib.sha256(config_bytes).hexdigest(),
+        code_commit=summary['code_commit'],
+        command=['windpower', 'baseline-f01', '--turbine-id', str(turbine_id),
+                 '--out-dir', str(out_dir)],
         availability_assumption=cfg['availability_assumption'],
         test_set_status=test_availability['status'],
         protocol_tests_passed=tests_passed,

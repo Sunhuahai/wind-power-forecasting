@@ -120,12 +120,15 @@ def score_day(
         issued = _utc(p.issued_at)
         if issued >= t:
             raise ValueError("Forecast issue time must precede valid time")
+        if p.predicted_mw is None:
+            raise ValueError("predicted_mw is required for a forecast")
         _check_power(p.predicted_mw, "predicted_mw")
         slots = forecasts_by_target.setdefault(t, {})
         if issued in slots:
             raise ValueError(f"Duplicate forecast ({issued.isoformat()}, {t.isoformat()}); select one series")
         slots[issued] = p.predicted_mw
 
+    outside_d1_window = False
     if product == "day_ahead":
         issuance_times = {issue for slots in forecasts_by_target.values() for issue in slots}
         if len(issuance_times) > 1:
@@ -133,11 +136,25 @@ def score_day(
         if issuance_times and next(iter(issuance_times)) >= expected[0]:
             raise ValueError("Day-ahead issuance must precede the target business day")
 
+        if issuance_times:
+            local_issue = next(iter(issuance_times)).astimezone(BEIJING)
+            outside_d1_window = (local_issue.date() != target_date - timedelta(days=1)
+                                 or local_issue.time() >= time(9))
+
     target_errors_mw: list[float] = []
     policy_error_terms: list[float] = []
     missing_observations = missing_predictions = missing_version_slots = exemptions = 0
-    lead_abs_errors: dict[int, list[float]] = {15*j: [] for j in range(1, 17)}
+    actual_errors_mw: list[float] = []
+    lead_errors: dict[int | float, list[float]] = (
+        {15*j: [] for j in range(1, 17)} if product == "ultra_short" else {}
+    )
     for t in expected:
+        slots = forecasts_by_target.get(t, {})
+        required = [(j, t - j * STEP) for j in range(1, 17)] if product == "ultra_short" else []
+        absent = sum(issued not in slots for _, issued in required)
+        missing_version_slots += absent
+        missing_predictions += int(not slots or absent > 0)
+
         o = obs_by_target.get(t)
         if o is None:
             missing_observations += 1
@@ -145,6 +162,12 @@ def score_day(
         if o.approved_exemption:
             exemptions += 1
             continue
+        pred = None
+        if slots and not absent:
+            pred = (mean(slots[issued] for _, issued in required) if required
+                    else next(iter(slots.values())))
+            if o.actual_mw is not None:
+                actual_errors_mw.append(pred - o.actual_mw)
         reference = _reference(
             o, use_available_always=(product == "ultra_short" and
                                       rule["ultra_short_reference"] == "available"),
@@ -153,30 +176,19 @@ def score_day(
             missing_observations += 1
             continue
         denom = max(reference, 0.2 * capacity_mw)
-        slots = forecasts_by_target.get(t, {})
-        if product == "day_ahead":
-            if not slots:
-                missing_predictions += 1
-                continue
-            pred = next(iter(slots.values()))
-            error = pred - reference
-            target_errors_mw.append(error)
-            policy_error_terms.append((error / denom) ** 2)
-            continue
-
-        required = [(j, t - j*STEP) for j in range(1, 17)]
+        if product == "day_ahead" and slots:
+            issued, value = next(iter(slots.items()))
+            minutes = (t - issued).total_seconds() / 60
+            lead = int(minutes) if minutes.is_integer() else minutes
+            lead_errors.setdefault(lead, []).append(value - reference)
         for j, issued in required:
             if issued in slots:
-                lead_abs_errors[15*j].append(abs(slots[issued] - reference))
-        absent = [j for j, issued in required if issued not in slots]
-        if absent:
-            missing_predictions += 1
-            missing_version_slots += len(absent)
+                lead_errors[15*j].append(slots[issued] - reference)
+        if pred is None:
             continue
-        pred = mean(slots[issued] for _, issued in required)
         error = pred - reference
         target_errors_mw.append(error)
-        if rule["ultra_short_mode"] == "mean_then_daily_rmse":
+        if product == "day_ahead" or rule["ultra_short_mode"] == "mean_then_daily_rmse":
             policy_error_terms.append((error / denom) ** 2)
         else:
             policy_error_terms.append(sqrt(sum(
@@ -184,9 +196,11 @@ def score_day(
                 for j, issued in required
             )))
 
-    complete = (len(target_errors_mw) == 96 and not exemptions and
+    complete = (len(target_errors_mw) == 96 and not exemptions and not outside_d1_window and
                 not missing_predictions and not missing_observations)
     reasons = []
+    if outside_d1_window:
+        reasons.append("issuance_outside_d_minus_one_before_0900")
     if missing_observations:
         reasons.append("missing_or_unusable_reference")
     if missing_predictions:
@@ -216,17 +230,25 @@ def score_day(
         "missing_ultra_short_version_slots": missing_version_slots,
         "approved_exemption_targets": exemptions,
         "capacity_mw": capacity_mw,
+        "raw_actual_pairs": len(actual_errors_mw),
+        "raw_actual_MAE_mw": mean(map(abs, actual_errors_mw)) if actual_errors_mw else None,
+        "raw_actual_RMSE_mw": sqrt(mean(e*e for e in actual_errors_mw)) if actual_errors_mw else None,
         "MAE_mw": mean(abs(e) for e in target_errors_mw) if complete else None,
         "RMSE_mw": sqrt(mean(e*e for e in target_errors_mw)) if complete else None,
         "GX_policy_accuracy": accuracy,
         "GX_policy_threshold": threshold,
         "GX_policy_pass": (accuracy >= threshold) if complete else None,
     }
+    result["lead_MAE_mw_diagnostic"] = {
+        str(lead): mean(map(abs, errors)) if errors else None
+        for lead, errors in lead_errors.items()
+    }
+    result["lead_RMSE_mw_diagnostic"] = {
+        str(lead): sqrt(mean(e*e for e in errors)) if errors else None
+        for lead, errors in lead_errors.items()
+    }
+    result["lead_valid_pairs"] = {str(k): len(v) for k, v in lead_errors.items()}
     if product == "ultra_short":
-        result["lead_MAE_mw_diagnostic"] = {
-            str(lead): mean(errors) if errors else None
-            for lead, errors in lead_abs_errors.items()
-        }
         result["draft_weight_assumption"] = (
             "hourly_4_3_2_1_equal_within_hour" if rule_version == "GX_WIND_DRAFT_202608"
             else None

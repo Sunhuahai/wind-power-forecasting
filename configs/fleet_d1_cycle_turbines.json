@@ -1,0 +1,12 @@
+{
+  "experiment": "FLEET_D1_CYCLE_AND_TURBINES_V1",
+  "reference": "configs/fleet_d1_accuracy80.json",
+  "target_mean_daily_proxy_accuracy": 0.80,
+  "forecast_cycle": "D-2 18 UTC GFS f022-f045; keep only exact NOAA original objects before previous-day 08:45 CST and match the native validation day grid. Compare with the already registered D-2 12 UTC GFS on the same hours.",
+  "model_comparison": "Rebuild the best prior development aggregate blend, substitute 18Z for 12Z in an otherwise identical dual-weather tree and blend with the aggregate state curve. Compare turbine-specific policy-weighted curves and a pooled tree with turbine identity, turbine-history wind/power and operating state. Also score an equal mix of the preceding best and each structurally different candidate.",
+  "weighting": "Individual regressors and the pooled tree use the same total power policy denominator on each common training target. Predict each turbine before summing in kW. No target-time SCADA or test labels are loaded.",
+  "pooled_tree_min_child_samples": 720,
+  "diagnostic": "Separately replace forecast speed by each turbine's target-time nacelle wind in the turbine-curve structure. This uses future measurements and is for a weather-information diagnostic only.",
+  "support_diagnostic": "Added after the local-only pilot to diagnose extrapolation. Constrain each raw curve prediction to the minimum and maximum observed in its common training inputs. Keep both raw and bounded results on the same validation points. Bounds constrain model predictions only.",
+  "gate": "80% is an unrounded mean daily threshold on the locked common validation set, with new untouched confirmation required. Reused development scores do not change the frozen earlier holdout."
+}

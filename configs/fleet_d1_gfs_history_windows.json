@@ -1,0 +1,8 @@
+{
+  "experiment": "FLEET_D1_GFS_LIGHTGBM_HISTORY_WINDOWS_V1",
+  "base_protocol": "configs/fleet_d1_gfs_turbines.json",
+  "history_days": [0, 2, 5, 10],
+  "last_scada_preceding_day": "08:30",
+  "fit": "Keep all six baseline features, including the single target-minus-48-hour feature. Append the raw 10-minute power sequence ending at the prior day 08:30, inclusive, shared across the 144 targets of that day. Leave gaps as NaN. Restrict all fits and evaluations to the same baseline-eligible rows with at least ten calendar days of history in the timeline. All variants use the registered LightGBM hyperparameters and training weights.",
+  "evaluation": "Rank variants by validation ten-turbine mean native daily GX accuracy, with MAE then the shorter window as tie-breaks. Report both registered periods for all fixed variants. The test calendar has been scored in preceding research, and scores here are descriptive. Report complete-day coverage, daily accuracy, passing days, MAE, RMSE and bias."
+}

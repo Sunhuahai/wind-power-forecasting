@@ -140,3 +140,35 @@ def test_missing_observation_not_interpolated():
 def test_zero_power_uses_capacity_floor():
     r = score_day(DAY, "day_ahead", 100, obs(0), da(0))
     assert isclose(r["GX_policy_accuracy"], 1.0)
+
+
+@pytest.mark.parametrize("issue", [ISSUED - timedelta(days=1), ISSUED + STEP])
+def test_d1_rejects_stale_or_late_issue(issue):
+    result = score_day(DAY, "day_ahead", 100, obs(),
+                       [Forecast(issue, f.valid_at, 20) for f in da()])
+    assert result["GX_policy_pass"] is None
+    assert result["incomplete_reasons"] == ["issuance_outside_d_minus_one_before_0900"]
+
+
+def test_missing_forecasts_count_independently_of_observations():
+    r = score_day(DAY, "ultra_short", 100, [], [])
+    assert r["missing_reference_targets"] == r["missing_prediction_targets"] == 96
+    assert r["missing_ultra_short_version_slots"] == 1536
+    assert r["raw_actual_pairs"] == 0
+
+
+def test_raw_error_and_lead_diagnostics_use_declared_references():
+    r = score_day(DAY, "ultra_short", 100, obs(20, available=50, curtailed=True),
+                  ultra(lambda j, _: 40 if j % 2 else 60))
+    assert r["MAE_mw"] == 0
+    assert r["raw_actual_MAE_mw"] == r["raw_actual_RMSE_mw"] == 30
+    assert r["raw_actual_pairs"] == 96
+    assert r["lead_valid_pairs"]["240"] == 96
+    assert r["lead_RMSE_mw_diagnostic"]["240"] == 10
+
+
+def test_d1_lead_diagnostics_use_actual_issue_clock():
+    result = score_day(DAY, "day_ahead", 100, obs(), da())
+    assert len(result["lead_valid_pairs"]) == 96
+    assert result["lead_valid_pairs"]["915"] == 1  # 08:45 至次日 00:00
+    assert result["lead_RMSE_mw_diagnostic"]["2340"] == 8

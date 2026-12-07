@@ -22,6 +22,7 @@ from windpower.data.quality_scada import (
     FIELD_MAP, parse_number, row_flags, rule_documentation, time_axis_report,
     column_profile,
 )
+from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.db.core import engine, upsert
 from windpower.db.turbine_schema import (
     data_ingest_files, turbine_scada_10m, turbine_scada_raw_10m, wind_turbines,
@@ -151,8 +152,8 @@ def _audit_report(p: Path, raw: pl.DataFrame, digest: str,
             '观察到的最大网侧有功功率 5314.22 kW 与之量级一致但不构成证明。'
             'rated_power_kw 保持 NULL，不得用于政策分母或归一化容量。'),
         'time_axis': time_report,
-        'complete_days': sum(1 for _, c in day_counts.items() if c == 144),
-        'incomplete_days': sum(1 for _, c in day_counts.items() if c != 144),
+        'complete_days': sum(1 for _, c in day_counts.items() if c == STEPS_PER_DAY),
+        'incomplete_days': sum(1 for _, c in day_counts.items() if c != STEPS_PER_DAY),
         'columns': profiles,
         'label_candidate': {
             'grid_active_power_kw': {

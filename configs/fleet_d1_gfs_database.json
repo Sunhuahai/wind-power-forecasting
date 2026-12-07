@@ -1,0 +1,12 @@
+{
+  "experiment": "FLEET_D1_GFS_DATABASE_V1",
+  "scada_protocol": "configs/fleet_scada_validation.json",
+  "curve_protocol": "configs/fleet_day_ahead_curve.json",
+  "state_protocol": "configs/fleet_d1_accuracy80.json",
+  "tree_protocol": "configs/fleet_d1_wind_response.json",
+  "gfs_snapshot": "MGG576ER6XPH8ZNDZ6CG",
+  "gfs_cycle_utc": 18,
+  "fit_end_exclusive": "2025-06-30T00:00:00",
+  "comparison": "GFS 18Z 100 m wind is the only forecast weather. Use the registered native development window and identical rows for the fixed weighted curve, the curve with historical SCADA state, and its equal average with the fixed state tree. No later holdout.",
+  "primary_comparison": "The state curve versus the baseline curve isolates the state inputs. Report paired daily score and MW errors. Treat an increase in high-output MAE or overall RMSE as a tradeoff before promoting a candidate to independent testing."
+}

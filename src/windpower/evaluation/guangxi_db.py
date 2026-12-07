@@ -11,7 +11,7 @@ from uuid import uuid4
 from sqlalchemy import text
 from windpower.db.core import engine
 from windpower.evaluation.guangxi import (
-    BEIJING, Forecast, Observation, business_day_targets, score_day,
+    Forecast, Observation, business_day_targets, score_day,
 )
 
 
@@ -56,14 +56,15 @@ def score_from_database(
                   power_source=power_source)
     with engine().connect() as c:
         capacity_rows = c.execute(text("""
-            SELECT capacity_mw, effective_at, source
+            SELECT capacity_mw, effective_at, effective_to, source
               FROM farm_capacity_history
-             WHERE farm_id=:farm_id AND effective_at<=:start
+             WHERE farm_id=:farm_id AND effective_at<:end AND recorded_at<=:as_of
                AND (effective_to IS NULL OR effective_to>:start)
              ORDER BY effective_at DESC LIMIT 2
         """), params).mappings().all()
-        if len(capacity_rows) != 1:
-            raise ValueError("Capacity history is absent or ambiguous at business-day start")
+        if (len(capacity_rows) != 1 or capacity_rows[0]["effective_at"] > start
+                or (capacity_rows[0]["effective_to"] is not None and capacity_rows[0]["effective_to"] < end)):
+            raise ValueError("One recorded capacity interval must cover the full business day")
         capacity = float(capacity_rows[0]["capacity_mw"])
         # 保留到达时间作为版本；同一目标取考核回放截止前的最新观测修订。
         power_rows = c.execute(text("""
@@ -72,7 +73,7 @@ def score_from_database(
               FROM operational_power
              WHERE farm_id=:farm_id AND source=:power_source
                AND valid_at>=:start AND valid_at<:end
-               AND received_at<=:as_of
+               AND received_at<=:as_of AND valid_at<=:as_of
              ORDER BY valid_at, received_at DESC, source
         """), params).mappings().all()
         forecast_rows = c.execute(text("""
@@ -89,7 +90,7 @@ def score_from_database(
               FROM operational_events
              WHERE farm_id=:farm_id
                AND event_type='assessment_exemption'
-               AND approval_status='approved'
+               AND approval_status='approved' AND recorded_at<=:as_of
                AND start_at<:end AND end_at>:start
         """), params).mappings().all()
 
@@ -105,6 +106,9 @@ def score_from_database(
         )
         for r in power_rows
     ]
+    observed_times = {o.valid_at for o in observations}
+    observations.extend(Observation(t, None, approved_exemption=True)
+                        for t in exempt_times - observed_times)
     forecasts = [
         Forecast(issued_at=r["issued_at"], valid_at=r["valid_at"],
                  predicted_mw=r["predicted_mw"])

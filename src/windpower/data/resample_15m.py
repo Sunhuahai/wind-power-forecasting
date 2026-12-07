@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-STEP_10M = timedelta(minutes=10)
+from windpower.data.scada_grid import STEP as STEP_10M, STEP_MINUTES
+
 STEP_15M = timedelta(minutes=15)
 
 
@@ -38,7 +39,7 @@ def resample_10m_to_15m(
         raise ValueError('15m grid must start on a quarter-hour boundary')
     by_time: dict[datetime, tuple[float | None, int | str]] = {}
     for t, value, ref in records:
-        if t.minute % 10 or t.second:
+        if t.minute % STEP_MINUTES or t.second:
             raise ValueError(f'10m record off grid: {t}')
         if t in by_time:
             raise ValueError(f'Duplicate 10m record at {t}; select a source version first')
@@ -49,7 +50,7 @@ def resample_10m_to_15m(
         b = a + STEP_15M
         contributions, weight_sum, proxy = [], 0.0, 0.0
         # 起点回退到覆盖 a 的 10 分钟区间：[a,b) 可能切入更早开始的区间。
-        k = a - timedelta(minutes=a.minute % 10)
+        k = a - timedelta(minutes=a.minute % STEP_MINUTES)
         complete = True
         while k < b:
             minutes = int((min(b, k + STEP_10M) - max(a, k)).total_seconds() // 60)
