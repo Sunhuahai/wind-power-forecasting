@@ -9,13 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
 from functools import partial
 from pathlib import Path
-from subprocess import check_output
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from scripts.run_fleet_d1_gfs_database import read_scada_matrix
-from scripts.run_fleet_d1_gfs_turbines import score_period_d1, validate_turbine
+from scripts.run_fleet_d1_gfs_turbines import score_period_d1, source_commit, validate_turbine
 from scripts.run_fleet_d1_wind_response import fit_weighted_tree
 from scripts.run_fleet_day_ahead_curve import curve_inputs
 from scripts.run_fleet_forecast_diagnostic import GX_RULE
@@ -110,7 +109,7 @@ def run(workers=2, threads=4):
         period_means["validation"][name]["MAE"], list(period_means["validation"]).index(name),
     ))
     return dict(
-        experiment=protocol["experiment"], git_commit=check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        experiment=protocol["experiment"], git_commit=source_commit(),
         config_sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (PROTOCOL, base_path, scada_path, tree_path)},
         weather_sha256=digest, windows=protocol["history_days"], last_scada_preceding_day=protocol["last_scada_preceding_day"],
         tree_params=tree_settings, training_points={name: n for name, (_, n, _) in fitted.items()},

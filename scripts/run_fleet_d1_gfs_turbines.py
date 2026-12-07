@@ -27,6 +27,13 @@ MODELS = ("weighted_curve", "physics_curve", "lightgbm")
 DAY = timedelta(days=1)
 
 
+def source_commit():
+    marker = Path(__file__).resolve().parents[1] / "SOURCE_COMMIT"
+    if marker.is_file():
+        return marker.read_text().strip()
+    return check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
 def fit_turbine(power, weather, cutoff, left, curve_settings, physics_settings, tree_settings, *, score_training=False):
     inputs = curve_inputs(power, weather)
     train = np.isfinite(inputs[:cutoff]).all(axis=1) & np.isfinite(power[:cutoff])
@@ -171,7 +178,7 @@ def run(target_day=None):
         } for name in MODELS}
     unavailable_hours = np.flatnonzero(~np.isfinite(weather).all(axis=1))
     return dict(
-        experiment=protocol["experiment"], git_commit=check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        experiment=protocol["experiment"], git_commit=source_commit(),
         config_sha256={str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                        for path in (PROTOCOL, *paths)},
         archive_sha256=cfg["archive_sha256"], gfs_snapshot=snapshot, gfs_cycle_utc=cycle, weather_sha256=weather_hash,
