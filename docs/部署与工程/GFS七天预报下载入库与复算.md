@@ -14,7 +14,9 @@
 | 字段 | 含义 | 单位或取值 |
 |---|---|---|
 | `wind_u_100m` / `wind_v_100m` | 100 米风的东西向与南北向分量 | m/s |
+| `wind_u_80m` / `wind_v_80m` | 80 米风的东西向与南北向分量 | m/s |
 | `wind_u_10m` / `wind_v_10m` | 10 米风的东西向与南北向分量 | m/s |
+| `wind_gust_surface` | NOAA GFS 原始 `GUST:surface`，预报有效时刻的地面阵风速度 | m/s |
 | `temperature_2m` | 2 米气温 | °C |
 | `relative_humidity_2m` | 2 米相对湿度 | % |
 | `pressure_surface` | 地面气压 | Pa |
@@ -76,13 +78,24 @@ uv run python -m scripts.fleet_gfs_seven_days download \
   --grid-file ../数据/GFS/场址网格.json \
   --start 2023-12-11 --end-exclusive 2026-10-20
 
-# 从数据库导出七天 CSV
+# 补取 80 米风，使用与原预报相同的固定快照、网格和时间轴
+uv run --with icechunk==2.4.1 --with zarr==3.4.2 python \
+  -m scripts.fleet_gfs_seven_days download-wind --field 80m --direct-archive \
+  --grid-file ../数据/GFS/场址网格.json
+
+# 从同一批 NOAA GRIB 读取地面阵风
+uv run --with eccodes==2.50.1 python -m scripts.fleet_gfs_seven_days download-wind \
+  --field gust --grid-file ../数据/GFS/场址网格.json
+
+# 从数据库导出 13 个变量的七天 CSV
 uv run python -m scripts.fleet_gfs_seven_days export \
   --grid-file ../数据/GFS/场址网格.json \
   --start 2023-12-11 --end-exclusive 2026-10-20 --output ./exports
 ```
 
 也可用原始交付 `.tar` 路径替代 `--grid-file` 参数，程序会核对交付包哈希、机组及天气表坐标后定位同一网格。若本机已有原始 W49 单日模型输入，并需随七天 CSV 一起导出，可在最后一条命令加 `--include-w49-input`。下载应遵循提供者规定的频率限制。[点查询接口和限额](https://dynamical.org/api/#bounds-and-work-units)
+
+`download-wind` 在原预报行上补列，复跑时跳过已取得的字段。阵风步骤根据 `.idx` 读取 GRIB2 字节范围，校验原对象 ETag、起报时刻、时效、网格和变量。默认导出需要三列补齐，旧格式可用 `export --base-only` 导出。导入接受原十列或扩展十三列气象值，遇到已有行会核对原字段并补齐新增值。 [NOAA 原始 GRIB 归档](https://registry.opendata.aws/noaa-gfs-bdp-pds/)
 
 大批量下载可以直接读取公开 Icechunk Zarr 归档。点查询达到每小时额度时，程序会显示还需等多久。下列命令使用同一快照和数据库，可以从已完成批次接着下载。首次运行需要联网安装两个额外的归档读取依赖。[公开归档直读说明](https://dynamical.org/api/direct-access/)
 

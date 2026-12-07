@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import random
@@ -37,9 +38,13 @@ VARIABLES = {
     "downward_short_wave_radiation_flux_surface": "W m-2",
 }
 KEY = "snapshot, grid_lat, grid_lon, issued_at, lead_hour"
-COLUMNS = ("snapshot, grid_lat, grid_lon, target_day, cycle, issued_at, lead_hour, valid_at, public_at, "
+WIND_80_VARIABLES = {"wind_u_80m": "m s-1", "wind_v_80m": "m s-1"}
+GUST = "wind_gust_surface"
+WIND_FIELDS = (*WIND_80_VARIABLES, GUST)
+BASE_COLUMNS = ("snapshot, grid_lat, grid_lon, target_day, cycle, issued_at, lead_hour, valid_at, public_at, "
            "d1_cutoff_at, public_before_d1_cutoff, grib_key, grib_etag, precip_mean_hours, cloud_radiation_mean_hours, "
            + ", ".join(VARIABLES))
+COLUMNS = BASE_COLUMNS + ", " + ", ".join(WIND_FIELDS)
 CREATE = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     snapshot text NOT NULL,
@@ -76,7 +81,8 @@ def seven_day_leads(cycle):
 
 
 class PointClient:
-    def __init__(self):
+    def __init__(self, variables=VARIABLES):
+        self.variables = variables
         self.lock = Lock()
         self.next_start = 0.0
         self.quota_message = None
@@ -105,7 +111,7 @@ class PointClient:
     def fields(self, grid, issued, valid_start, leads):
         lat, lon = grid
         indices = f"{round((90-lat)*4)},{round((180+lon)*4)}"
-        query = urlencode(dict(variables=",".join(VARIABLES), initTime=issued.isoformat(),
+        query = urlencode(dict(variables=",".join(self.variables), initTime=issued.isoformat(),
                                validTimeStart=valid_start.isoformat(), validTimeEnd=(valid_start + 7 * DAY).isoformat()))
         result = self.get(f"{API}/{SOURCE}/{SNAPSHOT}/points/{indices}?{query}")
         point = result["point"]["selected"]
@@ -115,9 +121,9 @@ class PointClient:
                 or datetime.fromisoformat(run["initTime"]) != issued
                 or tuple(run["leadTimeHours"]) != leads
                 or [datetime.fromisoformat(t) for t in run["validTimes"]] != [issued + HOUR * lead for lead in leads]
-                or any(result["variables"][name]["unit"] != unit for name, unit in VARIABLES.items())):
+                or any(result["variables"][name]["unit"] != unit for name, unit in self.variables.items())):
             raise ValueError("Pinned forecast returned unexpected grid, time axis, snapshot or units")
-        return tuple(run["data"][name] for name in VARIABLES)
+        return tuple(run["data"][name] for name in self.variables)
 
 
 class PointQuotaExceeded(RuntimeError):
@@ -125,7 +131,7 @@ class PointQuotaExceeded(RuntimeError):
 
 
 class DirectArchive:
-    def __init__(self, grid):
+    def __init__(self, grid, variables=VARIABLES):
         import icechunk
         import zarr
 
@@ -142,9 +148,9 @@ class DirectArchive:
         j, = (group["longitude"][:] == longitude).nonzero()[0]
         self.grid = grid
         self.indices = int(i), int(j)
-        self.arrays = tuple(group[name] for name in VARIABLES)
+        self.arrays = tuple(group[name] for name in variables)
         if any(array.metadata.dimension_names != ("init_time", "lead_time", "latitude", "longitude")
-               or array.attrs.get("units") != unit for array, unit in zip(self.arrays, VARIABLES.values(), strict=True)):
+               or array.attrs.get("units") != unit for array, unit in zip(self.arrays, variables.values(), strict=True)):
             raise ValueError("Unexpected archive variable dimensions or units")
 
     def __enter__(self):
@@ -209,6 +215,8 @@ def fetch_run(client, grid, day, cycle):
 def ensure_table(cursor):
     cursor.execute("CREATE SCHEMA IF NOT EXISTS research_nwp")
     cursor.execute(CREATE)
+    additions = ", ".join(f"ADD COLUMN IF NOT EXISTS {name} double precision" for name in WIND_FIELDS)
+    cursor.execute(f"ALTER TABLE {TABLE} {additions}")
 
 
 def registered_grid(archive):
@@ -246,7 +254,7 @@ def download(grid, first, stop, workers, direct_archive=False):
         failures = []
         started = time.monotonic()
         source = DirectArchive(grid) if direct_archive and pending else nullcontext(PointClient())
-        placeholders = ", ".join(["%s"] * len(COLUMNS.split(",")))
+        placeholders = ", ".join(["%s"] * len(BASE_COLUMNS.split(",")))
         with source as client, ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(fetch_run, client, grid, day, cycle): (day, cycle) for day, cycle in pending}
             try:
@@ -255,9 +263,11 @@ def download(grid, first, stop, workers, direct_archive=False):
                     try:
                         rows = future.result()
                         with connection.transaction(), connection.cursor() as cursor:
-                            cursor.executemany(f"INSERT INTO {TABLE} ({COLUMNS}) VALUES ({placeholders}) ON CONFLICT DO NOTHING", rows)
+                            cursor.executemany(
+                                f"INSERT INTO {TABLE} ({BASE_COLUMNS}) VALUES ({placeholders}) ON CONFLICT DO NOTHING", rows
+                            )
                             db = cursor.execute(f"""
-                                SELECT {COLUMNS} FROM {TABLE} WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s
+                                SELECT {BASE_COLUMNS} FROM {TABLE} WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s
                                 AND issued_at=%s ORDER BY lead_hour
                             """, (SNAPSHOT, *grid, rows[0][5])).fetchall()
                             if db != rows:
@@ -285,7 +295,8 @@ def copy_export(cursor, outfile, query, args):
             stream.write(block)
 
 
-def export(grid, first, stop, output, include_w49_input=False):
+def export(grid, first, stop, output, include_w49_input=False, base_only=False):
+    columns = BASE_COLUMNS if base_only else COLUMNS
     output.mkdir(parents=True, exist_ok=True)
     with local_database().connect() as handle, handle.connection.driver_connection.cursor() as cursor:
         cursor.execute("SET TRANSACTION READ ONLY")
@@ -296,8 +307,17 @@ def export(grid, first, stop, output, include_w49_input=False):
             count = sum(n for (day, c), n in coverage.items() if c == cycle)
             if count != (stop-first).days * len(seven_day_leads(cycle)):
                 raise ValueError(f"Cannot export incomplete {cycle}Z archive: {count} rows")
+            if not base_only:
+                missing, = cursor.execute(f"""
+                    SELECT count(*) FROM {TABLE}
+                    WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND cycle=%s
+                      AND target_day >= %s AND target_day < %s
+                      AND (wind_u_80m IS NULL OR wind_v_80m IS NULL OR wind_gust_surface IS NULL)
+                """, args).fetchone()
+                if missing:
+                    raise ValueError(f"Cannot export {cycle}Z: {missing} rows still need the additional wind data")
             copy_export(cursor, output / f"gfs_{cycle}z_7d.csv", f"""
-                SELECT {COLUMNS} FROM {TABLE} WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s
+                SELECT {columns} FROM {TABLE} WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s
                 AND cycle=%s AND target_day >= %s AND target_day < %s ORDER BY issued_at, lead_hour
             """, args)
         if include_w49_input:
@@ -312,12 +332,20 @@ def export(grid, first, stop, output, include_w49_input=False):
 
 
 def import_csv(path, day_ahead):
-    table, columns = (D1_TABLE, D1_COLUMNS) if day_ahead else (TABLE, COLUMNS)
     key = "snapshot, grid_lat, grid_lon, valid_at" if day_ahead else KEY
-    keys = ", ".join(key.split(", "))
+    with path.open(newline="", encoding="utf-8") as stream:
+        header = ", ".join(next(csv.reader(stream), ()))
+    if header not in ((D1_COLUMNS,) if day_ahead else (BASE_COLUMNS, COLUMNS)):
+        raise ValueError(f"Unexpected forecast CSV header in {path.name}")
+    table = D1_TABLE if day_ahead else TABLE
+    columns = header
+    extended = not day_ahead and columns == COLUMNS
     with local_database().begin() as handle, handle.connection.driver_connection.cursor() as cursor:
-        cursor.execute("CREATE SCHEMA IF NOT EXISTS research_nwp")
-        cursor.execute(CREATE_D1 if day_ahead else CREATE)
+        if day_ahead:
+            cursor.execute("CREATE SCHEMA IF NOT EXISTS research_nwp")
+            cursor.execute(CREATE_D1)
+        else:
+            ensure_table(cursor)
         cursor.execute(f"""
             CREATE TEMP TABLE weather_incoming
             (LIKE {table} INCLUDING CONSTRAINTS INCLUDING DEFAULTS INCLUDING INDEXES) ON COMMIT DROP
@@ -326,11 +354,16 @@ def import_csv(path, day_ahead):
                 f"COPY weather_incoming ({columns}) FROM STDIN WITH (FORMAT CSV, HEADER MATCH)") as copy:
             while chunk := stream.read(1 << 20):
                 copy.write(chunk)
-        cursor.execute(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM weather_incoming ON CONFLICT DO NOTHING")
+        on_conflict = "ON CONFLICT DO NOTHING"
+        if extended:
+            assignment = ", ".join(f"{name} = COALESCE(d.{name}, EXCLUDED.{name})" for name in WIND_FIELDS)
+            fill_missing = " OR ".join(f"(d.{name} IS NULL AND EXCLUDED.{name} IS NOT NULL)" for name in WIND_FIELDS)
+            on_conflict = f"ON CONFLICT ({key}) DO UPDATE SET {assignment} WHERE {fill_missing}"
+        cursor.execute(f"INSERT INTO {table} AS d ({columns}) SELECT {columns} FROM weather_incoming {on_conflict}")
         left = ", ".join("d." + name for name in columns.split(", "))
         right = ", ".join("s." + name for name in columns.split(", "))
         matches, = cursor.execute(f"""
-            SELECT count(*) FROM weather_incoming s LEFT JOIN {table} d USING ({keys})
+            SELECT count(*) FROM weather_incoming s LEFT JOIN {table} d USING ({key})
             WHERE ROW({left}) IS DISTINCT FROM ROW({right})
         """).fetchone()
         if matches:
@@ -342,18 +375,21 @@ def import_csv(path, day_ahead):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="operation", required=True)
-    for name in ("download", "export"):
+    for name in ("download", "download-wind", "export"):
         mode = modes.add_parser(name)
         mode.add_argument("archive", type=Path, nargs="?", help="Original registered turbine archive")
         mode.add_argument("--grid-file", type=Path, help="JSON with grid_lat and grid_lon")
         mode.add_argument("--start", type=date.fromisoformat, default=FIRST)
         mode.add_argument("--end-exclusive", type=date.fromisoformat, default=STOP)
-        if name == "download":
+        if name in ("download", "download-wind"):
             mode.add_argument("--workers", type=int, default=12)
             mode.add_argument("--direct-archive", action="store_true", help="Read the pinned public Icechunk Zarr store")
+            if name == "download-wind":
+                mode.add_argument("--field", choices=("80m", "gust", "all"), default="all")
         else:
             mode.add_argument("--output", type=Path, required=True)
             mode.add_argument("--include-w49-input", action="store_true")
+            mode.add_argument("--base-only", action="store_true", help="Export the original 10 weather fields")
     mode = modes.add_parser("import")
     mode.add_argument("files", nargs="+", type=Path)
     mode.add_argument("--day-ahead", action="store_true", help="Load the registered W49 model input CSV")
@@ -367,15 +403,23 @@ def main():
     if (args.archive is None) == (args.grid_file is None):
         parser.error("Provide exactly one of the original archive or --grid-file")
     grid = read_grid_file(args.grid_file) if args.grid_file else registered_grid(args.archive)
-    if args.operation == "download":
+    if args.operation in ("download", "download-wind"):
         if args.workers < 1:
             parser.error("Expected at least one download worker")
-        try:
-            download(grid, args.start, args.end_exclusive, args.workers, args.direct_archive)
-        except PointQuotaExceeded as error:
-            parser.exit(1, str(error) + "\n")
+        if args.operation == "download":
+            try:
+                download(grid, args.start, args.end_exclusive, args.workers, args.direct_archive)
+            except PointQuotaExceeded as error:
+                parser.exit(1, str(error) + "\n")
+        else:
+            from scripts.fleet_gfs_wind import PointQuotaExceeded as WindPointQuotaExceeded, backfill_wind
+
+            try:
+                backfill_wind(grid, args.start, args.end_exclusive, args.workers, args.direct_archive, args.field)
+            except WindPointQuotaExceeded as error:
+                parser.exit(1, str(error) + "\n")
     else:
-        export(grid, args.start, args.end_exclusive, args.output, args.include_w49_input)
+        export(grid, args.start, args.end_exclusive, args.output, args.include_w49_input, args.base_only)
 
 
 if __name__ == "__main__":
