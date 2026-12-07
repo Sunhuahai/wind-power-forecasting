@@ -84,6 +84,15 @@ uv run python -m scripts.fleet_gfs_seven_days export \
 
 也可用原始交付 `.tar` 路径替代 `--grid-file` 参数，程序会核对交付包哈希、机组及天气表坐标后定位同一网格。若本机已有原始 W49 单日模型输入，并需随七天 CSV 一起导出，可在最后一条命令加 `--include-w49-input`。下载应遵循提供者规定的频率限制。[点查询接口和限额](https://dynamical.org/api/#bounds-and-work-units)
 
+大批量下载可以直接读取公开 Icechunk Zarr 归档。点查询达到每小时额度时，程序会显示还需等多久。下列命令使用同一快照和数据库，可以从已完成批次接着下载。首次运行需要联网安装两个额外的归档读取依赖。[公开归档直读说明](https://dynamical.org/api/direct-access/)
+
+```bash
+uv run --with icechunk==2.4.1 --with zarr==3.4.2 python \
+  -m scripts.fleet_gfs_seven_days download --direct-archive \
+  --grid-file ../数据/GFS/场址网格.json \
+  --start 2023-12-11 --end-exclusive 2026-10-20
+```
+
 ## 6. 源码入口和结果复算
 
 复算需准备已有的十台风机原始交付 `.tar`。该档案的 SHA-256 为 `8cd0b6f5736aefddf9b9fb5a275bba61f32c922cb9075a1dcc78c2badcd2e2`。从 `源码/` 执行，先完成第 4 节的 W49 输入导入。

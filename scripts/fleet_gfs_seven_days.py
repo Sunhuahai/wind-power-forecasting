@@ -7,6 +7,7 @@ import math
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Lock
@@ -16,7 +17,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 from scripts.import_fleet_gfs_d1 import (
-    BUCKET, COLUMNS as D1_COLUMNS, CREATE_TABLE as CREATE_D1, DAY, HOUR, SITE_TZ,
+    BUCKET, COLUMNS as D1_COLUMNS, CREATE_TABLE as CREATE_D1, DAY, HOUR, SITE_TZ, STORE,
     TABLE as D1_TABLE, confirmed_grid, day_times, fetch, grib_prefix, local_database,
 )
 
@@ -78,21 +79,96 @@ class PointClient:
     def __init__(self):
         self.lock = Lock()
         self.next_start = 0.0
+        self.quota_message = None
 
     def get(self, url):
         for attempt in range(5):
             with self.lock:
+                if self.quota_message:
+                    raise PointQuotaExceeded(self.quota_message)
                 time.sleep(max(0, self.next_start - time.monotonic()))
                 self.next_start = time.monotonic() + 0.25  # Provider canonical route allows 400/minute.
             try:
                 with urlopen(url, timeout=55) as response:
                     return json.load(response)
             except (HTTPError, URLError, TimeoutError) as error:
+                retry = (error.headers.get("Retry-After") or "") if isinstance(error, HTTPError) else ""
+                delay = int(retry) if retry.isdigit() else 0
+                if isinstance(error, HTTPError) and error.code == 429 and delay >= 60:
+                    with self.lock:
+                        self.quota_message = f"Point API quota reached. Retry after {delay}s or use --direct-archive."
+                    raise PointQuotaExceeded(self.quota_message) from error
                 if attempt == 4 or isinstance(error, HTTPError) and error.code not in (429, 500, 502, 503, 504):
                     raise
-                retry = (error.headers.get("Retry-After") or "") if isinstance(error, HTTPError) else ""
-                time.sleep(max(2**attempt, int(retry) if retry.isdigit() else 0) + random.random())
+                time.sleep(max(2**attempt, delay) + random.random())
 
+    def fields(self, grid, issued, valid_start, leads):
+        lat, lon = grid
+        indices = f"{round((90-lat)*4)},{round((180+lon)*4)}"
+        query = urlencode(dict(variables=",".join(VARIABLES), initTime=issued.isoformat(),
+                               validTimeStart=valid_start.isoformat(), validTimeEnd=(valid_start + 7 * DAY).isoformat()))
+        result = self.get(f"{API}/{SOURCE}/{SNAPSHOT}/points/{indices}?{query}")
+        point = result["point"]["selected"]
+        run, = result["forecasts"]
+        if (result["snapshotId"] != SNAPSHOT or result["dataProduct"]["version"] != VERSION
+                or (point["latitude"], point["longitude"]) != grid
+                or datetime.fromisoformat(run["initTime"]) != issued
+                or tuple(run["leadTimeHours"]) != leads
+                or [datetime.fromisoformat(t) for t in run["validTimes"]] != [issued + HOUR * lead for lead in leads]
+                or any(result["variables"][name]["unit"] != unit for name, unit in VARIABLES.items())):
+            raise ValueError("Pinned forecast returned unexpected grid, time axis, snapshot or units")
+        return tuple(run["data"][name] for name in VARIABLES)
+
+
+class PointQuotaExceeded(RuntimeError):
+    pass
+
+
+class DirectArchive:
+    def __init__(self, grid):
+        import icechunk
+        import zarr
+
+        self.repository = icechunk.Repository.open(icechunk.http_storage(STORE))
+        self.session = self.repository.readonly_session(snapshot_id=SNAPSHOT)
+        group = zarr.open_group(self.session.store, mode="r", use_consolidated=False)
+        if (group["init_time"].attrs["units"] != "seconds since 1970-01-01"
+                or group["lead_time"].attrs["units"] != "seconds"):
+            raise ValueError("Unexpected archive time units")
+        self.inits = {value: i for i, value in enumerate(group["init_time"][:])}
+        self.leads = {value: i for i, value in enumerate(group["lead_time"][:])}
+        latitude, longitude = grid
+        i, = (group["latitude"][:] == latitude).nonzero()[0]
+        j, = (group["longitude"][:] == longitude).nonzero()[0]
+        self.grid = grid
+        self.indices = int(i), int(j)
+        self.arrays = tuple(group[name] for name in VARIABLES)
+        if any(array.metadata.dimension_names != ("init_time", "lead_time", "latitude", "longitude")
+               or array.attrs.get("units") != unit for array, unit in zip(self.arrays, VARIABLES.values(), strict=True)):
+            raise ValueError("Unexpected archive variable dimensions or units")
+
+    def __enter__(self):
+        self.pool = ThreadPoolExecutor(max_workers=20)
+        return self
+
+    def __exit__(self, *_):
+        self.pool.shutdown()
+
+    def fields(self, grid, issued, valid_start, leads):
+        if grid != self.grid:
+            raise ValueError("Unexpected archive grid")
+        if int(issued.timestamp()) not in self.inits:
+            raise ValueError(f"Forecast start {issued.isoformat()} is outside the pinned archive")
+        init = self.inits[int(issued.timestamp())]
+        lead_indices = [self.leads[lead * 3600] for lead in leads]
+        if lead_indices != list(range(lead_indices[0], lead_indices[-1] + 1)):
+            raise ValueError("Requested leads are not contiguous on the archive time axis")
+        selection = init, slice(lead_indices[0], lead_indices[-1] + 1), *self.indices
+
+        def read(array):
+            return [None if math.isnan(value) else float(value) for value in array[selection]]
+
+        return list(self.pool.map(read, self.arrays))
 
 def public_objects(issued, leads):
     prefix = grib_prefix(issued)[:-1]
@@ -119,21 +195,8 @@ def fetch_run(client, grid, day, cycle):
     issued, valid_start, cutoff = day_times(day, cycle)
     leads = seven_day_leads(cycle)
     lat, lon = grid
-    indices = f"{round((90-lat)*4)},{round((180+lon)*4)}"
-    query = urlencode(dict(variables=",".join(VARIABLES), initTime=issued.isoformat(),
-                           validTimeStart=valid_start.isoformat(), validTimeEnd=(valid_start + 7 * DAY).isoformat()))
-    result = client.get(f"{API}/{SOURCE}/{SNAPSHOT}/points/{indices}?{query}")
-    point = result["point"]["selected"]
-    run, = result["forecasts"]
     validity = [issued + HOUR * lead for lead in leads]
-    if (result["snapshotId"] != SNAPSHOT or result["dataProduct"]["version"] != VERSION
-            or (point["latitude"], point["longitude"]) != grid
-            or datetime.fromisoformat(run["initTime"]) != issued
-            or tuple(run["leadTimeHours"]) != leads
-            or [datetime.fromisoformat(t) for t in run["validTimes"]] != validity
-            or any(result["variables"][name]["unit"] != unit for name, unit in VARIABLES.items())):
-        raise ValueError("Pinned forecast returned unexpected grid, time axis, snapshot or units")
-    values = zip(*(run["data"][name] for name in VARIABLES), strict=True)
+    values = zip(*client.fields(grid, issued, valid_start, leads), strict=True)
     rows = []
     for lead, valid, (public, key, tag), fields in zip(leads, validity, public_objects(issued, leads), values, strict=True):
         if any(value is not None and not math.isfinite(value) for value in fields):
@@ -170,7 +233,7 @@ def read_coverage(cursor, grid, first, stop):
     return {(day, cycle): n for day, cycle, n in records}
 
 
-def download(grid, first, stop, workers):
+def download(grid, first, stop, workers, direct_archive=False):
     jobs = [(first + DAY * i, cycle) for i in range((stop-first).days) for cycle in CYCLES]
     with local_database().connect() as handle:
         connection = handle.connection.driver_connection
@@ -182,9 +245,9 @@ def download(grid, first, stop, workers):
         print(f"Snapshot {SNAPSHOT}: {len(jobs)-len(pending)}/{len(jobs)} runs already complete", flush=True)
         failures = []
         started = time.monotonic()
-        client = PointClient()
+        source = DirectArchive(grid) if direct_archive and pending else nullcontext(PointClient())
         placeholders = ", ".join(["%s"] * len(COLUMNS.split(",")))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with source as client, ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(fetch_run, client, grid, day, cycle): (day, cycle) for day, cycle in pending}
             try:
                 for i, future in enumerate(as_completed(futures), 1):
@@ -204,7 +267,7 @@ def download(grid, first, stop, workers):
                         print(f"{day} {cycle}Z: {error}", flush=True)
                     if i % 25 == 0 or i == len(pending):
                         print(f"{i}/{len(pending)} runs processed, {len(failures)} failed, {time.monotonic()-started:.0f}s", flush=True)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, PointQuotaExceeded):
                 for future in futures:
                     future.cancel()
                 raise
@@ -287,6 +350,7 @@ def main():
         mode.add_argument("--end-exclusive", type=date.fromisoformat, default=STOP)
         if name == "download":
             mode.add_argument("--workers", type=int, default=12)
+            mode.add_argument("--direct-archive", action="store_true", help="Read the pinned public Icechunk Zarr store")
         else:
             mode.add_argument("--output", type=Path, required=True)
             mode.add_argument("--include-w49-input", action="store_true")
@@ -306,7 +370,10 @@ def main():
     if args.operation == "download":
         if args.workers < 1:
             parser.error("Expected at least one download worker")
-        download(grid, args.start, args.end_exclusive, args.workers)
+        try:
+            download(grid, args.start, args.end_exclusive, args.workers, args.direct_archive)
+        except PointQuotaExceeded as error:
+            parser.exit(1, str(error) + "\n")
     else:
         export(grid, args.start, args.end_exclusive, args.output, args.include_w49_input)
 
