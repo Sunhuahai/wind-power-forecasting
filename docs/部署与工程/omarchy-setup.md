@@ -15,7 +15,7 @@
 4. Omarchy 上装依赖并起库（`uv sync --extra dev` → `db-start` → `db-init`）。✅
 5. 导入十站数据（175,440 行功率 + 87,720 行 NWP）。✅
 6. 验证：`uv run pytest` 42 通过；`WINDPOWER_TEST_DB=1 uv run pytest` 44 全过。✅
-7. P2 回放一致性：`scripts/verify_serving_replay.py` 通过——42432 行与冻结链逐行最大偏差 1.9e-14，合并 RMSE 0.1560098484603837 完全一致。✅
+7. P2 回放一致性：`scripts/archive/gefcom2014/verify_serving_replay.py` 通过——42432 行与冻结链逐行最大偏差 1.9e-14，合并 RMSE 0.1560098484603837 完全一致。✅
 
 **执行中发现的两个坑（下次重建环境要记住）：**
 

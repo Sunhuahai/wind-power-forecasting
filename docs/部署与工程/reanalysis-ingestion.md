@@ -9,7 +9,7 @@ GEFCom2014 风电的十个 `ZONEID` 是**匿名站**：官方数据只有 `U10/V
 | 组件 | 说明 |
 |---|---|
 | `configs/sites.json` | 十站坐标与 UTC 偏移的模板；任一坐标为空时脚本拒绝运行 |
-| `scripts/fetch_reanalysis.py` | 按站拉取 NASA POWER 逐时数据（T2M、PS、WS10M、WD10M、WS50M），缓存原始 JSON，输出 `data/external/reanalysis_hourly.csv` |
+| `scripts/archive/gefcom2014/fetch_reanalysis.py` | 按站拉取 NASA POWER 逐时数据（T2M、PS、WS10M、WD10M、WS50M），缓存原始 JSON，输出 `data/external/reanalysis_hourly.csv` |
 | 校验 | 已用占位坐标做过端到端连通性测试（48 小时解析正常），占位数据已删除 |
 
 NASA POWER 不需要 API key，社区参数 `RE`，时间戳为 UTC；本项目数据是**无时区源时钟**，所以 `configs/sites.json` 里必须填 `utc_offset_hours`，脚本会做平移。
@@ -18,8 +18,8 @@ NASA POWER 不需要 API key，社区参数 `RE`，时间戳为 UTC；本项目�
 
 ```sh
 # 1) 填 configs/sites.json 的十行 latitude / longitude / utc_offset_hours
-uv run python scripts/fetch_reanalysis.py --dry-run          # 只校验配置
-uv run python scripts/fetch_reanalysis.py --start 20120101 --end 20131231
+uv run python scripts/archive/gefcom2014/fetch_reanalysis.py --dry-run          # 只校验配置
+uv run python scripts/archive/gefcom2014/fetch_reanalysis.py --start 20120101 --end 20131231
 ```
 
 ## 下一轮实验的预注册草案（等数据到位再正式写）

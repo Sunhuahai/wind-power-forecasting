@@ -1,0 +1,437 @@
+"""Read fleet SCADA and weather on the registered time grids."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import shutil
+import tarfile
+from datetime import UTC, datetime, time as clock, timedelta
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import numpy as np
+
+from windpower.data.quality_scada import FIELD_MAP, parse_number
+from windpower.data.scada_f01 import sha256_of
+from windpower.data.scada_grid import STEP
+from windpower.db.core import engine
+from windpower.evaluation.guangxi import BEIJING as SITE_TZ
+
+SCADA_PROTOCOL = Path("configs/fleet_scada_validation.json")
+ROW_FIELDS = ("统计时间", "设备名称", "平均网侧有功功率(kW)")
+STATE_FIELDS = ("平均风速(m/s)", "风机故障时间(h)", "风机维护时间(h)", "风机发电时间(h)")
+SCADA_COLUMNS = tuple(FIELD_MAP[field] for field in (ROW_FIELDS[2], *STATE_FIELDS))
+HOUR = timedelta(hours=1)
+DAY = timedelta(days=1)
+D1_CUTOFF = clock(8, 45)
+GFS_D1_TABLE = "research_nwp.fleet_gfs_d1"
+GFS_D1_COLUMNS = "snapshot, grid_lat, grid_lon, issued_at, valid_at, public_at, grib_key, grib_etag, u100, v100"
+IFS_D1_TABLE = "research_nwp.fleet_ifs_d1"
+FIELD_WEATHER_TABLE = "research_nwp.fleet_field_hourly"
+
+GFS_WIND_VARIABLES = ("wind_speed_100m", "wind_direction_100m")
+# Map each requested variable to a value from the issued archive row.
+_GFS_VARIABLES = {
+    "wind_speed_100m": lambda row: np.hypot(row[8], row[9]),
+    "wind_direction_100m": lambda row: np.degrees(np.arctan2(-row[8], -row[9])) % 360,
+    "wind_u_100m": lambda row: row[8],
+    "wind_v_100m": lambda row: row[9],
+}
+
+
+def _load_grid(zipped, member, turbine, start, end):
+    """Fill the original time grid; gaps stay NaN and are never shifted."""
+    grid = np.full((end - start) // STEP, np.nan)
+    seen = set()
+    with io.TextIOWrapper(zipped.open(member), encoding="gb18030", newline="") as raw:
+        reader = csv.reader(raw)
+        header = next(reader)
+        timestamp, name, power = (header.index(column) for column in ROW_FIELDS)
+        for row in reader:
+            parts = len(row)
+            if parts != len(header) and not (parts == len(header) + 1 and row[-1] == ""):
+                raise ValueError(f"Unexpected row width in {member}:{reader.line_num}")
+            observed_at = datetime.fromisoformat(row[timestamp].replace("/", "-"))
+            if not start <= observed_at < end:
+                continue
+            index, remainder = divmod(observed_at - start, STEP)
+            if remainder or index in seen or row[name] != turbine:
+                raise ValueError(f"Unaligned time, duplicate or wrong turbine in {member}:{reader.line_num}")
+            seen.add(index)
+            value, _ = parse_number(row[power])
+            if value is not None:
+                grid[index] = value
+    return grid
+
+
+def read_weather(archive, start, end, turbines):
+    grids = {turbine: np.full(((end - start).days * 24, 2), np.nan) for turbine in turbines}
+    seen = set()
+    (member,) = [
+        entry for entry in archive.getmembers() if entry.isfile()
+        and PurePosixPath(entry.name).name == "ALL_10_TURBINES_WEATHER.csv"
+    ]
+    with io.TextIOWrapper(archive.extractfile(member), encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            valid = datetime.strptime(row["time"], "%Y/%m/%d %H:%M")
+            if not start <= valid < end:
+                continue
+            turbine = row["turbine_id"]
+            if turbine not in grids or valid.minute != 0 or valid.second != 0:
+                raise ValueError("Unexpected turbine or non-hourly weather timestamp")
+            hour = (valid - start) // HOUR
+            key = (turbine, hour)
+            if key in seen:
+                raise ValueError("Duplicate turbine/hour in forecast export")
+            seen.add(key)
+            speed, _ = parse_number(row["wind_speed_100m"])
+            direction, _ = parse_number(row["wind_direction_100m"])
+            if speed is not None and speed >= 0 and direction is not None and 0 <= direction <= 360:
+                grids[turbine][hour] = speed, direction
+    return grids
+
+
+def load_delivery(path, cfg, start, end):
+    digest = sha256_of(path)
+    if digest != cfg["archive_sha256"]:
+        raise ValueError(f"Expected the registered archive, got {digest}")
+    power_by_turbine = {}
+    with tarfile.open(path) as outer, TemporaryFile() as stage:
+        weather = read_weather(outer, start, end, cfg["turbines"])
+        (inner,) = [entry for entry in outer.getmembers() if entry.isfile() and entry.name.endswith(".zip")]
+        with outer.extractfile(inner) as stream:
+            shutil.copyfileobj(stream, stage)
+        stage.seek(0)
+        with ZipFile(stage, metadata_encoding="gb18030") as zipped:
+            for turbine in cfg["turbines"]:
+                (member,) = [m for m in zipped.namelist() if PurePosixPath(m).parent.name == cfg["partition"]
+                             and PurePosixPath(m).name == f"{turbine}号风机十分钟数据.csv"]
+                power_by_turbine[turbine] = _load_grid(zipped, member, turbine, start, end)
+    return digest, power_by_turbine, weather
+
+
+def load_gfs(snapshot, grid, start, end, *, cycle=12, allow_missing=False, variables=GFS_WIND_VARIABLES):
+    """Return hourly values in the requested column order and the archive row digest.
+
+    The default columns are 100 m wind speed and direction. The registered
+    archive also exposes its raw wind vector. Late or absent hours stay NaN
+    when allow_missing is enabled.
+    """
+    variables = tuple(variables)
+    if not variables or not set(variables) <= _GFS_VARIABLES.keys():
+        raise ValueError("Expected registered GFS variables")
+    read_variables = [_GFS_VARIABLES[name] for name in variables]
+    left = day_times(start.date())[1]
+    right = day_times(end.date())[1]
+    with local_database().connect() as conn, conn.connection.cursor() as cursor:
+        rows = read_rows(cursor, snapshot_key(snapshot, cycle), grid, left, right)
+    expected = [left + i * HOUR for i in range((end - start) // HOUR)]
+    if not allow_missing and [row[4] for row in rows] != expected:
+        raise ValueError(f"Snapshot is incomplete: have {len(rows)} of {len(expected)} hours")
+    weather = np.full((len(expected), len(variables)), np.nan)
+    for row in rows:
+        issued_at, valid_at, public_at = row[3:6]
+        hour, remainder = divmod(valid_at - left, HOUR)
+        issued, valid_start, cutoff = day_times((start + hour * HOUR).date(), cycle)
+        if remainder or not 0 <= hour < len(expected) or issued_at != issued or (
+            valid_at != valid_start + (hour % 24) * HOUR or public_at < issued_at
+        ):
+            raise ValueError(f"Invalid archive visibility at hour {hour}")
+        if issued_at > cutoff or public_at > cutoff:
+            if allow_missing:
+                continue
+            raise ValueError(f"Archive timestamp after cutoff at hour {hour}")
+        if not np.isfinite(row[8:10]).all():
+            raise ValueError("The archive snapshot has non-finite winds")
+        weather[hour] = [read(row) for read in read_variables]
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    return weather, digest
+
+
+def shared_vendor_weather(weather):
+    first, *remaining = weather.values()
+    if any(not np.array_equal(first, series, equal_nan=True) for series in remaining):
+        raise ValueError("The registered delivered-weather baseline requires shared weather")
+    return first
+
+
+def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cutoff=None, all_partitions=False):
+    """Read a local-time SCADA grid with an optional inclusive observation cutoff.
+
+    observed_before is the legacy exclusive upper bound.
+    """
+    archive = cfg["archive_sha256"]
+    partition = cfg["partition"]
+    turbines = {turbine: i for i, turbine in enumerate(cfg["turbines"])}
+    if not fields or not set(fields) <= set(SCADA_COLUMNS):
+        raise ValueError("Expected registered SCADA fields")
+    if scada_cutoff is not None and scada_cutoff.tzinfo is not None:
+        raise ValueError("SCADA cutoff must use the local time of the observation grid")
+    observations = np.full(((end - start) // STEP, len(turbines), len(fields)), np.nan)
+    with local_database().connect() as conn, conn.connection.driver_connection.cursor() as cursor:
+        cursor.execute("SET TRANSACTION READ ONLY")
+        grid = cursor.execute(
+            "SELECT grid_lat, grid_lon FROM research_scada.fleet_deliveries WHERE archive_sha256 = %s",
+            (archive,),
+        ).fetchone()
+        if grid is None:
+            raise ValueError("The registered SCADA delivery must be imported before prediction")
+        seen = set()
+        partition_clause = "" if all_partitions else "AND f.partition_name = %s"
+        params = (archive,) if all_partitions else (archive, partition)
+        cutoff_clause = "" if scada_cutoff is None else "AND s.observed_at <= %s"
+        params += (start, min(end, observed_before or end))
+        if scada_cutoff is not None:
+            params += (scada_cutoff,)
+        cursor.execute(
+            "SELECT DISTINCT f.turbine, s.observed_at, " + ", ".join(fields) + f"""
+            FROM research_scada.fleet_files f
+            JOIN research_scada.fleet_scada_10m s USING (file_id)
+            WHERE f.archive_sha256 = %s {partition_clause}
+              AND s.observed_at >= %s AND s.observed_at < %s {cutoff_clause}
+            ORDER BY f.turbine, s.observed_at
+            """, params,
+        )
+        previous = None
+        for turbine, timestamp, *row in cursor:
+            index, offset = divmod(timestamp - start, STEP)
+            if offset or turbine not in turbines:
+                raise ValueError("SCADA row is outside the registered turbine or time grid")
+            if previous == (turbine, timestamp):
+                raise ValueError(f"Conflicting SCADA revisions for {turbine} at {timestamp}")
+            previous = (turbine, timestamp)
+            observations[index, turbines[turbine]] = row
+            seen.add(turbine)
+    if seen != turbines.keys():
+        raise ValueError("SCADA query did not return all registered turbines")
+    return observations, grid
+
+
+def read_scada(cfg, start, end):
+    observations, grid = read_scada_matrix(cfg, start, end, SCADA_COLUMNS)
+    # Match the original per-turbine reduction order for exact source parity.
+    power = np.sum(np.ascontiguousarray(observations[:, :, 0].T), axis=0)
+    state = np.ascontiguousarray(observations[:, :, 1:])
+    state[state < 0] = np.nan
+    durations = state[:, :, 1:]
+    np.greater(durations, 0, out=durations, where=np.isfinite(durations))
+    return power, fleet_state(state), grid
+
+
+def read_extra_weather(archive_path, start, end, columns):
+    totals = np.zeros(((end - start) // timedelta(hours=1), len(columns)))
+    counts = np.zeros(totals.shape, dtype=int)
+    with tarfile.open(archive_path) as archive:
+        weather, = [entry for entry in archive.getmembers() if entry.isfile()
+                    and PurePosixPath(entry.name).name == "ALL_10_TURBINES_WEATHER.csv"]
+        with io.TextIOWrapper(archive.extractfile(weather), encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                valid = datetime.strptime(row["time"], "%Y/%m/%d %H:%M")
+                if not start <= valid < end:
+                    continue
+                hour = (valid - start) // timedelta(hours=1)
+                for j, column in enumerate(columns):
+                    value, _ = parse_number(row[column])
+                    if value is not None and value >= 0:
+                        totals[hour, j] += value
+                        counts[hour, j] += 1
+    return np.divide(totals, counts, out=np.full_like(totals, np.nan), where=counts > 0)
+
+
+def load_period(archive, cfg, start, end, protocol):
+    digest, turbines, weather = load_delivery(archive, cfg, start, end)
+    return (
+        digest, np.sum(list(turbines.values()), axis=0), shared_vendor_weather(weather),
+        read_extra_weather(archive, start, end, protocol["weather_columns"]),
+    )
+
+
+def observed_state(archive_path, cfg, start, end, *, by_turbine=False):
+    shape = ((end - start) // STEP, len(cfg["turbines"]), len(STATE_FIELDS))
+    values = np.full(shape, np.nan)
+    with tarfile.open(archive_path) as archive, TemporaryFile() as stage:
+        inner, = [m for m in archive.getmembers() if m.isfile() and m.name.endswith(".zip")]
+        with archive.extractfile(inner) as source:
+            shutil.copyfileobj(source, stage)
+        stage.seek(0)
+        with ZipFile(stage, metadata_encoding="gb18030") as zipped:
+            for i, turbine in enumerate(cfg["turbines"]):
+                filename, = [m for m in zipped.namelist()
+                             if PurePosixPath(m).parent.name == cfg["partition"]
+                             and PurePosixPath(m).name == f"{turbine}号风机十分钟数据.csv"]
+                with io.TextIOWrapper(zipped.open(filename), encoding="gb18030", newline="") as stream:
+                    rows = csv.reader(stream)
+                    header = next(rows)
+                    stamp = header.index("统计时间")
+                    indices = [header.index(field) for field in STATE_FIELDS]
+                    for row in rows:
+                        when = datetime.fromisoformat(row[stamp].replace("/", "-"))
+                        if start <= when < end:
+                            index = (when - start) // STEP
+                            for j, column in enumerate(indices):
+                                value, _ = parse_number(row[column])
+                                if value is not None and value >= 0:
+                                    values[index, i, j] = value if j == 0 else float(value > 0)
+    return values if by_turbine else fleet_state(values)
+
+
+def fleet_state(values):
+    state = np.full((len(values), len(STATE_FIELDS)), np.nan)
+    for j, feature in enumerate(values.transpose(2, 0, 1)):
+        usable = np.isfinite(feature).any(axis=1)
+        reducer = np.nanmedian if j == 0 else np.nanmean
+        state[usable, j] = reducer(feature[usable], axis=1)
+    return state
+
+
+def read_research_data(cfg, start, end):
+    keys = {name: i for i, name in enumerate(cfg["turbines"])}
+    digest = cfg["archive_sha256"]
+    power = np.full((len(keys), (end - start) // STEP), np.nan)
+    field = np.full((len(keys), (end - start) // HOUR, 4), np.nan)
+    with local_database().connect() as conn, conn.connection.driver_connection.cursor() as cursor:
+        cursor.execute("SET TRANSACTION READ ONLY")
+        grid = cursor.execute(
+            "SELECT grid_lat, grid_lon FROM research_scada.fleet_deliveries WHERE archive_sha256=%s", (digest,),
+        ).fetchone()
+        if grid is None:
+            raise ValueError("The SCADA delivery must be imported")
+        cursor.execute("""
+            SELECT f.turbine, s.observed_at, min(s.grid_active_power_kw),
+                   count(DISTINCT s.grid_active_power_kw)
+            FROM research_scada.fleet_files f
+            JOIN research_scada.fleet_scada_10m s USING (file_id)
+            WHERE f.archive_sha256=%s AND s.observed_at >= %s AND s.observed_at < %s
+            GROUP BY f.turbine, s.observed_at
+        """, (digest, start, end))
+        for name, when, value, versions in cursor:
+            pos, remainder = divmod(when - start, STEP)
+            if remainder or versions > 1:
+                raise ValueError("Invalid grid or conflicting SCADA revision")
+            power[keys[name], pos] = value
+        cursor.execute(f"""
+            SELECT turbine, valid_at, winds FROM {FIELD_WEATHER_TABLE}
+            WHERE archive_sha256=%s AND valid_at >= %s AND valid_at < %s
+        """, (digest, start, end))
+        for name, when, winds in cursor:
+            pos, remainder = divmod(when - start, HOUR)
+            if remainder:
+                raise ValueError("Delivered weather is not on the hourly grid")
+            field[keys[name], pos] = winds
+    return power, field, grid
+
+
+def gfs_archived_counts(snapshot, grid, start, end, cycles):
+    _, begin, _ = day_times(start.date())
+    _, stop, _ = day_times(end.date())
+    with local_database().connect() as conn, conn.connection.driver_connection.cursor() as cursor:
+        counts = {}
+        for cycle in cycles:
+            archived, late = cursor.execute("""
+                SELECT count(*), count(*) FILTER (
+                    WHERE public_at > (
+                      ((valid_at AT TIME ZONE %s)::date - 1) + time '08:45'
+                    ) AT TIME ZONE %s
+                )
+                FROM research_nwp.fleet_gfs_d1
+                WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND valid_at >= %s AND valid_at < %s
+            """, (SITE_TZ.key, SITE_TZ.key, snapshot_key(snapshot, cycle), *grid, begin, stop)).fetchone()
+            counts[cycle] = dict(archived_hours=archived, archive_after_cutoff_hours=late)
+    return counts
+
+
+def confirmed_coordinates(delivery, cfg):
+    if sha256_of(delivery) != cfg["archive_sha256"]:
+        raise ValueError("Private delivery checksum differs from the registered archive")
+    with tarfile.open(delivery) as archive:
+        workbook, = [m for m in archive.getmembers()
+                     if m.isfile() and PurePosixPath(m.name).name == "机组坐标.xlsx"]
+        weather, = [m for m in archive.getmembers()
+                    if m.isfile() and PurePosixPath(m.name).name == "ALL_10_TURBINES_WEATHER.csv"]
+        with ZipFile(io.BytesIO(archive.extractfile(workbook).read())) as xlsx:
+            strings = ElementTree.fromstring(xlsx.read("xl/sharedStrings.xml"))
+            string_values = ["".join(t.text or "" for t in item.findall(".//{*}t"))
+                             for item in strings]
+            sheet = ElementTree.fromstring(xlsx.read("xl/worksheets/sheet1.xml"))
+            cells = []
+            for row in sheet.findall(".//{*}row"):
+                values = {}
+                for cell in row.findall("{*}c"):
+                    column = cell.attrib["r"].rstrip("0123456789")
+                    value = cell.findtext("{*}v")
+                    values[column] = string_values[int(value)] if cell.get("t") == "s" else value
+                cells.append(values)
+        if [cells[0][name] for name in ("A", "B", "C")] != ["机组号", "经度", "纬度"]:
+            raise ValueError("Unexpected site workbook columns")
+        coords = {row["A"]: (float(row["C"]), float(row["B"])) for row in cells[1:]}
+        if len(coords) != len(cells) - 1 or set(coords) != set(cfg["turbines"]):
+            raise ValueError("Workbook needs one coordinate per registered turbine")
+        with io.TextIOWrapper(archive.extractfile(weather), encoding="utf-8-sig") as stream:
+            seen = set()
+            for row in csv.DictReader(stream):
+                turbine = row["turbine_id"]
+                seen.add(turbine)
+                weather_coord = (float(row["latitude"]), float(row["longitude"]))
+                if not np.allclose(coords[turbine], weather_coord, rtol=0, atol=1e-5):
+                    raise ValueError("Weather and workbook coordinates differ")
+            if seen != coords.keys():
+                raise ValueError("Coordinate coverage differs from workbook")
+    return coords
+
+
+def confirmed_grid(delivery, cfg):
+    coords = confirmed_coordinates(delivery, cfg)
+    grids = {(round(4 * lat) / 4, round(4 * lon) / 4) for lat, lon in coords.values()}
+    if len(grids) != 1:
+        raise ValueError("The registered experiment requires a single shared nearest grid cell")
+    return grids.pop()
+
+
+def snapshot_key(snapshot, cycle):
+    return snapshot if cycle == 12 else f"{snapshot}:{cycle:02d}Z"
+
+
+def day_times(day, cycle=12):
+    valid_start = datetime.combine(day, clock(), SITE_TZ).astimezone(UTC)
+    issued_at = valid_start - (40 - cycle) * HOUR
+    cutoff = datetime.combine(day - DAY, D1_CUTOFF, SITE_TZ).astimezone(UTC)
+    return issued_at, valid_start, cutoff
+
+
+def local_database():
+    db = engine()
+    if (db.url.host, db.url.port, db.url.database) != ("127.0.0.1", 55432, "windpower"):
+        raise ValueError("Expected the local windpower development database")
+    return db
+
+
+def read_rows(cursor, snapshot, grid, left, right):
+    return cursor.execute(
+        f"SELECT {GFS_D1_COLUMNS} FROM {GFS_D1_TABLE} "
+        "WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND valid_at >= %s AND valid_at < %s "
+        "ORDER BY valid_at",
+        (snapshot, *grid, left, right),
+    ).fetchall()
+
+
+def load_ifs(first, end, *, allow_missing=False):
+    start_day, end_day = first.date(), end.date()
+    with local_database().connect() as connection, connection.connection.cursor() as cursor:
+        rows = cursor.execute(f"""
+            SELECT target_day, issued_at, valid_start, response_sha256, hourly FROM {IFS_D1_TABLE}
+            WHERE target_day >= %s AND target_day < %s ORDER BY target_day
+        """, (start_day, end_day)).fetchall()
+    expected = [start_day + i * DAY for i in range((end_day - start_day).days)]
+    if not allow_missing and [row[0] for row in rows] != expected:
+        raise ValueError(f"Incomplete IFS archive: {len(rows)}/{len(expected)} target days")
+    if any((issued, valid) != day_times(day)[:2] for day, issued, valid, _, _ in rows):
+        raise ValueError("IFS archive timestamps differ from registration")
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    weather = np.full((len(expected), 24, 4), np.nan)
+    for day, _, _, _, hourly in rows:
+        weather[(day - start_day).days] = np.array(hourly).reshape(24, 4)
+    return weather.reshape(-1, 4), digest

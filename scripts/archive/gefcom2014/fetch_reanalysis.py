@@ -13,7 +13,7 @@ from pathlib import Path
 
 import polars as pl
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / 'configs/sites.json'
 RAW = ROOT / 'data/external/power_raw'
 OUT = ROOT / 'data/external/reanalysis_hourly.csv'

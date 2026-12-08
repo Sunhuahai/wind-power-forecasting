@@ -13,15 +13,15 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 import numpy as np
-
-from scripts.import_fleet_gfs_d1 import (
-    DAY, HOUR, add_target_window_arguments, confirmed_coordinates, day_times, local_database, target_window,
+from windpower.fleet.data import (
+    DAY, HOUR, IFS_D1_TABLE as TABLE, SCADA_PROTOCOL as CONFIG, confirmed_coordinates, day_times,
+    load_ifs, local_database,
 )
-from scripts.run_fleet_scada_baseline import CONFIG
+from windpower.fleet.gfs_import import add_target_window_arguments, target_window
+
 
 URI = "https://single-runs-api.open-meteo.com/v1/forecast"
 VARIABLES = ("wind_speed_100m", "wind_direction_100m", "wind_speed_10m", "wind_direction_10m")
-TABLE = "research_nwp.fleet_ifs_d1"
 CREATE_TABLE = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     target_day date PRIMARY KEY,
@@ -72,23 +72,6 @@ def archive_query(center, day):
     return day, issued, valid, hashlib.sha256(body).hexdigest(), values.ravel().tolist()
 
 
-def load_ifs(first, end, *, allow_missing=False):
-    start_day, end_day = first.date(), end.date()
-    with local_database().connect() as connection, connection.connection.cursor() as cursor:
-        rows = cursor.execute(f"""
-            SELECT target_day, issued_at, valid_start, response_sha256, hourly FROM {TABLE}
-            WHERE target_day >= %s AND target_day < %s ORDER BY target_day
-        """, (start_day, end_day)).fetchall()
-    expected = [start_day + i * DAY for i in range((end_day - start_day).days)]
-    if not allow_missing and [row[0] for row in rows] != expected:
-        raise ValueError(f"Incomplete IFS archive: {len(rows)}/{len(expected)} target days")
-    if any((issued, valid) != day_times(day)[:2] for day, issued, valid, _, _ in rows):
-        raise ValueError("IFS archive timestamps differ from registration")
-    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
-    weather = np.full((len(expected), 24, 4), np.nan)
-    for day, _, _, _, hourly in rows:
-        weather[(day - start_day).days] = np.array(hourly).reshape(24, 4)
-    return weather.reshape(-1, 4), digest
 
 
 def main(args):

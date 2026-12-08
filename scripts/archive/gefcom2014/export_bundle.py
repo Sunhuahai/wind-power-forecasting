@@ -12,7 +12,7 @@ import joblib
 
 from windpower.serving.bundle import sha256
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 ID = 'ablation_20261114_v1'
 ABL = ROOT / 'artifacts/kpower_ablation' / ID
 REPRO = ROOT / 'artifacts/kpower_reproduction'

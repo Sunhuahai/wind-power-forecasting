@@ -11,12 +11,12 @@ from pathlib import Path, PurePosixPath
 
 from psycopg.types.json import Jsonb
 
-from scripts.import_fleet_gfs_d1 import local_database
-from scripts.run_fleet_scada_baseline import CONFIG
 from windpower.data.quality_scada import parse_number
 from windpower.data.scada_f01 import sha256_of
+from windpower.fleet.data import (
+    FIELD_WEATHER_TABLE as TABLE, SCADA_PROTOCOL as CONFIG, local_database,
+)
 
-TABLE = "research_nwp.fleet_field_hourly"
 WINDS = ("wind_speed_100m", "wind_direction_100m", "wind_speed_10m", "wind_direction_10m")
 
 

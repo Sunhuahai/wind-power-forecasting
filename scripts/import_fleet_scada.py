@@ -12,14 +12,14 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from zipfile import ZipFile
 
-from scripts.import_fleet_gfs_d1 import confirmed_grid, local_database
-from scripts.run_fleet_d1_accuracy80 import STATE_FIELDS
-from scripts.run_fleet_scada_baseline import CONFIG, ROW_FIELDS
-from windpower.data.quality_scada import FIELD_MAP, parse_number
+from windpower.data.quality_scada import parse_number
 from windpower.data.scada_f01 import sha256_of
 from windpower.data.scada_grid import STEP_MINUTES
+from windpower.fleet.data import (
+    ROW_FIELDS, SCADA_COLUMNS, SCADA_PROTOCOL as CONFIG, STATE_FIELDS, confirmed_grid,
+    local_database,
+)
 
-SCADA_COLUMNS = tuple(FIELD_MAP[field] for field in (ROW_FIELDS[2], *STATE_FIELDS))
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS research_scada;
 CREATE TABLE IF NOT EXISTS research_scada.fleet_deliveries (

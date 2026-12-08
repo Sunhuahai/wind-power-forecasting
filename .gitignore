@@ -2,6 +2,7 @@
 .env
 __pycache__/
 .pytest_cache/
+runs/
 data/raw/
 data/archive/
 *.egg-info/

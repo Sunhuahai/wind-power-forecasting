@@ -1,0 +1,185 @@
+import json
+from contextlib import nullcontext
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from windpower.data.scada_grid import STEP, STEPS_PER_DAY
+from windpower.evaluation.guangxi import BEIJING
+from windpower.fleet import data
+from windpower.fleet.evaluation import compare_days, power_bands, score_native_d1_proxy, score_resampled_d1_proxy
+from windpower.fleet.features import curve_inputs, daily_power_history, design, feature_rows
+from windpower.fleet.models import (
+    BaseFleetModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, inverse_denominator_weights,
+)
+from windpower.fleet.runners import d1_gfs_turbines
+
+
+def test_gfs_variables_and_release_cutoff(monkeypatch):
+    start = datetime(2025, 10, 21)
+    issued, valid, cutoff = data.day_times(start.date(), 18)
+    grid = (24.75, 109.25)
+    rows = [
+        ("registered:18Z", *grid, issued, valid, cutoff, "first", "etag", 3.0, 4.0),
+        ("registered:18Z", *grid, issued, valid + data.HOUR, cutoff + timedelta(seconds=1),
+         "late", "etag", 30.0, 40.0),
+    ]
+    connection = SimpleNamespace(connection=SimpleNamespace(cursor=lambda: nullcontext(object())))
+    monkeypatch.setattr(data, "local_database", lambda: SimpleNamespace(connect=lambda: nullcontext(connection)))
+    monkeypatch.setattr(data, "read_rows", lambda cursor, snapshot, grid, left, right: rows)
+
+    end = start + data.DAY
+    standard, digest = data.load_gfs("registered", grid, start, end, cycle=18, allow_missing=True)
+    extended, other_digest = data.load_gfs(
+        "registered", grid, start, end, cycle=18, allow_missing=True,
+        variables=("wind_v_100m", "wind_speed_100m", "wind_u_100m", "wind_direction_100m"),
+    )
+    assert standard.shape == (24, 2)
+    assert extended.shape == (24, 4)
+    assert standard[0, 0] == 5
+    np.testing.assert_array_equal(extended[0], [4, 5, 3, standard[0, 1]])
+    assert np.isnan(extended[1:]).all()
+    assert other_digest == digest
+
+    rows.extend(("registered:18Z", *grid, issued, valid + n * data.HOUR, cutoff, str(n), "etag", 3., 4.)
+                for n in range(2, 24))
+    with pytest.raises(ValueError, match="after cutoff"):
+        data.load_gfs("registered", grid, start, end, cycle=18)
+    rows[0] = (*rows[0][:3], cutoff + data.HOUR, *rows[0][4:])
+    with pytest.raises(ValueError, match="Invalid archive visibility"):
+        data.load_gfs("registered", grid, start, end, cycle=18, allow_missing=True)
+
+
+def test_scada_query_keeps_cutoff_inclusive_and_legacy_bound_exclusive(monkeypatch):
+    start = datetime(2025, 10, 20, 8, 30)
+    cutoff = start + STEP
+    cursor = MagicMock()
+    cursor.execute.return_value.fetchone.return_value = (24.75, 109.25)
+    cursor.__iter__.return_value = [("F01", start, 70.), ("F01", cutoff, 80.)]
+    connection = SimpleNamespace(connection=SimpleNamespace(
+        driver_connection=SimpleNamespace(cursor=lambda: nullcontext(cursor)),
+    ))
+    monkeypatch.setattr(data, "local_database", lambda: SimpleNamespace(connect=lambda: nullcontext(connection)))
+    cfg = dict(turbines=["F01"], archive_sha256="registered", partition="validation")
+    end = start + 3 * STEP
+    result, _ = data.read_scada_matrix(cfg, start, end, ["grid_active_power_kw"], scada_cutoff=cutoff)
+    query, params = cursor.execute.call_args.args
+    assert "observed_at <= %s" in query
+    assert params[-3:] == (start, end, cutoff)
+    np.testing.assert_array_equal(result[:, 0, 0], [70., 80., np.nan])
+
+    cursor.__iter__.return_value = [("F01", start, 70.)]
+    result, _ = data.read_scada_matrix(cfg, start, end, ["grid_active_power_kw"], observed_before=cutoff)
+    query, params = cursor.execute.call_args.args
+    assert "observed_at < %s" in query
+    assert "observed_at <= %s" not in query
+    assert params[-2:] == (start, cutoff)
+    np.testing.assert_array_equal(result[:, 0, 0], [70., np.nan, np.nan])
+
+
+def test_feature_rows_and_lightgbm_preserve_missing_history():
+    day = STEPS_PER_DAY
+    power = np.linspace(0, 500, 4 * day)
+    power[2 * day + 50] = np.nan
+    weather = np.column_stack((np.arange(96), np.linspace(15, 60, 96), np.ones(96)))
+    base = curve_inputs(power, weather, wind_columns=(2, 1))
+    np.testing.assert_array_equal(base[:, 0], 1)
+    history, covered = daily_power_history(power, 1, time(8, 30))
+    position = 3 * day
+    assert covered[3]
+    assert history[3, -1] == power[2 * day + 51]
+    with pytest.raises(ValueError, match="cutoff"):
+        daily_power_history(power, 1, time(8, 50))
+    rows = design(base, history, np.arange(position, position + day), 1)
+    assert np.isnan(rows[:, -2]).all()
+    assert not feature_rows(rows).any()
+    assert feature_rows(rows, allow_nan=True).all()
+
+    model = LightGBMFleetModel(dict(n_estimators=5, min_child_samples=5, n_jobs=1, verbosity=-1), capacity_kw=500)
+    assert model.fit(rows, power[position:]) is model
+    assert np.isfinite(model.predict(rows)).all()
+    assert np.isnan(rows[:, -2]).all()
+
+
+def test_fleet_model_interface_weights_and_opt_in_postprocessing():
+    with pytest.raises(TypeError):
+        BaseFleetModel()
+    reference = np.array([-50., 20., 100.])
+    expected = np.array([25., 25., 1.])
+    np.testing.assert_allclose(inverse_denominator_weights(reference, 100.), expected / expected.mean())
+
+    x = np.linspace(1., 17., 80)[:, None]
+    y = np.linspace(20., 1200., len(x))
+    curve = json.loads(Path("configs/fleet_day_ahead_curve.json").read_text())
+    physics = json.loads(Path("configs/physics-experiment.json").read_text())["physics"]
+    tree = dict(n_estimators=10, min_child_samples=5, n_jobs=1, verbosity=-1)
+    for cls, settings, options in (
+        (WeightedCurveModel, curve, {}),
+        (PhysicsCurveModel, physics, {}),
+        (LightGBMFleetModel, tree, {"capacity_kw": 1200}),
+    ):
+        estimator = cls(settings, **options)
+        clipped = cls(settings, **options, prediction_bounds=(0., 250.))
+        assert isinstance(estimator, BaseFleetModel)
+        assert estimator.fit(x, y) is estimator
+        prediction = estimator.predict(x)
+        assert prediction.shape == y.shape and prediction.max() > 250.
+        np.testing.assert_array_equal(clipped.fit(x, y).predict(x), np.clip(prediction, 0., 250.))
+
+    early = LightGBMFleetModel(tree, capacity_kw=1200, early_stopping_rounds=2)
+    with pytest.raises(ValueError, match="validation fold"):
+        early.fit(x[:60], y[:60])
+    early.fit(x[:60], y[:60], validation=(x[60:], y[60:]))
+    assert 1 <= early.booster_.best_iteration <= tree["n_estimators"]
+
+
+def test_paired_daily_scores_keep_gaps_and_raw_bands_use_identical_points():
+    day = STEPS_PER_DAY
+    actual = np.full(9 * day, 1000.)
+    baseline = np.full(8 * day, 550.)
+    candidate = np.full(8 * day, 650.)
+    candidate[3 * day] = np.nan
+    models = {"base": baseline, "curve_selected": candidate}
+    report = score_native_d1_proxy(actual, models, day, datetime(2025, 10, 20))
+    assert report["paired_points"] == 8 * day - 1
+    assert report["complete_days"] == 7
+    assert report["days"][3]["proxy_accuracy"] == {}
+    comparison = compare_days(report, "base")
+    assert comparison["improved_days"] == comparison["newly_passing_days"] == 7
+    assert comparison["accuracy_difference_95pct"] == pytest.approx([.1, .1])
+    high = power_bands(actual[day:], models, 1000)["at_least_80pct"]
+    assert high["n"] == high["metrics_mw"]["base"]["n"] == high["metrics_mw"]["curve_selected"]["n"]
+
+
+def test_resampled_proxy_uses_overlap_and_marks_missing_intervals():
+    day = date(2025, 10, 21)
+    issued = datetime(2025, 10, 20, 8, 45, tzinfo=BEIJING)
+    actual = np.tile([100., 400., 700.], 48)
+    forecast = actual + 100.
+    options = dict(issued_at=issued, capacity_kw=1000., assume_interval_start=True)
+    score = score_resampled_d1_proxy(day, actual, forecast, **options)
+    assert score["evaluation_scope"] == "15m_resampled_from_10m_research_proxy"
+    assert score["scored_target_count"] == 96
+    assert score["MAE_mw"] == pytest.approx(.1)
+    assert score["GX_policy_accuracy"] == pytest.approx(1 - np.sqrt((.5**2 + (1/6)**2) / 2))
+
+    forecast[1] = np.nan  # The middle 10-minute interval overlaps both quarter hours.
+    incomplete = score_resampled_d1_proxy(day, actual, forecast, **options)
+    assert incomplete["scored_target_count"] == 94
+    assert incomplete["GX_policy_accuracy"] is None
+
+
+def test_registered_runner_default_stops_before_test_observations(monkeypatch):
+    protocol = json.loads(d1_gfs_turbines.PROTOCOL.read_text())
+
+    def check_query(cfg, start, end, fields, **kwargs):
+        assert end == datetime.fromisoformat(protocol["test_start"])
+        raise StopIteration
+
+    monkeypatch.setattr(d1_gfs_turbines, "read_scada_matrix", check_query)
+    with pytest.raises(StopIteration):
+        d1_gfs_turbines.run()

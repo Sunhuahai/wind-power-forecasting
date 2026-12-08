@@ -14,8 +14,10 @@ from zoneinfo import ZoneInfo
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 STEP = timedelta(minutes=15)
+PUBLIC_RULE = "GX_WIND_PUBLIC_2025"
+CAPACITY_FLOOR_FRACTION = 0.2
 POLICIES = {
-    "GX_WIND_PUBLIC_2025": {
+    PUBLIC_RULE: {
         "status": "published_rule",
         "thresholds": {"day_ahead": 0.60, "ultra_short": 0.65},
         "ultra_short_mode": "mean_then_daily_rmse",
@@ -85,7 +87,7 @@ def score_day(
     observations: list[Observation],
     forecasts: list[Forecast],
     *,
-    rule_version: str = "GX_WIND_PUBLIC_2025",
+    rule_version: str = PUBLIC_RULE,
 ) -> dict:
     """按完整 96 点日返回模型评估结果，不把不完整日当作正式成绩。
 
@@ -175,7 +177,7 @@ def score_day(
         if reference is None:
             missing_observations += 1
             continue
-        denom = max(reference, 0.2 * capacity_mw)
+        denom = max(reference, CAPACITY_FLOOR_FRACTION * capacity_mw)
         if product == "day_ahead" and slots:
             issued, value = next(iter(slots.items()))
             minutes = (t - issued).total_seconds() / 60

@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from matplotlib.ticker import MultipleLocator, FormatStrFormatter
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 REGISTRY = ROOT / "docs/归档/gefcom2014/optimization-progress.json"
 OUT = ROOT / "docs/归档/gefcom2014/figures/optimization-progress"
 

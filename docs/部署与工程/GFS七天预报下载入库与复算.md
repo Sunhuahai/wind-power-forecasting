@@ -133,3 +133,5 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python \
 ```
 
 三模型命令比较加权功率曲线、物理曲线和 LightGBM。历史窗口命令比较只用单点历史功率，以及添加原始 2、5、10 天历史的 LightGBM。可用 `--workers` 和 `--threads` 控制后者的并发。样例日预测导出包含十台风机，按 `turbine=F01` 筛选即可。W49 按原登记的 GFS 18Z 日前风速和风向复算。温湿压、80 米风、地面阵风和 D+2 至 D+7 的预报点保存在七天数据表，可用于后续实验。算法参数、时间边界和字段映射见 `configs/fleet_d1_gfs_turbines.json`、`configs/fleet_d1_gfs_history_windows.json` 和 W49 详报。
+
+三模型和历史窗口命令默认生成验证期报告。复算 W49 已登记的测试期报告时，向相应命令传入 `--unlock-test`。
