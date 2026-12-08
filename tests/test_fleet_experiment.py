@@ -259,3 +259,19 @@ def test_training_cleaning_counts_only_high_wind_near_zero_training_labels(monke
     assert seen["y"] is power and seen["validation"] is inner
     np.testing.assert_array_equal(seen["multiplier"], [.25, 1., .25, 1.])
     assert model.downweighted_points_ == 2
+
+
+def test_weight_search_uses_initial_inner_fold_and_refits_all_past_labels(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    config["model"]["early_stopping"] = {"rounds": 2, "inner_validation_days": 1}
+    config["model"]["weight_search"] = {"exponents": [0., 2.], "floors": [.2, .25],
+                                        "objectives": ["regression", "huber"], "regularization": [10.]}
+    config.update(retrain_mode="expanding", retrain_schedule={"step_days": 2})
+    output = tmp_path / "weight_search"
+    _invoke_run(config, path, output)
+    first, second = json.loads((output / "manifest.json").read_text())["fits"]
+    assert first["train_end_exclusive"] == "2025-01-07"
+    assert first["training_points"]["F01"] == 4 * STEPS_PER_DAY
+    assert second["training_points"]["F01"] == 6 * STEPS_PER_DAY
+    assert first["weight_search_profiles"] == second["weight_search_profiles"]
+    assert first["weight_search_profiles"]["F01"]["n_estimators"] >= 1

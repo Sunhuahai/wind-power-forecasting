@@ -12,7 +12,9 @@ from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
     D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, design, feature_rows,
 )
-from windpower.fleet.models import LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, suspect_operation_weights
+from windpower.fleet.models import (
+    LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, search_lightgbm, suspect_operation_weights,
+)
 
 
 @dataclass(frozen=True)
@@ -73,8 +75,11 @@ class FeaturePanel:
         return matrix
 
     def labeled(self, period: slice, identity: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
-        positions = period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
+        positions = self.label_positions(period)
         return self.at(positions, identity), self.power[positions]
+
+    def label_positions(self, period: slice) -> np.ndarray:
+        return period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
 
 
 def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> FeaturePanel:
@@ -109,7 +114,7 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> Fe
     return FeaturePanel(base, history, days, eligible, power)
 
 
-def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None):
+def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None, *, profile=None):
     if not len(train[1]) or (inner is not None and not len(inner[1])):
         raise ValueError("The selected training or inner validation window has no eligible labels")
     params = settings["params"]
@@ -120,8 +125,13 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
         bounds = (0., capacity_kw)
     if settings["type"] == "lightgbm":
         early = settings.get("early_stopping")
+        weights = {}
+        if profile is not None:
+            params = params | {key: profile[key] for key in ("objective", "reg_lambda", "n_estimators")}
+            weights.update(weight_exponent=profile["exponent"], weight_floor=profile["floor"])
+            early = None
         model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,
-                                  early_stopping_rounds=early["rounds"] if early else None)
+                                  early_stopping_rounds=early["rounds"] if early else None, **weights)
         cleaning = settings.get("training_cleaning")
         multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity_kw, cleaning) if cleaning else None
         model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
@@ -130,6 +140,27 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
         model = WeightedCurveModel(params, exponent=2 if weighted else 0, prediction_bounds=bounds)
         return model.fit(*train, capacity_kw=capacity_kw)
     return PhysicsCurveModel(params, prediction_bounds=bounds).fit(*train)
+
+
+def _fit_turbine_window(settings, panel, window, profile):
+    training = window.training
+    if settings.get("weight_search"):
+        past = slice(training.start, window.inner_validation.stop)
+        if profile is None:
+            capacity = training_capacity_kw(panel.power[training])
+            train = panel.labeled(training, None)
+            inner = panel.labeled(window.inner_validation, None)
+            if not len(train[1]) or not len(inner[1]):
+                raise ValueError("Weight search requires finite training and inner-fold labels")
+            cleaning = settings.get("training_cleaning")
+            multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity, cleaning) if cleaning else None
+            profile = search_lightgbm(settings, capacity, train, inner, panel.label_positions(window.inner_validation),
+                                      multiplier)
+        training = past
+    train = panel.labeled(training, None)
+    inner = panel.labeled(window.inner_validation, None) if window.inner_validation and profile is None else None
+    capacity = training_capacity_kw(panel.power[training])
+    return _fit_model(settings, capacity, train, inner, profile=profile), len(train[1]), profile
 
 
 def _predict_panel(model, panel: FeaturePanel, period: slice, identity, output: np.ndarray) -> None:
@@ -155,6 +186,7 @@ def fit_day_ahead(
     settings = document["model"]
     forecasts = np.full_like(power, np.nan)
     fit_records = []
+    profiles = {}
     panels = [_day_ahead_panel(values, weather, document) for values in power.T]
     for window in schedule:
         sizes = {}
@@ -171,19 +203,21 @@ def fit_day_ahead(
         else:
             for turbine, panel, output in zip(turbines, panels, forecasts.T, strict=True):
                 try:
-                    train = panel.labeled(window.training, None)
-                    inner = panel.labeled(window.inner_validation, None) if window.inner_validation else None
-                    capacity = training_capacity_kw(panel.power[window.training])
-                    model = _fit_model(settings, capacity, train, inner)
+                    model, size, profile = _fit_turbine_window(settings, panel, window, profiles.get(turbine))
                     _predict_panel(model, panel, window.prediction, None, output)
-                    sizes[turbine] = len(train[1])
+                    sizes[turbine] = size
+                    if profile is not None:
+                        profiles[turbine] = profile
                     if settings.get("training_cleaning"):
                         downweighted[turbine] = model.downweighted_points_
                 except ValueError as exc:
                     raise ValueError(f"{turbine}: {exc}") from exc
+        fit_end = window.inner_validation.stop if settings.get("weight_search") else window.training.stop
         fit_records.append({"training_points": sizes,
                             "train_end_exclusive": (config.windows.train_start
-                                                    + timedelta(days=window.training.stop // STEPS_PER_DAY)).isoformat()})
+                                                    + timedelta(days=fit_end // STEPS_PER_DAY)).isoformat()})
+        if profiles:
+            fit_records[-1]["weight_search_profiles"] = dict(profiles)
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
     return forecasts, fit_records

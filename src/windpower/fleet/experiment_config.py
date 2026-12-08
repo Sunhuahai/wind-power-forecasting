@@ -113,6 +113,11 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         train_length = (windows.train_end_exclusive - windows.train_start).days
         if train_length <= early["inner_validation_days"] + windows.gap_days:
             raise ValueError("Early stopping needs an inner fold and gap within the training window")
+    if model.get("weight_search") and (
+        model_type != "lightgbm" or model["scope"] != "per_turbine" or not early or "reg_lambda" not in model["params"]
+        or model["weight_mode"] != "guangxi_inverse_denominator_squared"
+    ):
+        raise ValueError("Weight search requires weighted per-turbine LightGBM, regularization and early stopping")
     if bounds := model.get("prediction_bounds_kw"):
         if model.get("clip_to_training_capacity"):
             raise ValueError("Use fixed prediction bounds or training-capacity clipping")

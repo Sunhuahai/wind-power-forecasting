@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from itertools import product
 
 import numpy as np
 from lightgbm import LGBMRegressor, early_stopping
@@ -38,9 +39,11 @@ class BaseFleetModel(ABC):
         return np.clip(prediction, *self.prediction_bounds)
 
 
-def inverse_denominator_weights(reference: np.ndarray, capacity_kw: float, exponent: float = 2) -> np.ndarray:
+def inverse_denominator_weights(
+    reference: np.ndarray, capacity_kw: float, exponent: float = 2, floor: float = CAPACITY_FLOOR_FRACTION,
+) -> np.ndarray:
     """Use mean-one weights based on the Guangxi denominator and training capacity."""
-    denominator = np.maximum(reference / capacity_kw, CAPACITY_FLOOR_FRACTION)
+    denominator = np.maximum(reference / capacity_kw, floor)
     weights = denominator ** (-exponent)
     return weights / weights.mean()
 
@@ -128,7 +131,7 @@ class LightGBMFleetModel(BaseFleetModel):
     def __init__(
         self, settings: dict, *, capacity_kw: float, prediction_threads: int = 1,
         early_stopping_rounds: int | None = None, prediction_bounds=None,
-        weighted: bool = True,
+        weighted: bool = True, weight_exponent: float = 2, weight_floor: float = CAPACITY_FLOOR_FRACTION,
     ):
         super().__init__(prediction_bounds=prediction_bounds)
         self.settings = settings
@@ -136,11 +139,14 @@ class LightGBMFleetModel(BaseFleetModel):
         self.prediction_threads = prediction_threads
         self.early_stopping_rounds = early_stopping_rounds
         self.weighted = weighted
+        self.weight_exponent = weight_exponent
+        self.weight_floor = weight_floor
 
     def fit(
         self, features: np.ndarray, power: np.ndarray, *,
         validation: tuple[np.ndarray, np.ndarray] | None = None,
         training_multiplier: np.ndarray | None = None,
+        validation_metric=None,
     ) -> LightGBMFleetModel:
         """Use a caller-supplied later inner fold when early stopping is enabled."""
         options = {}
@@ -153,9 +159,11 @@ class LightGBMFleetModel(BaseFleetModel):
                 "callbacks": [early_stopping(self.early_stopping_rounds, verbose=False)],
             }
             if self.weighted:
-                options["eval_sample_weight"] = [inverse_denominator_weights(validation_y, self.capacity_kw)]
+                options["eval_sample_weight"] = [self._weights(validation_y)]
+            if validation_metric is not None:
+                options["eval_metric"] = validation_metric
         model = LGBMRegressor(**self.settings)
-        weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+        weights = self._weights(power) if self.weighted else None
         if training_multiplier is not None:
             weights = training_multiplier if weights is None else weights * training_multiplier
             weights = weights / weights.mean()
@@ -163,8 +171,43 @@ class LightGBMFleetModel(BaseFleetModel):
         self.booster_ = model.booster_
         return self
 
+    def _weights(self, power):
+        return inverse_denominator_weights(power, self.capacity_kw, self.weight_exponent, self.weight_floor)
+
     def predict(self, features: np.ndarray) -> np.ndarray:
         return self._postprocess(self.booster_.predict(features, num_threads=self.prediction_threads))
+
+
+def search_lightgbm(settings, capacity_kw, train, inner, inner_positions, multiplier) -> dict:
+    """Select one loss/weight profile on a chronological training-only holdout."""
+    search = settings["weight_search"]
+    _, groups, counts = np.unique(inner_positions // STEPS_PER_DAY, return_inverse=True, return_counts=True)
+    complete_days = counts == STEPS_PER_DAY
+    denominator = np.maximum(inner[1], CAPACITY_FLOOR_FRACTION * capacity_kw)
+
+    def daily_error(y, prediction):
+        squared = ((prediction - y) / denominator) ** 2
+        errors = np.sqrt(np.bincount(groups, weights=squared) / counts)
+        selected = errors[complete_days] if complete_days.any() else errors
+        return "gx_daily_error", float(selected.mean()), False
+
+    def fit(exponent, floor, objective, regularization):
+        params = settings["params"] | {"objective": objective, "reg_lambda": regularization, "metric": "None"}
+        tree = LightGBMFleetModel(params, capacity_kw=capacity_kw, weight_exponent=exponent,
+                                 weight_floor=floor, early_stopping_rounds=settings["early_stopping"]["rounds"])
+        tree.fit(*train, validation=inner, training_multiplier=multiplier, validation_metric=daily_error)
+        score = daily_error(inner[1], tree.predict(inner[0]))[1]
+        return score, {"exponent": exponent, "floor": floor, "objective": objective,
+                       "reg_lambda": regularization, "n_estimators": int(tree.booster_.best_iteration)}
+
+    original = settings["params"]["reg_lambda"]
+    scores = [fit(exponent, floor, objective, original)
+              for exponent, floor, objective in product(search["exponents"], search["floors"], search["objectives"])
+              if exponent != 0 or floor == search["floors"][0]]
+    best = min(scores, key=lambda pair: pair[0])[1]
+    scores.extend(fit(best["exponent"], best["floor"], best["objective"], strength)
+                  for strength in search["regularization"] if strength != original)
+    return min(scores, key=lambda pair: pair[0])[1]
 
 
 def fit_curves(inputs, power, fit_stop, eval_start, eval_end, exponents, protocol, *, policy_reference=None,

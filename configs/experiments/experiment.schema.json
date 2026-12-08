@@ -117,6 +117,17 @@
           "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
         },
         "clip_to_training_capacity": {"type": "boolean"},
+        "weight_search": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["exponents", "floors", "objectives", "regularization"],
+          "properties": {
+            "exponents": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "minimum": 0}},
+            "floors": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}},
+            "objectives": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["regression", "huber"]}},
+            "regularization": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "minimum": 0}}
+          }
+        },
         "training_cleaning": {
           "type": "object",
           "additionalProperties": false,
