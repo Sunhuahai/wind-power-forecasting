@@ -11,7 +11,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from windpower.data.scada_grid import STEP_MINUTES
-from windpower.fleet.data import D1_CUTOFF, GFS_VARIABLES, GFS_WIND_VARIABLES
+from windpower.fleet.data import D1_CUTOFF, GFS_D1_EXTRA_FIELDS, GFS_VARIABLES, GFS_WIND_VARIABLES
 from windpower.fleet.features import D1_CURVE_GROUPS
 
 
@@ -81,13 +81,15 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     if variables.difference(GFS_VARIABLES):
         raise ValueError("Requested GFS fields are unavailable from the registered D+1 archive")
     if not (any(groups[name] for name in D1_CURVE_GROUPS)
-            or groups.get("extra_weather") or groups.get("history_window")):
+            or groups.get("extra_weather") or groups.get("history_window") or groups.get("daily_weather_context")):
         raise ValueError("At least one feature group is required")
     required = set(groups.get("extra_weather", ()))
     if groups["wind_speed"] or groups["wind_direction_components"]:
         required.add(GFS_WIND_VARIABLES[0])
     if groups["wind_direction_components"]:
         required.add(GFS_WIND_VARIABLES[1])
+    if groups.get("daily_weather_context"):
+        required.update((*GFS_WIND_VARIABLES, *GFS_D1_EXTRA_FIELDS))
     if not required <= variables:
         raise ValueError(f"Missing configured GFS fields: {sorted(required - variables)}")
     if history := groups.get("history_window"):

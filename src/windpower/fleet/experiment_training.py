@@ -7,10 +7,10 @@ from datetime import date, time, timedelta
 import numpy as np
 
 from windpower.data.scada_grid import STEPS_PER_DAY
-from windpower.fleet.data import GFS_WIND_VARIABLES, training_capacity_kw
+from windpower.fleet.data import GFS_D1_EXTRA_FIELDS, GFS_WIND_VARIABLES, training_capacity_kw
 from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
-    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, design, feature_rows,
+    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, design, feature_rows,
 )
 from windpower.fleet.models import LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel
 
@@ -69,6 +69,10 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> Fe
     if extra := groups.get("extra_weather"):
         hourly_extra = weather[:, [columns[name] for name in extra]]
         base = np.column_stack((base, np.repeat(hourly_extra, STEPS_PER_HOUR, axis=0)))
+    if groups.get("daily_weather_context"):
+        context = daily_weather_context(*(weather[:, columns[name]] for name in (*GFS_WIND_VARIABLES,
+                                                                                    *GFS_D1_EXTRA_FIELDS)))
+        base = np.column_stack((base, context))
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
     eligible = feature_rows(base, allow_nan=allow_nan)

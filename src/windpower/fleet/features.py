@@ -78,6 +78,24 @@ def daily_power_history(
     return history, covered
 
 
+def daily_weather_context(speed, direction, u80, v80, gust) -> np.ndarray:
+    """Derive hourly weather context using only the target day's issued run."""
+    days = speed.reshape(-1, 24)
+    angles = direction.reshape(-1, 24)
+    columns = [u80, v80, gust, speed - np.hypot(u80, v80), gust - speed]
+    hours = np.arange(24)
+    for lag in (1, 3, 6):
+        left = np.maximum(hours - lag, 0)
+        right = np.minimum(hours + lag, 23)
+        past = (days - days[:, left]) / np.maximum(hours - left, 1)
+        future = (days[:, right] - days) / np.maximum(right - hours, 1)
+        turn = (angles[:, right] - angles[:, left] + 180) % 360 - 180
+        columns.extend((past.ravel(), future.ravel(), turn.ravel()))
+    stats = (days.mean(axis=1), days.max(axis=1), days.std(axis=1), *np.quantile(days, [.25, .5, .75], axis=1))
+    columns.extend(np.repeat(value, 24) for value in stats)
+    return np.repeat(np.column_stack(columns), STEPS_PER_HOUR, axis=0)
+
+
 def design(base: np.ndarray, history: np.ndarray, positions: np.ndarray, days: int) -> np.ndarray:
     """Append the selected history window to caller-selected rows, including NaNs."""
     width = days * STEPS_PER_DAY

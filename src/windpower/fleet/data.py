@@ -30,6 +30,7 @@ HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 D1_CUTOFF = clock(8, 45)
 GFS_D1_TABLE = "research_nwp.fleet_gfs_d1"
+GFS_SEVEN_DAY_TABLE = "research_nwp.fleet_gfs_7d"
 GFS_D1_COLUMNS = "snapshot, grid_lat, grid_lon, issued_at, valid_at, public_at, grib_key, grib_etag, u100, v100"
 IFS_D1_TABLE = "research_nwp.fleet_ifs_d1"
 FIELD_WEATHER_TABLE = "research_nwp.fleet_field_hourly"
@@ -42,7 +43,8 @@ _GFS_VARIABLES = {
     "wind_u_100m": lambda row: row[8],
     "wind_v_100m": lambda row: row[9],
 }
-GFS_VARIABLES = tuple(_GFS_VARIABLES)
+GFS_D1_EXTRA_FIELDS = ("wind_u_80m", "wind_v_80m", "wind_gust_surface")
+GFS_VARIABLES = (*_GFS_VARIABLES, *GFS_D1_EXTRA_FIELDS)
 
 
 def training_capacity_kw(train_power: np.ndarray) -> float:
@@ -134,13 +136,18 @@ def load_gfs(snapshot, grid, start, end, *, cycle=12, allow_missing=False, varia
     when allow_missing is enabled.
     """
     variables = tuple(variables)
-    if not variables or not set(variables) <= _GFS_VARIABLES.keys():
+    if not variables or not set(variables) <= set(GFS_VARIABLES):
         raise ValueError("Expected registered GFS variables")
-    read_variables = [_GFS_VARIABLES[name] for name in variables]
+    extended = not set(variables) <= _GFS_VARIABLES.keys()
+    extractors = dict(_GFS_VARIABLES)
+    for index, name in enumerate(GFS_D1_EXTRA_FIELDS, start=10):
+        extractors[name] = lambda row, index=index: row[index]
     left = day_times(start.date())[1]
     right = day_times(end.date())[1]
     with local_database().connect() as conn, conn.connection.cursor() as cursor:
-        rows = read_rows(cursor, snapshot_key(snapshot, cycle), grid, left, right)
+        key = snapshot_key(snapshot, cycle)
+        rows = (read_extended_gfs_rows(cursor, key, snapshot, grid, left, right)
+                if extended else read_rows(cursor, key, grid, left, right))
     expected = [left + i * HOUR for i in range((end - start) // HOUR)]
     if not allow_missing and [row[4] for row in rows] != expected:
         raise ValueError(f"Snapshot is incomplete: have {len(rows)} of {len(expected)} hours")
@@ -159,7 +166,7 @@ def load_gfs(snapshot, grid, start, end, *, cycle=12, allow_missing=False, varia
             raise ValueError(f"Archive timestamp after cutoff at hour {hour}")
         if not np.isfinite(row[8:10]).all():
             raise ValueError("The archive snapshot has non-finite winds")
-        weather[hour] = [read(row) for read in read_variables]
+        weather[hour] = [extractors[name](row) for name in variables]
     digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
     return weather, digest
 
@@ -429,6 +436,26 @@ def read_rows(cursor, snapshot, grid, left, right):
         "ORDER BY valid_at",
         (snapshot, *grid, left, right),
     ).fetchall()
+
+
+def read_extended_gfs_rows(cursor, d1_snapshot, snapshot, grid, left, right):
+    """Read supplemental fields from the same run, lead and GRIB object."""
+    return cursor.execute(f"""
+        SELECT d.snapshot, d.grid_lat, d.grid_lon, d.issued_at, d.valid_at, d.public_at,
+               d.grib_key, d.grib_etag, d.u100, d.v100,
+               w.wind_u_80m, w.wind_v_80m, w.wind_gust_surface
+        FROM {GFS_D1_TABLE} d
+        LEFT JOIN {GFS_SEVEN_DAY_TABLE} w
+          ON w.snapshot = %s AND w.grid_lat = d.grid_lat AND w.grid_lon = d.grid_lon
+          AND w.issued_at = d.issued_at AND w.valid_at = d.valid_at
+          AND w.lead_hour = EXTRACT(EPOCH FROM (d.valid_at - d.issued_at)) / 3600
+          AND w.grib_key = d.grib_key AND w.grib_etag = d.grib_etag
+          AND w.public_at <= ((d.valid_at AT TIME ZONE 'Asia/Shanghai')::date - 1 + time '08:45')
+                             AT TIME ZONE 'Asia/Shanghai'
+        WHERE d.snapshot = %s AND d.grid_lat = %s AND d.grid_lon = %s
+          AND d.valid_at >= %s AND d.valid_at < %s
+        ORDER BY d.valid_at
+    """, (snapshot, d1_snapshot, *grid, left, right)).fetchall()
 
 
 def load_ifs(first, end, *, allow_missing=False):

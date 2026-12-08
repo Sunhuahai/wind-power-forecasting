@@ -12,7 +12,7 @@ from windpower.data.scada_grid import STEP, STEPS_PER_DAY
 from windpower.evaluation.guangxi import BEIJING
 from windpower.fleet import data
 from windpower.fleet.evaluation import compare_days, power_bands, score_native_d1_proxy, score_resampled_d1_proxy
-from windpower.fleet.features import curve_inputs, daily_power_history, design, feature_rows
+from windpower.fleet.features import curve_inputs, daily_power_history, daily_weather_context, design, feature_rows
 from windpower.fleet.models import (
     BaseFleetModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, inverse_denominator_weights,
 )
@@ -79,6 +79,26 @@ def test_scada_query_keeps_cutoff_inclusive_and_legacy_bound_exclusive(monkeypat
     assert "observed_at <= %s" not in query
     assert params[-2:] == (start, cutoff)
     np.testing.assert_array_equal(result[:, 0, 0], [70., np.nan, np.nan])
+
+
+def test_daily_weather_context_stays_inside_issued_day():
+    speed = np.r_[np.arange(24.), np.full(24, 1000.)]
+    direction = np.r_[350., 10., np.full(46, 10.)]
+    context = daily_weather_context(speed, direction, np.ones(48), np.zeros(48), speed + 2)
+    assert context[0, 7] == 20
+    np.testing.assert_array_equal(context[23 * 6, 5:8], [1, 0, 0])
+    assert context[23 * 6, 14] == 11.5
+    assert context[24 * 6, 14] == 1000
+
+
+def test_extended_weather_uses_same_grib_and_cutoff():
+    cursor = MagicMock()
+    begin = datetime(2025, 10, 20)
+    data.read_extended_gfs_rows(cursor, "snapshot:18Z", "snapshot", (24., 109.), begin, begin + data.DAY)
+    query, params = cursor.execute.call_args.args
+    assert "w.issued_at = d.issued_at" in query and "w.grib_etag = d.grib_etag" in query
+    assert "w.public_at <=" in query
+    assert params == ("snapshot", "snapshot:18Z", 24., 109., begin, begin + data.DAY)
 
 
 def test_feature_rows_and_lightgbm_preserve_missing_history():
