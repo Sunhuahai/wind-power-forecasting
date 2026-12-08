@@ -101,6 +101,16 @@
         "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
+        "ensemble": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["block_days", "folds", "members"],
+          "properties": {
+            "block_days": {"type": "integer", "minimum": 1},
+            "folds": {"type": "integer", "minimum": 2},
+            "members": {"type": "array", "minItems": 1, "items": {"$ref": "#/properties/model"}}
+          }
+        },
         "reconcile": {
           "type": "object",
           "additionalProperties": false,

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 from lightgbm import LGBMRegressor, early_stopping
+from scipy.optimize import minimize
 from scipy.special import ndtr
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
@@ -305,6 +306,44 @@ class DaySequenceModel:
             hidden *= ndtr(hidden)
             result = (hidden @ weight2.T + bias2).astype(float) * self.capacity_kw
         return np.clip(result, *self.prediction_bounds) if self.prediction_bounds else result
+
+
+def fit_fleet_blend(actual, predictions, capacity_kw):
+    """Fit nonnegative sum-to-one weights on common complete OOF days."""
+    actual = actual.reshape(-1, STEPS_PER_DAY)
+    predictions = predictions.reshape(*actual.shape, -1)
+    complete = np.isfinite(actual).all(axis=1) & np.isfinite(predictions).all(axis=(1, 2))
+    if not complete.any():
+        raise ValueError("No common complete training OOF days for ensemble weights")
+    target = actual[complete]
+    errors = ((predictions[complete] - target[:, :, None])
+              / np.maximum(target, CAPACITY_FLOOR_FRACTION * capacity_kw)[:, :, None])
+    n_members = predictions.shape[-1]
+
+    def loss(weights):
+        residual = errors @ weights
+        rmse = np.sqrt(np.mean(residual ** 2, axis=1) + 1e-12)
+        gradient = ((errors * residual[:, :, None]).mean(axis=1) / rmse[:, None]).mean(axis=0)
+        return rmse.mean(), gradient
+
+    result = minimize(loss, np.full(n_members, 1. / n_members), method="SLSQP", jac=True,
+                      bounds=[(0., 1.)] * n_members,
+                      constraints=[{"type": "eq", "fun": lambda weights: weights.sum() - 1.}],
+                      options={"ftol": 1e-10})
+    if not result.success:
+        raise ValueError(f"Could not fit OOF ensemble weights: {result.message}")
+    values = np.maximum(result.x, 0.)
+    return values / values.sum(), int(complete.sum())
+
+
+def blend_with_incumbent(predictions, weights):
+    """Blend available members on incumbent rows, retaining its coverage."""
+    prediction = np.stack(predictions, axis=-1)
+    available = np.isfinite(prediction)
+    total = available @ weights
+    combined = np.where(available, prediction, 0.) @ weights
+    incumbent = prediction[..., 0]
+    return np.divide(combined, total, out=incumbent.copy(), where=np.isfinite(incumbent) & (total > 0))
 
 
 def search_lightgbm(settings, capacity_kw, train, inner, inner_positions, multiplier) -> dict:

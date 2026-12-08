@@ -104,7 +104,9 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
             pl.Series("prediction_kw", predicted.T.ravel(), nan_to_null=True),
         ))
         if fleet_estimate is not None:
-            metrics[split]["fleet_sum"]["prediction_source"] = config["model"]["fleet_head"]
+            metrics[split]["fleet_sum"]["prediction_source"] = (
+                "ensemble" if config["model"].get("ensemble") else config["model"]["fleet_head"]
+            )
             fleet_frames.append(prediction_grid([FLEET_KEY], first, stop).with_columns(
                 pl.lit(split).alias("split"),
                 pl.Series("actual_kw", actual.sum(axis=1), nan_to_null=True),
@@ -128,7 +130,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
     if online is not None:
         manifest["online_state_sha256"] = hashlib.sha256(np.asarray(online, dtype="<f8", order="C").tobytes()).hexdigest()
     if fleet_frames:
-        manifest["fleet_prediction_source"] = config["model"]["fleet_head"]
+        manifest["fleet_prediction_source"] = "ensemble" if config["model"].get("ensemble") else config["model"]["fleet_head"]
     if config["model"]["type"] == "catboost":
         manifest["environment"]["catboost"] = version("catboost")
     if config["model"]["type"] == "day_torch":

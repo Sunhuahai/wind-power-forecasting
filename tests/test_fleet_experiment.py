@@ -388,3 +388,27 @@ def test_day_sequence_skips_incomplete_weather_day_and_never_reads_target_labels
     assert first["prediction_kw"].null_count() == 2 * STEPS_PER_DAY
     # The first validation day has identical training and 48-hour history inputs.
     np.testing.assert_array_equal(first["prediction_kw"][:STEPS_PER_DAY], second["prediction_kw"][:STEPS_PER_DAY])
+
+
+def test_nonnegative_ensemble_ignores_incomplete_days_and_keeps_incumbent_fallback():
+    from windpower.fleet.models import blend_with_incumbent, fit_fleet_blend
+
+    y = np.full(2 * STEPS_PER_DAY, 100.)
+    candidates = np.column_stack((y - 10, y + 30, y + 1e6))
+    candidates[-1, 2] = np.nan
+    weights, complete = fit_fleet_blend(y, candidates, 120.)
+    assert complete == 1 and (weights >= 0).all() and weights.sum() == pytest.approx(1)
+    np.testing.assert_allclose(candidates[0] @ weights, 100., atol=.001)
+    combined = blend_with_incumbent([np.array([90., 80., np.nan]), np.array([110., np.nan, 200.])], [.5, .5])
+    np.testing.assert_array_equal(combined, [100., 80., np.nan])
+
+
+def test_ensemble_folds_fit_inside_initial_training_window(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    alternate = config["model"] | {"type": "day_ridge", "params": {"alpha": 100.}}
+    config["model"]["ensemble"] = {"block_days": 1, "folds": 2, "members": [alternate]}
+    path_output = tmp_path / "ensemble"
+    _invoke_run(config, path, path_output)
+    fitted = json.loads((path_output / "manifest.json").read_text())["fits"][0]["ensemble_calibration"]
+    assert len(fitted["member_oof_fits"]) == 2 and fitted["common_oof_complete_days"] == 2
+    assert fitted["oof_end_exclusive"] == "2025-01-07"

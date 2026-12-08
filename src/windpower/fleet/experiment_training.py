@@ -15,7 +15,7 @@ from windpower.fleet.features import (
 )
 from windpower.fleet.models import (
     DaySequenceModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, WeightedTreeModel,
-    search_lightgbm,
+    blend_with_incumbent, fit_fleet_blend, search_lightgbm,
     suspect_operation_weights,
 )
 
@@ -272,6 +272,8 @@ def fit_day_ahead(
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
+    if settings.get("ensemble"):
+        return _fit_ensemble(config, power, weather, schedule, online)
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}
@@ -359,3 +361,39 @@ def _reconcile_fleet(config, power, weather, forecast, online):
         "oof_dates": [[(origin + timedelta(days=position // STEPS_PER_DAY)).isoformat()
                        for position in (fold.training.stop, fold.prediction.start, fold.prediction.stop)] for fold in folds],
     }
+
+
+def _fit_ensemble(config, power, weather, schedule, online):
+    settings = config.document["model"]["ensemble"]
+    incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
+    members = [replace(config, document=config.document | {"model": model})
+               for model in [incumbent, *settings["members"]]]
+    holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"])
+    first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
+    oof_period = slice(first, stop)
+    oof_estimates, metadata = [], []
+    for member in members:
+        folds = training_oof_schedule(member, settings["block_days"], settings["folds"])
+        result = fit_day_ahead(member, power, weather, folds, online=online)
+        aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
+        oof_estimates.append(aggregate[oof_period])
+        metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
+    labels = power.sum(axis=1)
+    weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
+                                            training_capacity_kw(labels[:stop]))
+    active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
+    forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online) for index in active}
+    blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
+    fleet = None
+    if any(result.fleet_kw is not None for result in forecast.values()):
+        estimates = [result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
+                     for result in forecast.values()]
+        fleet = blend_with_incumbent(estimates, weights[active])
+    fits = forecast[0].fits
+    origin = config.windows.train_start
+    fits[0]["ensemble_calibration"] = {
+        "weights": weights.tolist(), "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
+        "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
+        "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
+    }
+    return DayAheadForecast(blended, fleet, fits)

@@ -146,3 +146,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         required_params = set()
     if missing := required_params.difference(model["params"]):
         raise ValueError(f"Missing {model_type} parameters: {sorted(missing)}")
+    if ensemble := model.get("ensemble"):
+        for member in ensemble["members"]:
+            if member.get("ensemble"):
+                raise ValueError("Nested ensembles are not supported")
+            _validate_d1_config(document | {"model": member}, windows)
