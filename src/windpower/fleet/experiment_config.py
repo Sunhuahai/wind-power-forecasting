@@ -112,6 +112,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         if train_length <= early["inner_validation_days"] + windows.gap_days:
             raise ValueError("Early stopping needs an inner fold and gap within the training window")
     if bounds := model.get("prediction_bounds_kw"):
+        if model.get("clip_to_training_capacity"):
+            raise ValueError("Use fixed prediction bounds or training-capacity clipping")
         if bounds.get("min", -float("inf")) > bounds.get("max", float("inf")):
             raise ValueError("Prediction bounds must be in increasing order")
     if model_type == "weighted_curve":

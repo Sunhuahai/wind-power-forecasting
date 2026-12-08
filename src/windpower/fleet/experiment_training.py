@@ -76,6 +76,11 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> Fe
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
     eligible = feature_rows(base, allow_nan=allow_nan)
+    if allow_nan:
+        # Missing SCADA is admissible only when the issued weather is present.
+        eligible &= np.repeat(feature_rows(weather), STEPS_PER_HOUR)
+        if groups.get("daily_weather_context"):
+            eligible &= feature_rows(context)
     days = 0
     history = np.empty((0, 0), dtype=base.dtype)
     if settings := groups.get("history_window"):
@@ -92,6 +97,8 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
     weighted = settings["weight_mode"] == "guangxi_inverse_denominator_squared"
     bounds = settings.get("prediction_bounds_kw")
     bounds = (bounds.get("min"), bounds.get("max")) if bounds else None
+    if settings.get("clip_to_training_capacity"):
+        bounds = (0., capacity_kw)
     if settings["type"] == "lightgbm":
         early = settings.get("early_stopping")
         model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,

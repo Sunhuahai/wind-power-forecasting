@@ -115,7 +115,8 @@
           "additionalProperties": false,
           "minProperties": 1,
           "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
-        }
+        },
+        "clip_to_training_capacity": {"type": "boolean"}
       }
     },
     "evaluation": {

@@ -14,6 +14,7 @@ from windpower.fleet import experiment
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.experiment_comparison import compare_experiments
 from windpower.fleet.experiment_config import parse_experiment_config
+from windpower.fleet.experiment_training import _day_ahead_panel, _fit_model
 
 BASELINE = Path("configs/experiments/d1_gfs18z_lgbm_baseline.json")
 START = date(2025, 1, 1)
@@ -186,11 +187,29 @@ def test_pooled_inner_fold_and_feature_nan(synthetic_experiment, tmp_path):
                            prediction_bounds_kw={"min": 0, "max": 300})
     directory = tmp_path / "pooled"
     frame = _invoke_run(config, config_path, directory)
-    assert frame["prediction_kw"].null_count() == 0
+    assert frame["prediction_kw"].null_count() == 12
     assert frame["prediction_kw"].max() == 300
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["fits"] == [{"training_points": {"pooled": 2 * 4 * STEPS_PER_DAY},
                                  "train_end_exclusive": "2025-01-05"}]
+
+
+def test_w1_missing_scada_and_capacity_clipping_preserve_weather_availability():
+    config = json.loads(BASELINE.read_text())
+    config["features"]["missing_policy"] = "allow_feature_nan"
+    power = np.full(4 * STEPS_PER_DAY, 30.)
+    power[0] = np.nan
+    weather = np.full((4 * 24, 2), 8.)
+    weather[2 * 24 + 1] = np.nan
+    panel = _day_ahead_panel(power, weather, config)
+    args = np.array([2 * STEPS_PER_DAY])
+    assert panel.eligible[args].all() and np.isnan(panel.at(args, None)[0, 3])
+    assert not panel.eligible[2 * STEPS_PER_DAY + 6:2 * STEPS_PER_DAY + 12].any()
+
+    settings = config["model"] | {"clip_to_training_capacity": True}
+    train = np.arange(10.)[:, None], np.full(10, -20.)
+    model = _fit_model(settings, 40., train, None)
+    np.testing.assert_array_equal(model.predict(train[0]), 0.)
 
 
 def test_config_rejects_future_history_and_reserved_schedule(synthetic_experiment, tmp_path):
