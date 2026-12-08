@@ -13,7 +13,7 @@ from windpower.cli import app
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import experiment
 from windpower.fleet.data import SITE_TZ
-from windpower.fleet.experiment_comparison import compare_experiments
+from windpower.fleet.experiment_comparison import compare_experiments, comparison_markdown
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_training import _day_ahead_panel, _expanding_schedule, _fit_model
 
@@ -151,7 +151,8 @@ def test_compare_pairs_native_keys_and_uses_common_complete_days(synthetic_exper
      .with_columns(pl.when(missing).then(None).otherwise("prediction_kw").alias("prediction_kw"))
      .filter(~drop).reverse().write_parquet(candidate / "predictions.parquet"))
 
-    report = compare_experiments(baseline, candidate)["periods"]["validation"]
+    comparison = compare_experiments(baseline, candidate)
+    report = comparison["periods"]["validation"]
     for turbine in ("F01", "F02"):
         scores = report["per_turbine"][turbine]
         own = (labels["turbine"] == turbine).to_numpy()
@@ -170,6 +171,14 @@ def test_compare_pairs_native_keys_and_uses_common_complete_days(synthetic_exper
     result = CliRunner().invoke(app, ["compare-exp", str(baseline), str(candidate)])
     assert result.exit_code == 0, result.output
     assert "95% CI pp" in result.output and "单侧完整日覆盖率" in result.output and "Δ RMSE MW" in result.output
+    bands = fleet["baseline"]["power_bands_mw"]
+    bands["below_20pct"]["n"] = 29
+    bands["20_to_below_80pct"]["n"] = 30
+    bands["at_least_80pct"]["n"] = 0
+    output = comparison_markdown(comparison).splitlines()
+    for label, count in (("<20%", 29), ("20%–<80%", 30), ("≥80%", 0)):
+        line = next(line for line in output if line.startswith(f"| 2 台求和 | {label} | {count} |"))
+        assert ("样本过少，仅作描述性参考" in line) == (count < 30)
 
     bad = pl.read_parquet(candidate / "predictions.parquet")
     pl.concat([bad, bad.head(1)]).write_parquet(candidate / "predictions.parquet")

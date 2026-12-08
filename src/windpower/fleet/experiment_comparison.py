@@ -225,8 +225,8 @@ def comparison_markdown(comparison: dict) -> str:
             lines.append(f"| {name} | {b['paired_points']}/{b['expected_points']} | {' | '.join(deltas)} "
                          f"| {points} | {days} | {joint} |")
 
-        lines += ["", "| 机组 | 出力段（占训练容量） | 共同点数 | Δ MAE MW | Δ RMSE MW | Δ Bias MW |",
-                  "|---|---|---:|---:|---:|---:|"]
+        lines += ["", "| 机组 | 出力段（占训练容量） | 共同点数 | Δ MAE MW | Δ RMSE MW | Δ Bias MW | 样本提示 |",
+                  "|---|---|---:|---:|---:|---:|---|"]
         labels = {"below_20pct": "<20%", "20_to_below_80pct": "20%–<80%", "at_least_80pct": "≥80%"}
         for name, row in cohorts:
             for band, label in labels.items():
@@ -235,7 +235,8 @@ def comparison_markdown(comparison: dict) -> str:
                 raw_b, raw_c = b["errors_mw"] or {}, c["errors_mw"] or {}
                 deltas = [_display(_delta(raw_b.get(metric), raw_c.get(metric)), signed=True)
                           for metric in ("MAE", "RMSE", "Bias")]
-                lines.append(f"| {name} | {label} | {b['n']} | {' | '.join(deltas)} |")
+                notice = "样本过少，仅作描述性参考" if b["n"] < 30 else ""
+                lines.append(f"| {name} | {label} | {b['n']} | {' | '.join(deltas)} | {notice} |")
         if policy := period.get("policy_15m"):
             lines += [
                 "", f"十机汇总使用共同可计 96 点政策代理的 {policy['shared_complete_days']}/{policy['expected_days']} 日。",
