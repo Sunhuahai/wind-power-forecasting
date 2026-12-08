@@ -78,6 +78,7 @@
             "time_of_day": {"type": "boolean"},
             "extra_weather": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
             "daily_weather_context": {"type": "boolean"},
+            "scada_lowdim_state": {"type": "boolean"},
             "history_window": {
               "type": "object",
               "additionalProperties": false,

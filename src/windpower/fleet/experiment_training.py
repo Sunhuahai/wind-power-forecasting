@@ -11,6 +11,7 @@ from windpower.fleet.data import GFS_D1_EXTRA_FIELDS, GFS_WIND_VARIABLES, traini
 from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
     D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, design, feature_rows,
+    scada_state_features,
 )
 from windpower.fleet.models import (
     LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, search_lightgbm, suspect_operation_weights,
@@ -82,7 +83,7 @@ class FeaturePanel:
         return period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
 
 
-def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> FeaturePanel:
+def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
@@ -97,6 +98,11 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> Fe
         context = daily_weather_context(*(weather[:, columns[name]] for name in (*GFS_WIND_VARIABLES,
                                                                                     *GFS_D1_EXTRA_FIELDS)))
         base = np.column_stack((base, context))
+    if groups.get("scada_lowdim_state"):
+        if online is None:
+            raise ValueError("SCADA low-dimensional state requires generating_h observations")
+        state = scada_state_features(power, online, weather[:, columns[GFS_WIND_VARIABLES[0]]])
+        base = np.column_stack((base, state))
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
     eligible = feature_rows(base, allow_nan=allow_nan)
@@ -180,6 +186,7 @@ def _pooled_examples(panels: list[FeaturePanel], identity: np.ndarray, period: s
 
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
+    *, online=None,
 ) -> tuple[np.ndarray, list[dict]]:
     document = config.document
     turbines = document["data"]["turbines"]
@@ -187,7 +194,9 @@ def fit_day_ahead(
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}
-    panels = [_day_ahead_panel(values, weather, document) for values in power.T]
+    online_by_turbine = online.T if online is not None else [None] * len(turbines)
+    panels = [_day_ahead_panel(values, weather, document, flags)
+              for values, flags in zip(power.T, online_by_turbine, strict=True)]
     for window in schedule:
         sizes = {}
         downweighted = {}

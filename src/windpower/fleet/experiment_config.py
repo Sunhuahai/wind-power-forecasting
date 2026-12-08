@@ -90,6 +90,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         required.add(GFS_WIND_VARIABLES[1])
     if groups.get("daily_weather_context"):
         required.update((*GFS_WIND_VARIABLES, *GFS_D1_EXTRA_FIELDS))
+    if groups.get("scada_lowdim_state"):
+        required.add(GFS_WIND_VARIABLES[0])
     if not required <= variables:
         raise ValueError(f"Missing configured GFS fields: {sorted(required - variables)}")
     if history := groups.get("history_window"):

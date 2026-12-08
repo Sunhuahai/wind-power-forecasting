@@ -12,7 +12,9 @@ from windpower.data.scada_grid import STEP, STEPS_PER_DAY
 from windpower.evaluation.guangxi import BEIJING
 from windpower.fleet import data
 from windpower.fleet.evaluation import compare_days, power_bands, score_native_d1_proxy, score_resampled_d1_proxy
-from windpower.fleet.features import curve_inputs, daily_power_history, daily_weather_context, design, feature_rows
+from windpower.fleet.features import (
+    curve_inputs, daily_power_history, daily_weather_context, design, feature_rows, scada_state_features,
+)
 from windpower.fleet.models import (
     BaseFleetModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, inverse_denominator_weights,
 )
@@ -89,6 +91,25 @@ def test_daily_weather_context_stays_inside_issued_day():
     np.testing.assert_array_equal(context[23 * 6, 5:8], [1, 0, 0])
     assert context[23 * 6, 14] == 11.5
     assert context[24 * 6, 14] == 1000
+
+
+def test_scada_lowdim_state_includes_0830_only_and_matches_wind_bin():
+    day = STEPS_PER_DAY
+    power = np.full(36 * day, 100.)
+    power[27 * day + 52:] = 200.
+    flags = np.ones_like(power)
+    weather = np.full(36 * 24, 8.)
+    target = 35 * day
+    cutoff = 34 * day + 51
+    features = scada_state_features(power, flags, weather)
+    np.testing.assert_allclose(features[target], [200, 200, 1, 200, 200, 1, 100.])
+    power[cutoff + 1:] = 9000
+    flags[cutoff + 1:] = 0.
+    weather[35 * 24 + 1] = 14.
+    altered = scada_state_features(power, flags, weather)
+    np.testing.assert_array_equal(features[target], altered[target])
+    assert np.isnan(altered[target + 6, -1])
+    assert np.isnan(features[0]).all()
 
 
 def test_extended_weather_uses_same_grib_and_cutoff():

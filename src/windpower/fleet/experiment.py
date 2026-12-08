@@ -22,15 +22,19 @@ from windpower.fleet.experiment_evaluation import ARTIFACT_VERSION, SCORE_SCOPE,
 from windpower.fleet.experiment_training import RETRAIN_SCHEDULES, fit_day_ahead
 from windpower.fleet.runners import source_commit
 
-def _load_day_ahead(data: dict, start, stop) -> tuple[np.ndarray, np.ndarray, str]:
+def _load_day_ahead(data: dict, start, stop, *, use_online=False):
     scada = data["scada"]
     cfg = {"archive_sha256": scada["archive_sha256"], "partition": scada["partition"], "turbines": data["turbines"]}
-    observations, grid = read_scada_matrix(cfg, start, stop, ("grid_active_power_kw",),
+    fields = ("grid_active_power_kw", "generating_h") if use_online else ("grid_active_power_kw",)
+    observations, grid = read_scada_matrix(cfg, start, stop, fields,
                                            all_partitions=scada["partition"] is None)
     gfs = data["gfs"]
     weather, weather_hash = load_gfs(gfs["snapshot"], grid, start, stop, cycle=gfs["cycle_utc"],
                                     allow_missing=gfs["allow_missing"], variables=gfs["variables"])
-    return observations[:, :, 0], weather, weather_hash
+    online = observations[:, :, 1] if use_online else None
+    if online is not None:
+        online = np.where(np.isfinite(online) & (online >= 0), (online > 0).astype(float), np.nan)
+    return observations[:, :, 0], weather, weather_hash, online
 
 
 TASKS = {"day_ahead": (_load_day_ahead, fit_day_ahead, score_experiment_split)}
@@ -66,7 +70,10 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
     schedule = RETRAIN_SCHEDULES[mode](cfg, read_end)
     load, fit, score = TASKS[task]
     data = config["data"]
-    power, weather, weather_hash = load(data, datetime.combine(start, time.min), datetime.combine(read_end, time.min))
+    use_online = config["features"]["groups"].get("scada_lowdim_state", False)
+    power, weather, weather_hash, online = load(
+        data, datetime.combine(start, time.min), datetime.combine(read_end, time.min), use_online=use_online,
+    )
     power = np.asarray(power, dtype=float)
     turbines = data["turbines"]
     expected_days = (read_end - start).days
@@ -75,7 +82,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
     ):
         raise ValueError("SCADA or GFS shape differs from the registered calendar and variables")
 
-    forecast, fits = fit(cfg, power, weather, schedule)
+    forecast, fits = fit(cfg, power, weather, schedule, online=online)
     training = power[:(cfg.windows.train_end_exclusive - start).days * STEPS_PER_DAY]
     capacities = {
         "per_turbine": {name: training_capacity_kw(values) for name, values in zip(turbines, training.T, strict=True)},
@@ -108,6 +115,8 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
             "thread_env": {name: os.environ.get(name) for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")},
         },
     }
+    if online is not None:
+        manifest["online_state_sha256"] = hashlib.sha256(np.asarray(online, dtype="<f8", order="C").tobytes()).hexdigest()
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".windpower-exp-", dir=out_dir.parent) as temporary:
         staging = Path(temporary) / "run"

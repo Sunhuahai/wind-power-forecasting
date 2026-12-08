@@ -96,6 +96,49 @@ def daily_weather_context(speed, direction, u80, v80, gust) -> np.ndarray:
     return np.repeat(np.column_stack(columns), STEPS_PER_HOUR, axis=0)
 
 
+def scada_state_features(power, online, hourly_speed, *, issue_days_before=1) -> np.ndarray:
+    """Use only observations through 08:30 on the corresponding issue day."""
+    slots = np.arange(len(power))
+    speed = np.repeat(hourly_speed, STEPS_PER_HOUR)
+    speed_bin = np.full(len(power), -1, dtype=int)
+    finite_wind = np.isfinite(speed)
+    speed_bin[finite_wind] = np.clip((speed[finite_wind] // 2).astype(int), 0, 12)
+    have_pair = finite_wind & np.isfinite(power)
+    result = np.full((len(power), 7), np.nan)
+    last_visible = (8 * 60 + 30) // STEP_MINUTES
+    for day_start in range(issue_days_before * STEPS_PER_DAY, len(power), STEPS_PER_DAY):
+        end = day_start - issue_days_before * STEPS_PER_DAY + last_visible + 1
+        target = slice(day_start, day_start + STEPS_PER_DAY)
+        for offset, width in enumerate((6 * STEPS_PER_HOUR, STEPS_PER_DAY)):
+            history = slice(max(0, end - width), end)
+            measured, flags = power[history], online[history]
+            measured, flags = measured[np.isfinite(measured)], flags[np.isfinite(flags)]
+            if len(measured) >= width // 3:
+                result[target, offset * 3:offset * 3 + 2] = measured.mean(), np.median(measured)
+            if len(flags) >= width // 3:
+                result[target, offset * 3 + 2] = flags.mean()
+
+        recent_start = max(0, end - 7 * STEPS_PER_DAY)
+        reference = slice(max(0, recent_start - 28 * STEPS_PER_DAY), recent_start)
+        known = have_pair[reference]
+        bins = speed_bin[reference][known]
+        counts = np.bincount(bins, minlength=13)
+        means = np.divide(np.bincount(bins, power[reference][known], minlength=13), counts,
+                          out=np.full(13, np.nan), where=counts >= STEPS_PER_HOUR)
+        recent = slice(recent_start, end)
+        visible = have_pair[recent]
+        recent_bins = speed_bin[recent][visible]
+        residual = power[recent][visible] - means[recent_bins]
+        usable = np.isfinite(residual)
+        decay = np.exp2((slots[recent][visible][usable] - end + 1) / (3 * STEPS_PER_DAY))
+        labels = recent_bins[usable]
+        total = np.bincount(labels, decay, minlength=13)
+        weighted = np.bincount(labels, decay * residual[usable], minlength=13)
+        ema = np.divide(weighted, total, out=np.full(13, np.nan), where=total > 0)
+        result[target, -1] = np.r_[ema, np.nan][speed_bin[target]]
+    return result
+
+
 def design(base: np.ndarray, history: np.ndarray, positions: np.ndarray, days: int) -> np.ndarray:
     """Append the selected history window to caller-selected rows, including NaNs."""
     width = days * STEPS_PER_DAY
