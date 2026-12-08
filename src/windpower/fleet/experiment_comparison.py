@@ -12,7 +12,7 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.evaluation import GX_RULE, compare_days, paired_rows
 from windpower.fleet.experiment_config import parse_experiment_config
-from windpower.fleet.experiment_evaluation import ARTIFACT_VERSION, native_metrics, prediction_grid
+from windpower.fleet.experiment_evaluation import ARTIFACT_VERSION, FLEET_KEY, native_metrics, prediction_grid
 
 KEYS = ["turbine", "valid_at", "issued_at"]
 POWER = ["actual_kw", "prediction_kw"]
@@ -32,9 +32,10 @@ def _load_manifest(directory: Path):
 
 def _align(
     directory: Path, split: str, grid: pl.DataFrame, first: date, stop: date, n_turbines: int,
+    *, filename="predictions.parquet",
 ) -> tuple[np.ndarray, np.ndarray]:
     try:
-        scan = pl.scan_parquet(directory / "predictions.parquet")
+        scan = pl.scan_parquet(directory / filename)
         dates = [datetime.combine(day, time.min, SITE_TZ) for day in (first, stop)]
         panel = scan.filter((pl.col("split") == split)
                             & pl.col("valid_at").is_between(*dates, closed="left")).select(*KEYS, *POWER).collect()
@@ -63,6 +64,17 @@ def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, boots
         "paired_daily_comparison": compare_days(report, "baseline", bootstrap, candidate="candidate"),
         "baseline_coverage": _coverage(base_actual, base), "candidate_coverage": _coverage(cand_actual, cand),
     }
+
+
+def _fleet_forecast(directory, manifest, panel_actual, panel_forecast, split, first, stop):
+    if not manifest.get("fleet_prediction_source"):
+        return panel_forecast.sum(axis=1)
+    grid = prediction_grid([FLEET_KEY], first, stop)
+    actual, forecast = _align(directory, split, grid, first, stop, 1, filename="fleet_predictions.parquet")
+    # Alignment may reorder turbines relative to the original floating-point sum.
+    if not np.allclose(actual[:, 0], panel_actual.sum(axis=1), rtol=0, atol=1e-8, equal_nan=True):
+        raise ValueError(f"Fleet SCADA differs from its turbine panel in {directory} ({split})")
+    return forecast[:, 0]
 
 
 def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test: bool = False) -> dict:
@@ -98,14 +110,16 @@ def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test:
         }
         if not any(row["baseline"]["paired_points"] for row in per_turbine.values()):
             raise ValueError(f"No common finite prediction and actual pairs in {split}")
-        fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1),
-                                base_forecast.sum(axis=1), cand_forecast.sum(axis=1),
+        site_base = _fleet_forecast(baseline_dir, baseline, base_actual, base_forecast, split, start, end)
+        site_candidate = _fleet_forecast(candidate_dir, candidate, cand_actual, cand_forecast, split, start, end)
+        fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1), site_base, site_candidate,
                                 start, capacity["fleet_sum_kw"], bootstrap)
         periods[split] = {
             "start": start.isoformat(), "end_exclusive": end.isoformat(), "fleet_sum": fleet, "per_turbine": per_turbine,
         }
     return {
         "baseline": baseline["experiment_id"], "candidate": candidate["experiment_id"],
+        "fleet_prediction_sources": [m.get("fleet_prediction_source", "turbine_sum") for m in manifests],
         "rule_version": GX_RULE, "bootstrap": bootstrap, "periods": periods,
     }
 
@@ -131,6 +145,9 @@ def comparison_markdown(comparison: dict) -> str:
     lines = [f"# {baseline} 对比 {candidate}", "",
              f"差值为候选减基线。原生 10 分钟广西研究代理评分和出力分段共用基线训练容量，置信区间使用 {block} 天日历块。"
              "逐日评分取共同完整日，点误差取共同有效点。"]
+    if comparison["fleet_prediction_sources"] != ["turbine_sum", "turbine_sum"]:
+        before, after = comparison["fleet_prediction_sources"]
+        lines.append(f"十机实测为网侧功率求和。场站预测来源为 `{before}` → `{after}`。")
     for split, period in comparison["periods"].items():
         turbines = period["per_turbine"]
         fleet_label = "十机求和" if len(turbines) == 10 else f"{len(turbines)} 台求和"

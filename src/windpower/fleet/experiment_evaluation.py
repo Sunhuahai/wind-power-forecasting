@@ -15,6 +15,7 @@ from windpower.fleet.evaluation import (
 
 ARTIFACT_VERSION = 1
 SCORE_SCOPE = "native_10m_research_proxy"
+FLEET_KEY = "__fleet__"
 
 
 def prediction_grid(turbines: list[str], start: date, end: date) -> pl.DataFrame:
@@ -63,12 +64,14 @@ def _resampled_day(day: date, actual, forecast, capacity_kw: float, cycle: int) 
 def score_experiment_split(
     actual: np.ndarray, forecast: np.ndarray, turbines: list[str], start: date, split: str,
     capacity: dict, settings: dict, cycle: int,
+    *, fleet_forecast=None,
 ) -> tuple[dict, list[dict]]:
     daily = []
     per_turbine = {}
     cohorts = [(name, a, p, capacity["per_turbine"][name])
                for name, a, p in zip(turbines, actual.T, forecast.T, strict=True)]
-    cohorts.append((None, actual.sum(axis=1), forecast.sum(axis=1), capacity["fleet_sum_kw"]))
+    site_estimate = forecast.sum(axis=1) if fleet_forecast is None else fleet_forecast
+    cohorts.append((None, actual.sum(axis=1), site_estimate, capacity["fleet_sum_kw"]))
     for turbine, labels, predictions, scale in cohorts:
         report, scores = native_metrics(labels, {"experiment": predictions}, start, scale)
         metrics = scores["experiment"]

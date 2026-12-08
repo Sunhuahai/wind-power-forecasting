@@ -25,6 +25,13 @@ class FitWindow:
     prediction: slice
 
 
+@dataclass(frozen=True)
+class DayAheadForecast:
+    turbines_kw: np.ndarray
+    fleet_kw: np.ndarray | None
+    fits: list[dict]
+
+
 def _static_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindow, ...]:
     windows = config.windows
     fit_end = (windows.train_end_exclusive - windows.train_start).days * STEPS_PER_DAY
@@ -207,7 +214,7 @@ def _predict_pooled(settings, panels, power, window, forecasts, *, normalize: bo
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
     *, online=None,
-) -> tuple[np.ndarray, list[dict]]:
+) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
@@ -217,6 +224,11 @@ def fit_day_ahead(
     online_by_turbine = online.T if online is not None else [None] * len(turbines)
     panels = [_day_ahead_panel(values, weather, document, flags)
               for values, flags in zip(power.T, online_by_turbine, strict=True)]
+    fleet = fleet_panel = None
+    if settings.get("fleet_head") == "direct":
+        fleet = np.full(len(power), np.nan)
+        fleet_panel = _day_ahead_panel(power.sum(axis=1), weather, document,
+                                       None if online is None else online.mean(axis=1))
     for window in schedule:
         sizes = {}
         downweighted = {}
@@ -240,6 +252,14 @@ def fit_day_ahead(
                         downweighted[turbine] = model.downweighted_points_
                 except ValueError as exc:
                     raise ValueError(f"{turbine}: {exc}") from exc
+        if fleet_panel is not None:
+            model, sizes["fleet_direct"], profile = _fit_turbine_window(settings, fleet_panel, window,
+                                                                        profiles.get("fleet_direct"))
+            _predict_panel(model, fleet_panel, window.prediction, None, fleet)
+            if profile is not None:
+                profiles["fleet_direct"] = profile
+            if settings.get("training_cleaning"):
+                downweighted["fleet_direct"] = model.downweighted_points_
         fit_end = window.inner_validation.stop if settings.get("weight_search") else window.training.stop
         fit_records.append({"training_points": sizes,
                             "train_end_exclusive": (config.windows.train_start
@@ -250,4 +270,4 @@ def fit_day_ahead(
             fit_records[-1]["pooled_target_scale_kw"] = normalized_scales
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
-    return forecasts, fit_records
+    return DayAheadForecast(forecasts, fleet, fit_records)

@@ -100,6 +100,7 @@
       "properties": {
         "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
+        "fleet_head": {"enum": ["direct"]},
         "params": {"type": "object"},
         "weight_mode": {"enum": ["guangxi_inverse_denominator_squared", "uniform"]},
         "early_stopping": {

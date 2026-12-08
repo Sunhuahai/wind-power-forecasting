@@ -303,3 +303,21 @@ def test_normalized_pool_uses_training_max_and_restores_each_turbine_units(synth
     for turbine, capacity in scales.items():
         values = frame.filter(pl.col("turbine") == turbine)["prediction_kw"].drop_nulls()
         np.testing.assert_array_equal(values, .5 * capacity)
+
+
+def test_direct_fleet_forecast_is_scored_without_overwriting_turbine_panel(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    config["model"]["params"]["min_child_samples"] = 40
+    base_dir, direct_dir = tmp_path / "sum", tmp_path / "direct"
+    initial = _invoke_run(config, path, base_dir)
+    config["model"]["fleet_head"] = "direct"
+    forecast = _invoke_run(config, path, direct_dir)
+    assert initial.equals(forecast)
+    direct = pl.read_parquet(direct_dir / "fleet_predictions.parquet")
+    assert direct["turbine"].unique().to_list() == ["__fleet__"]
+    scored = json.loads((direct_dir / "metrics.json").read_text())["validation"]["fleet_sum"]
+    comparison = compare_experiments(base_dir, direct_dir)
+    assert comparison["fleet_prediction_sources"] == ["turbine_sum", "direct"]
+    fleet = comparison["periods"]["validation"]["fleet_sum"]
+    assert fleet["candidate"]["mean_daily_accuracy"] == scored["mean_daily_accuracy"]
+    assert fleet["candidate"]["mean_daily_accuracy"] != fleet["baseline"]["mean_daily_accuracy"]
