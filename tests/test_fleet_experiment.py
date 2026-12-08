@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from windpower.cli import app
 from windpower.data.scada_grid import STEPS_PER_DAY
-from windpower.fleet import experiment
+from windpower.fleet import experiment, experiment_products
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.experiment_comparison import compare_experiments, comparison_markdown
 from windpower.fleet.experiment_config import parse_experiment_config
@@ -456,6 +456,38 @@ def test_ultra_short_rolling_predictions_use_only_prior_scada(synthetic_experime
     roundtrip = compare_experiments(source, source)["periods"]["validation"]
     assert list(roundtrip["by_lead"]) == list(range(10, 241, 10))
     assert roundtrip["fleet_sum"]["paired_daily_comparison"]["mean_accuracy_difference"] == 0
+
+
+def test_ultra_oof_calibrates_on_horizon_safe_training_folds(synthetic_experiment, monkeypatch):
+    config, _, _ = synthetic_experiment
+    model = config["model"]
+    member = model | {"type": "day_torch"}
+    model["ensemble"] = {"block_days": 1, "folds": 2, "members": [member]}
+    config["data"].pop("gfs")
+    config.update(task="ultra_short", product={"lags": [1, 2], "training_issue_stride": 6,
+                                               "persistence_through_minutes": 30})
+    config = parse_experiment_config(json.dumps(config).encode())
+    power = (1. + np.arange(10 * STEPS_PER_DAY))[:, None].repeat(2, axis=1)
+    original = power.copy()
+    power[7 * STEPS_PER_DAY:] *= 100
+    rows = []
+
+    def members(model, inputs, targets, future, horizons, capacity):
+        rows.append((targets.max(), capacity))
+        exact = future[:, :1] + horizons + 1
+        return (exact, exact - 1000), {}
+
+    monkeypatch.setattr(experiment_products, "_rolling_members", members)
+    schedule = experiment_products.training_oof_schedule(config, 1, 2)
+    assert all(fold.training.stop + STEPS_PER_DAY == fold.prediction.start for fold in schedule)
+    weights, fit = experiment_products._calibrate_ultra_weights(config, power, model["ensemble"])
+    assert fit["common_oof_complete_days"] == 2
+    np.testing.assert_allclose(weights, [1., 0.], atol=1e-10)
+    assert len(rows) == 4
+    for fold, (last_label, capacity) in zip(schedule, rows[::2], strict=True):
+        assert last_label <= fold.training.stop and capacity == fold.training.stop
+    weights_original, _ = experiment_products._calibrate_ultra_weights(config, original, model["ensemble"])
+    np.testing.assert_array_equal(weights, weights_original)
 
 
 def test_medium_term_tracks_issuance_and_training_gap_by_lead(synthetic_experiment, monkeypatch, tmp_path):

@@ -107,9 +107,9 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
     if model.get("early_stopping") or model.get("training_cleaning") or model.get("fleet_head"):
         raise ValueError("Ultra-short models use causal SCADA history and a fixed training objective")
     if ensemble := model.get("ensemble"):
-        if (model["type"] != "lightgbm" or "frozen_weights" not in ensemble or len(ensemble["members"]) != 1
+        if (model["type"] != "lightgbm" or len(ensemble["members"]) != 1
                 or ensemble["members"][0]["type"] not in {"day_torch", "rolling_transformer"}):
-            raise ValueError("Ultra-short ensembles require a fixed LightGBM and rolling sequence blend")
+            raise ValueError("Ultra-short ensembles require LightGBM and one rolling sequence member")
         member = ensemble["members"][0]
         if member["type"] == "rolling_transformer" and member["params"]["d_model"] % member["params"]["nhead"]:
             raise ValueError("Rolling Transformer requires divisible attention heads")

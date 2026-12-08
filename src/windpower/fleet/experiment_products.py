@@ -5,8 +5,8 @@ import numpy as np
 
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import training_capacity_kw
-from windpower.fleet.experiment_training import DayAheadForecast, _fit_model
-from windpower.fleet.models import DaySequenceModel, blend_with_incumbent, fit_rolling_transformer
+from windpower.fleet.experiment_training import DayAheadForecast, _fit_model, training_oof_schedule
+from windpower.fleet.models import DaySequenceModel, blend_with_incumbent, fit_fleet_blend, fit_rolling_transformer
 
 ULTRA_LEADS = tuple(range(STEP_MINUTES, 241, STEP_MINUTES))
 MEDIUM_LEADS = tuple(range(1, 8))
@@ -27,12 +27,44 @@ def route_rolling_forecast(curves, latest, persistence_through):
 
 def fit_ultra_short(config, power, schedule):
     """Train on historical issues and materialize native targets for all 24 leads."""
+    ensemble = config.document["model"].get("ensemble")
+    weights, calibration = None, None
+    if ensemble:
+        if "frozen_weights" in ensemble:
+            weights = np.asarray(ensemble["frozen_weights"])
+        else:
+            weights, calibration = _calibrate_ultra_weights(config, power, ensemble)
+    curves, records = _rolling_forecasts(config, power, schedule, weights)
+    if calibration is not None:
+        records[0]["ensemble_calibration"] = calibration
+    return {lead: DayAheadForecast(curves[0, index], None, records) for index, lead in enumerate(ULTRA_LEADS)}
+
+
+def _calibrate_ultra_weights(config, power, ensemble):
+    folds = training_oof_schedule(config, ensemble["block_days"], ensemble["folds"])
+    first, stop = folds[0].prediction.start, folds[-1].prediction.stop
+    curves, _ = _rolling_forecasts(config, power, folds, None, collect_members=True)
+    actual = power.sum(axis=1)
+    capacity = training_capacity_kw(actual[:stop])
+    estimates = curves.mean(axis=1).sum(axis=-1).T
+    weights, days = fit_fleet_blend(actual[first:stop], estimates, capacity)
+    return weights, {
+        "weights": weights.tolist(), "common_oof_complete_days": days,
+        "fold_days": ensemble["block_days"],
+        "folds": [{"training_target_stop_exclusive": fold.training.stop,
+                   "prediction_start": fold.prediction.start, "prediction_stop": fold.prediction.stop} for fold in folds],
+    }
+
+
+def _rolling_forecasts(config, power, schedule, weights, *, collect_members=False):
     model = config.document["model"]
     product = config.document["product"]
     lags = product["lags"]
     persistence_through = product.get("persistence_through_minutes", 0)
     horizons = np.asarray(ULTRA_LEADS) // STEP_MINUTES
-    estimates = np.full((len(horizons), *power.shape), np.nan)
+    offset = schedule[0].prediction.start if collect_members else 0
+    stop = schedule[-1].prediction.stop if collect_members else len(power)
+    estimates = np.full((2 if collect_members else 1, len(horizons), stop - offset, power.shape[1]), np.nan)
     records = []
     for window in schedule:
         fits = {}
@@ -44,26 +76,29 @@ def fit_ultra_short(config, power, schedule):
             available = np.isfinite(features[:, 0])
             issues, features = predict_issues[available], features[available]
             if model["type"] == "persistence":
-                curves = np.broadcast_to(features[:, :1], (len(features), len(horizons)))
+                members = (np.broadcast_to(features[:, :1], (len(features), len(horizons))),)
                 fits[turbine] = {"training_points": 0}
             else:
                 x = rolling_power_inputs(series, train_issues, lags)
                 labels = series[train_issues[:, None] + horizons]
                 valid = np.isfinite(x[:, 0]) & np.isfinite(labels).any(axis=1)
                 cap = training_capacity_kw(series[window.training])
-                curves, fits[turbine] = _rolling_blend(model, x[valid], labels[valid], features, horizons, cap)
+                members, fits[turbine] = _rolling_members(model, x[valid], labels[valid], features, horizons, cap)
+            if weights is not None:
+                members = (blend_with_incumbent(members, weights),)
+            for member_index, curves in enumerate(members):
                 curves = route_rolling_forecast(curves, features[:, 0], persistence_through)
-            targets = issues[:, None] + horizons
-            inside = (targets >= window.prediction.start) & (targets < window.prediction.stop)
-            for lead_index in range(len(horizons)):
-                mask = inside[:, lead_index]
-                estimates[lead_index, targets[mask, lead_index], index] = curves[mask, lead_index]
+                targets = issues[:, None] + horizons
+                inside = (targets >= window.prediction.start) & (targets < window.prediction.stop)
+                for lead_index in range(len(horizons)):
+                    mask = inside[:, lead_index]
+                    estimates[member_index, lead_index, targets[mask, lead_index] - offset, index] = curves[mask, lead_index]
         records.append({"turbines": fits, "last_training_target_index_exclusive": window.training.stop,
                         "issue_scada_lag_minutes": STEP_MINUTES, "persistence_through_minutes": persistence_through})
-    return {lead: DayAheadForecast(estimates[index], None, records) for index, lead in enumerate(ULTRA_LEADS)}
+    return estimates, records
 
 
-def _rolling_blend(model, x, labels, future, horizons, capacity):
+def _rolling_members(model, x, labels, future, horizons, capacity):
     def point_design(values):
         return np.column_stack((np.repeat(values, len(horizons), axis=0), np.tile(horizons, len(values))))
 
@@ -73,6 +108,7 @@ def _rolling_blend(model, x, labels, future, horizons, capacity):
     tree = _fit_model(model, capacity, (point_design(x)[finite], labels.ravel()[finite]), None)
     forecast = tree.predict(point_design(future)).reshape(len(future), -1)
     description = {"training_points": int(finite.sum())}
+    members = (forecast,)
     if blend := model.get("ensemble"):
         settings, = blend["members"]
         if settings["type"] == "rolling_transformer":
@@ -82,6 +118,6 @@ def _rolling_blend(model, x, labels, future, horizons, capacity):
             sequence.fit(x[:, None, :], labels, np.ones_like(labels))
             curves = sequence.predict(future[:, None, :])
             runtime = sequence.runtime_
-        forecast = blend_with_incumbent([forecast, curves], np.asarray(blend["frozen_weights"]))
+        members += (curves,)
         description["sequence_runtime"] = runtime
-    return forecast, description
+    return members, description
