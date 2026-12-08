@@ -12,7 +12,9 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.evaluation import GX_RULE, compare_days, paired_rows
 from windpower.fleet.experiment_config import parse_experiment_config
-from windpower.fleet.experiment_evaluation import ARTIFACT_VERSION, FLEET_KEY, native_metrics, prediction_grid
+from windpower.fleet.experiment_evaluation import (
+    ARTIFACT_VERSION, FLEET_KEY, compare_resampled_fleet, native_metrics, prediction_grid,
+)
 
 KEYS = ["turbine", "valid_at", "issued_at"]
 POWER = ["actual_kw", "prediction_kw"]
@@ -117,6 +119,12 @@ def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test:
         periods[split] = {
             "start": start.isoformat(), "end_exclusive": end.isoformat(), "fleet_sum": fleet, "per_turbine": per_turbine,
         }
+        if cand_config.document["evaluation"]["compare_15m"]:
+            actual = np.where(shared_reference.all(axis=1), base_actual.sum(axis=1), np.nan)
+            cycles = tuple(cfg.document["data"]["gfs"]["cycle_utc"] for cfg in (base_config, cand_config))
+            periods[split]["policy_15m"] = compare_resampled_fleet(
+                actual, site_base, site_candidate, start, capacity["fleet_sum_kw"], bootstrap, cycles,
+            )
     return {
         "baseline": baseline["experiment_id"], "candidate": candidate["experiment_id"],
         "fleet_prediction_sources": [m.get("fleet_prediction_source", "turbine_sum") for m in manifests],
@@ -192,4 +200,19 @@ def comparison_markdown(comparison: dict) -> str:
                 deltas = [_display(_delta(raw_b.get(metric), raw_c.get(metric)), signed=True)
                           for metric in ("MAE", "RMSE", "Bias")]
                 lines.append(f"| {name} | {label} | {b['n']} | {' | '.join(deltas)} |")
+        if policy := period.get("policy_15m"):
+            lines += [
+                "", f"十机汇总使用共同可计 96 点政策代理的 {policy['shared_complete_days']}/{policy['expected_days']} 日。",
+                "", "| 分辨率 | 基线准确率 % | 候选准确率 % | Δ pp | 95% CI pp | 基线/候选达标日 |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+            for resolution in ("10m", "15m"):
+                b, c = (policy["per_resolution"][resolution][key] for key in ("baseline", "candidate"))
+                paired = policy[f"days_{resolution}"]
+                ci = paired["accuracy_difference_95pct"]
+                interval = "—" if ci is None else f"[{_display(ci[0], scale=100)}, {_display(ci[1], scale=100)}]"
+                lines.append(f"| {resolution} | {_display(b['mean_daily_accuracy'], scale=100)} | "
+                             f"{_display(c['mean_daily_accuracy'], scale=100)} | "
+                             f"{_display(paired['mean_accuracy_difference'], scale=100, signed=True)} | {interval} | "
+                             f"{b['passing_days']}/{c['passing_days']} |")
     return "\n".join(lines)

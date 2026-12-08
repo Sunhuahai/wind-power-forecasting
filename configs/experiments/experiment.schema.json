@@ -170,6 +170,7 @@
         "primary_metric": {"enum": ["gx_day_ahead_proxy_accuracy", "MAE", "RMSE", "Bias"]},
         "require_complete_days": {"const": true},
         "compare_15m": {"type": "boolean"},
+        "replay_from": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
         "assume_10m_interval_start": {"type": "boolean"},
         "bootstrap": {
           "type": "object",

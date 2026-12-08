@@ -412,3 +412,23 @@ def test_ensemble_folds_fit_inside_initial_training_window(synthetic_experiment,
     fitted = json.loads((path_output / "manifest.json").read_text())["fits"][0]["ensemble_calibration"]
     assert len(fitted["member_oof_fits"]) == 2 and fitted["common_oof_complete_days"] == 2
     assert fitted["oof_end_exclusive"] == "2025-01-07"
+
+
+def test_policy_replay_preserves_predictions_and_uses_common_96_point_days(synthetic_experiment, monkeypatch, tmp_path):
+    config, path, _ = synthetic_experiment
+    source, output = tmp_path / "synthetic_day_ahead", tmp_path / "policy"
+    before = _invoke_run(config, path, source)
+    config["experiment_id"] = "policy"
+    config["evaluation"].update(compare_15m=True, assume_10m_interval_start=True, replay_from=source.name)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("A scoring-only replay must not fit a model")
+
+    monkeypatch.setitem(experiment.TASKS, "day_ahead", (
+        experiment._load_day_ahead, fail, experiment.score_experiment_split,
+    ))
+    after = _invoke_run(config, path, output)
+    assert before.equals(after)
+    policy = compare_experiments(source, output)["periods"]["validation"]["policy_15m"]
+    assert 0 < policy["shared_complete_days"] < 3
+    assert policy["days_10m"]["mean_accuracy_difference"] == policy["days_15m"]["mean_accuracy_difference"] == 0.

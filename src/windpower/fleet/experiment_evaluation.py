@@ -1,7 +1,7 @@
 """Shared experiment metrics over dense native target grids."""
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 import numpy as np
 import polars as pl
@@ -10,7 +10,8 @@ from windpower.data.scada_grid import STEP_MINUTES
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.data import D1_CUTOFF, SITE_TZ, day_times
 from windpower.fleet.evaluation import (
-    GX_RULE, NegativeResampledPower, paired_rows, power_bands, score_d1_with_capacity, score_resampled_d1_proxy,
+    GX_RULE, NegativeResampledPower, compare_days, paired_rows, power_bands, score_d1_with_capacity,
+    score_resampled_d1_proxy,
 )
 
 ARTIFACT_VERSION = 1
@@ -59,6 +60,41 @@ def _resampled_day(day: date, actual, forecast, capacity_kw: float, cycle: int) 
                 "status_15m": "negative_resampled_power"}
     return {"accuracy_15m": report["GX_policy_accuracy"], "passed_15m": report["GX_policy_pass"],
             "scored_points_15m": report["scored_target_count"], "status_15m": report["status"]}
+
+
+def compare_resampled_fleet(actual, baseline, candidate, first, capacity_kw, bootstrap, cycles):
+    """Recompute both resolutions on the same policy-complete calendar days."""
+    steps = 24 * 60 // STEP_MINUTES
+    days = []
+    accepted = np.zeros(len(actual) // steps, dtype=bool)
+    for index in range(len(accepted)):
+        day = first + timedelta(days=index)
+        slots = slice(index * steps, (index + 1) * steps)
+        scores = {}
+        for name, forecast, cycle in zip(("baseline", "candidate"), (baseline, candidate), cycles, strict=True):
+            score = _resampled_day(day, actual[slots], forecast[slots], capacity_kw, cycle)
+            if score["status_15m"] == "complete" and score["scored_points_15m"] == 96:
+                scores[name] = score["accuracy_15m"]
+        accepted[index] = len(scores) == 2
+        days.append({"proxy_accuracy": scores if accepted[index] else {}})
+    paired = np.where(np.repeat(accepted, steps), actual, np.nan)
+    native = score_d1_with_capacity(paired, {"baseline": baseline, "candidate": candidate},
+                                    first, capacity_kw, diagnostics=False)
+    report = {"threshold": native["threshold"], "days": days}
+    return {
+        "shared_complete_days": int(accepted.sum()),
+        "expected_days": len(accepted),
+        "days_10m": compare_days(native, "baseline", bootstrap, candidate="candidate"),
+        "days_15m": compare_days(report, "baseline", bootstrap, candidate="candidate"),
+        "per_resolution": {
+            "10m": native["models"],
+            "15m": {name: {"mean_daily_accuracy": float(np.mean([
+                row["proxy_accuracy"][name] for row in days if row["proxy_accuracy"]
+            ])) if accepted.any() else None,
+                "passing_days": sum(row["proxy_accuracy"].get(name, -1.) >= report["threshold"] for row in days)}
+                for name in ("baseline", "candidate")},
+        },
+    }
 
 
 def score_experiment_split(
