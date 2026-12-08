@@ -52,13 +52,14 @@ def score_native_d1_proxy(power, models, split, validation_start, *, scale_end=N
     return score_d1_with_capacity(power[split:], models, validation_start.date(), capacity_kw, diagnostics=diagnostics)
 
 
-def score_d1_with_capacity(actual, models, start_day: date, capacity_kw: float, *, diagnostics=True):
+def score_d1_with_capacity(actual, models, start_day: date, capacity_kw: float, *, diagnostics=True, threshold=None):
     """Score one shared native target grid with a precomputed training scale."""
     if not np.isfinite(capacity_kw) or capacity_kw <= 0:
         raise ValueError("A positive training capacity proxy is required")
     actual = actual.reshape(-1, STEPS_PER_DAY)
     reference_available = np.isfinite(actual)
-    threshold = guangxi.POLICIES[GX_RULE]["thresholds"]["day_ahead"]
+    if threshold is None:
+        threshold = guangxi.POLICIES[GX_RULE]["thresholds"]["day_ahead"]
     predicted = {name: values.reshape(actual.shape) for name, values in models.items()}
     paired = paired_rows(actual, predicted)
     complete = paired.all(axis=1)

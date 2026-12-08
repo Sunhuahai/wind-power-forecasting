@@ -7,6 +7,7 @@ import numpy as np
 import polars as pl
 
 from windpower.data.scada_grid import STEP_MINUTES
+from windpower.evaluation.guangxi import POLICIES
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.data import D1_CUTOFF, SITE_TZ, day_times
 from windpower.fleet.evaluation import (
@@ -19,21 +20,26 @@ SCORE_SCOPE = "native_10m_research_proxy"
 FLEET_KEY = "__fleet__"
 
 
-def prediction_grid(turbines: list[str], start: date, end: date) -> pl.DataFrame:
+def prediction_grid(turbines: list[str], start: date, end: date, *, task="day_ahead", lead=0) -> pl.DataFrame:
     """Return the native grid in turbine-major order and Beijing time."""
     valid = pl.datetime_range(
         datetime.combine(start, time.min, SITE_TZ), datetime.combine(end, time.min, SITE_TZ),
         interval=f"{STEP_MINUTES}m", closed="left", eager=True,
     ).rename("valid_at")
-    days = valid.dt.truncate("1d").dt.offset_by("-1d")
-    offset = pl.duration(hours=D1_CUTOFF.hour, minutes=D1_CUTOFF.minute)
-    ticks = pl.DataFrame([valid]).with_columns((days + offset).alias("issued_at"))
+    if task == "ultra_short":
+        issues = pl.col("valid_at") - pl.duration(minutes=lead)
+    else:
+        days_before = lead if task == "medium_term" else 1
+        days = pl.col("valid_at").dt.truncate("1d").dt.offset_by(f"-{days_before}d")
+        issues = days + pl.duration(hours=D1_CUTOFF.hour, minutes=D1_CUTOFF.minute)
+    ticks = pl.DataFrame([valid]).with_columns(issues.alias("issued_at"))
     return pl.DataFrame({"turbine": turbines}).join(ticks, how="cross", maintain_order="left_right")
 
 
-def native_metrics(actual, predictions, start: date, capacity_kw: float) -> tuple[dict, dict]:
+def native_metrics(actual, predictions, start: date, capacity_kw: float, *, task="day_ahead") -> tuple[dict, dict]:
     """Score complete common days and compute raw errors on all common points."""
-    report = score_d1_with_capacity(actual, predictions, start, capacity_kw, diagnostics=False)
+    threshold = POLICIES[GX_RULE]["thresholds"]["ultra_short" if task == "ultra_short" else "day_ahead"]
+    report = score_d1_with_capacity(actual, predictions, start, capacity_kw, diagnostics=False, threshold=threshold)
     paired = paired_rows(actual, predictions)
     bands = power_bands(actual, predictions, capacity_kw)
     metrics = {
@@ -100,7 +106,7 @@ def compare_resampled_fleet(actual, baseline, candidate, first, capacity_kw, boo
 def score_experiment_split(
     actual: np.ndarray, forecast: np.ndarray, turbines: list[str], start: date, split: str,
     capacity: dict, settings: dict, cycle: int,
-    *, fleet_forecast=None,
+    *, fleet_forecast=None, task="day_ahead",
 ) -> tuple[dict, list[dict]]:
     daily = []
     per_turbine = {}
@@ -109,10 +115,10 @@ def score_experiment_split(
     site_estimate = forecast.sum(axis=1) if fleet_forecast is None else fleet_forecast
     cohorts.append((None, actual.sum(axis=1), site_estimate, capacity["fleet_sum_kw"]))
     for turbine, labels, predictions, scale in cohorts:
-        report, scores = native_metrics(labels, {"experiment": predictions}, start, scale)
+        report, scores = native_metrics(labels, {"experiment": predictions}, start, scale, task=task)
         metrics = scores["experiment"]
         primary = settings["primary_metric"]
-        metrics["primary_metric_value"] = (metrics["mean_daily_accuracy"] if primary == "gx_day_ahead_proxy_accuracy"
+        metrics["primary_metric_value"] = (metrics["mean_daily_accuracy"] if primary.endswith("_proxy_accuracy")
                                            else (metrics["raw_errors_kw"] or {}).get(primary))
         scored_15m = []
         for index, row in enumerate(report["days"]):

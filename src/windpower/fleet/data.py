@@ -458,6 +458,62 @@ def read_extended_gfs_rows(cursor, d1_snapshot, snapshot, grid, left, right):
     """, (snapshot, d1_snapshot, *grid, left, right)).fetchall()
 
 
+def load_medium_gfs(snapshot, grid, start, end, *, cycle, lead_day, variables, allow_missing):
+    """Load one business lead day from each run visible at its original D+1 cutoff."""
+    lead_offset = lead_day - 1
+    first_hour = 40 - cycle + lead_offset * 24
+    _, left, _ = day_times(start.date(), cycle)
+    _, right, _ = day_times(end.date(), cycle)
+    with local_database().connect() as connection, connection.connection.cursor() as cursor:
+        rows = cursor.execute(f"""
+            SELECT target_day, issued_at, valid_at, public_at, lead_hour, grib_key, grib_etag,
+                   wind_u_100m, wind_v_100m, wind_u_80m, wind_v_80m, wind_gust_surface
+            FROM {GFS_SEVEN_DAY_TABLE}
+            WHERE snapshot = %s AND grid_lat = %s AND grid_lon = %s AND cycle = %s
+              AND target_day >= %s AND target_day < %s AND lead_hour >= %s AND lead_hour < %s
+              AND valid_at >= %s AND valid_at < %s
+            ORDER BY target_day, lead_hour
+        """, (snapshot, *grid, cycle, start.date() - lead_offset * DAY, end.date() - lead_offset * DAY,
+              first_hour, first_hour + 24, left, right)).fetchall()
+    raw, scheduled = medium_weather_grid(rows, start.date(), end.date(), cycle, lead_day)
+    outputs = {
+        "wind_u_100m": raw[:, 0], "wind_v_100m": raw[:, 1],
+        "wind_speed_100m": np.hypot(raw[:, 0], raw[:, 1]),
+        "wind_direction_100m": np.degrees(np.arctan2(-raw[:, 0], -raw[:, 1])) % 360,
+        "wind_u_80m": raw[:, 2], "wind_v_80m": raw[:, 3], "wind_gust_surface": raw[:, 4],
+    }
+    weather = np.column_stack([outputs[name] for name in variables])
+    if not np.isfinite(weather).any():
+        raise ValueError(f"GFS D+{lead_day} has no visible values before the registered cutoff")
+    if not allow_missing and not np.isfinite(weather.reshape(-1, 24, len(variables))[:, scheduled]).all():
+        raise ValueError(f"GFS D+{lead_day} is missing a scheduled hour before the registered cutoff")
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    return weather, digest
+
+
+def medium_weather_grid(rows, start, stop, cycle, lead_day):
+    """Interpolate structural 3 h spacing in each run without filling missing archive records."""
+    offset = lead_day - 1
+    lead0 = 40 - cycle + offset * 24
+    hours = np.arange(24)
+    scheduled = hours[((hours + lead0) <= 120) | ((hours + lead0) % 3 == 0)]
+    raw = np.full(((stop - start).days, 24, 5), np.nan)
+    for origin, issued, valid, published, lead, _, _, *values in rows:
+        expected_issue, valid_start, cutoff = day_times(origin, cycle)
+        day, hour = (origin - start).days + offset, lead - lead0
+        if (issued != expected_issue or hour not in scheduled or not 0 <= day < len(raw)
+                or valid != valid_start + (offset * 24 + hour) * HOUR or published < issued):
+            raise ValueError("Medium-range forecast row does not match its issue and lead grid")
+        if published <= cutoff:
+            raw[day, hour] = values
+    unscheduled = np.setdiff1d(hours, scheduled)
+    if len(unscheduled):
+        for day in raw:
+            for field in day.T:
+                field[unscheduled] = np.interp(unscheduled, scheduled, field[scheduled])
+    return raw.reshape(-1, 5), scheduled
+
+
 def load_ifs(first, end, *, allow_missing=False):
     start_day, end_day = first.date(), end.date()
     with local_database().connect() as connection, connection.connection.cursor() as cursor:

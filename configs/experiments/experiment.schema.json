@@ -11,7 +11,7 @@
     "data": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["turbines", "scada", "gfs", "windows"],
+      "required": ["turbines", "scada", "windows"],
       "properties": {
         "turbines": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"}},
         "scada": {
@@ -29,7 +29,7 @@
           "additionalProperties": false,
           "required": ["source", "snapshot", "cycle_utc", "variables", "allow_missing"],
           "properties": {
-            "source": {"const": "postgres_gfs_d1"},
+            "source": {"enum": ["postgres_gfs_d1", "postgres_gfs_7d"]},
             "snapshot": {"type": "string", "minLength": 1},
             "cycle_utc": {"enum": [12, 18]},
             "variables": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
@@ -50,6 +50,15 @@
             "gap_days": {"type": "integer", "minimum": 0}
           }
         }
+      }
+    },
+    "product": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lags", "training_issue_stride"],
+      "properties": {
+        "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
+        "training_issue_stride": {"type": "integer", "minimum": 1}
       }
     },
     "retrain_mode": {"enum": ["static", "rolling", "expanding"]},
@@ -98,16 +107,19 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "persistence"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
         "ensemble": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["block_days", "folds", "members"],
+          "required": ["members"],
+          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_weights", "weight_source"]}],
           "properties": {
             "block_days": {"type": "integer", "minimum": 1},
             "folds": {"type": "integer", "minimum": 2},
+            "frozen_weights": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+            "weight_source": {"type": "string", "minLength": 1},
             "members": {"type": "array", "minItems": 1, "items": {"$ref": "#/properties/model"}}
           }
         },
@@ -167,7 +179,7 @@
       "additionalProperties": false,
       "required": ["primary_metric", "require_complete_days", "compare_15m", "bootstrap"],
       "properties": {
-        "primary_metric": {"enum": ["gx_day_ahead_proxy_accuracy", "MAE", "RMSE", "Bias"]},
+        "primary_metric": {"enum": ["gx_day_ahead_proxy_accuracy", "gx_ultra_short_proxy_accuracy", "gx_medium_term_proxy_accuracy", "MAE", "RMSE", "Bias"]},
         "require_complete_days": {"const": true},
         "compare_15m": {"type": "boolean"},
         "replay_from": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},

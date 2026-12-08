@@ -15,6 +15,7 @@ from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_evaluation import (
     ARTIFACT_VERSION, FLEET_KEY, compare_resampled_fleet, native_metrics, prediction_grid,
 )
+from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS
 
 KEYS = ["turbine", "valid_at", "issued_at"]
 POWER = ["actual_kw", "prediction_kw"]
@@ -22,22 +23,25 @@ POWER = ["actual_kw", "prediction_kw"]
 
 def _load_manifest(directory: Path):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    if (manifest.get("artifact_version") != ARTIFACT_VERSION or manifest.get("task") != "day_ahead"
+    if (manifest.get("artifact_version") != ARTIFACT_VERSION
+            or manifest.get("task") not in {"day_ahead", "ultra_short", "medium_term"}
             or manifest.get("timezone") != SITE_TZ.key or manifest.get("rule_version") != GX_RULE):
         raise ValueError(f"Incompatible experiment artifacts: {directory}")
     config = parse_experiment_config(manifest["config_text"].encode("utf-8"))
     if (config.sha256 != manifest["config_sha256"] or config.document != manifest["config"]
-            or config.document["experiment_id"] != manifest["experiment_id"]):
+            or config.document["experiment_id"] != manifest["experiment_id"] or config.document["task"] != manifest["task"]):
         raise ValueError(f"Experiment configuration differs from its manifest: {directory}")
     return manifest, config
 
 
 def _align(
     directory: Path, split: str, grid: pl.DataFrame, first: date, stop: date, n_turbines: int,
-    *, filename="predictions.parquet",
+    *, filename="predictions.parquet", lead=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     try:
         scan = pl.scan_parquet(directory / filename)
+        if lead is not None:
+            scan = scan.filter(pl.col("lead") == lead)
         dates = [datetime.combine(day, time.min, SITE_TZ) for day in (first, stop)]
         panel = scan.filter((pl.col("split") == split)
                             & pl.col("valid_at").is_between(*dates, closed="left")).select(*KEYS, *POWER).collect()
@@ -58,9 +62,9 @@ def _coverage(actual, predictions) -> dict:
             "complete_days": int(complete.sum()), "complete_day_coverage": float(complete.mean())}
 
 
-def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, bootstrap) -> dict:
+def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, bootstrap, *, task="day_ahead") -> dict:
     actual = np.where(np.isfinite(base_actual) & np.isfinite(cand_actual), base_actual, np.nan)
-    report, metrics = native_metrics(actual, {"baseline": base, "candidate": cand}, start, capacity)
+    report, metrics = native_metrics(actual, {"baseline": base, "candidate": cand}, start, capacity, task=task)
     return {
         **metrics,
         "paired_daily_comparison": compare_days(report, "baseline", bootstrap, candidate="candidate"),
@@ -68,21 +72,40 @@ def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, boots
     }
 
 
-def _fleet_forecast(directory, manifest, panel_actual, panel_forecast, split, first, stop):
+def _fleet_forecast(directory, manifest, panel_actual, panel_forecast, split, first, stop, *, task="day_ahead", lead=0):
     if not manifest.get("fleet_prediction_source"):
         return panel_forecast.sum(axis=1)
-    grid = prediction_grid([FLEET_KEY], first, stop)
-    actual, forecast = _align(directory, split, grid, first, stop, 1, filename="fleet_predictions.parquet")
+    grid = prediction_grid([FLEET_KEY], first, stop, task=task, lead=lead)
+    actual, forecast = _align(directory, split, grid, first, stop, 1, filename="fleet_predictions.parquet",
+                              lead=None if task == "day_ahead" else lead)
     # Alignment may reorder turbines relative to the original floating-point sum.
     if not np.allclose(actual[:, 0], panel_actual.sum(axis=1), rtol=0, atol=1e-8, equal_nan=True):
         raise ValueError(f"Fleet SCADA differs from its turbine panel in {directory} ({split})")
     return forecast[:, 0]
 
 
+def _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast,
+             site_base, site_cand, start, capacity, bootstrap, task):
+    common = np.isfinite(base_actual) & np.isfinite(cand_actual)
+    if not np.array_equal(base_actual[common], cand_actual[common]):
+        raise ValueError("SCADA actuals disagree on shared forecast keys")
+    per_turbine = {
+        turbine: _compare_cohort(base_actual[:, i], cand_actual[:, i], base_forecast[:, i], cand_forecast[:, i],
+                                 start, capacity["per_turbine"][turbine], bootstrap, task=task)
+        for i, turbine in enumerate(turbines)
+    }
+    fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1), site_base, site_cand,
+                            start, capacity["fleet_sum_kw"], bootstrap, task=task)
+    return {"fleet_sum": fleet, "per_turbine": per_turbine}
+
+
 def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test: bool = False) -> dict:
     baseline, base_config = _load_manifest(baseline_dir)
     candidate, cand_config = _load_manifest(candidate_dir)
     manifests = (baseline, candidate)
+    task = baseline["task"]
+    if task != candidate["task"]:
+        raise ValueError("Experiments must compare the same forecast product")
     if unlock_test and any(m.get("test_unlocked") is not True or "test" not in m["scored_splits"] for m in manifests):
         raise ValueError("Both experiment manifests must confirm an unlocked test split")
     turbines = base_config.document["data"]["turbines"]
@@ -99,27 +122,35 @@ def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test:
         start, end = max(base_start, cand_start), min(base_end, cand_end)
         if start >= end:
             raise ValueError(f"Experiments have no overlapping {split} dates")
-        grid = prediction_grid(turbines, start, end)
-        base_actual, base_forecast = _align(baseline_dir, split, grid, start, end, len(turbines))
-        cand_actual, cand_forecast = _align(candidate_dir, split, grid, start, end, len(turbines))
-        shared_reference = np.isfinite(base_actual) & np.isfinite(cand_actual)
-        if not np.array_equal(base_actual[shared_reference], cand_actual[shared_reference]):
-            raise ValueError(f"SCADA actuals disagree on shared {split} keys")
-        per_turbine = {
-            name: _compare_cohort(base_actual[:, i], cand_actual[:, i], base_forecast[:, i], cand_forecast[:, i],
-                                  start, capacity["per_turbine"][name], bootstrap)
-            for i, name in enumerate(turbines)
-        }
-        if not any(row["baseline"]["paired_points"] for row in per_turbine.values()):
+        lead_order = {"day_ahead": (0,), "medium_term": MEDIUM_LEADS, "ultra_short": ULTRA_LEADS}[task]
+        by_lead, base_versions, cand_versions = {}, [], []
+        for lead in lead_order:
+            grid = prediction_grid(turbines, start, end, task=task, lead=lead)
+            options = {} if task == "day_ahead" else {"lead": lead}
+            base_actual, base_forecast = _align(baseline_dir, split, grid, start, end, len(turbines), **options)
+            cand_actual, cand_forecast = _align(candidate_dir, split, grid, start, end, len(turbines), **options)
+            site_base = _fleet_forecast(baseline_dir, baseline, base_actual, base_forecast, split, start, end,
+                                       task=task, lead=lead)
+            site_candidate = _fleet_forecast(candidate_dir, candidate, cand_actual, cand_forecast, split, start, end,
+                                            task=task, lead=lead)
+            by_lead[lead] = _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast, site_base,
+                                     site_candidate, start, capacity, bootstrap, task)
+            if task == "ultra_short":
+                base_versions.append(base_forecast)
+                cand_versions.append(cand_forecast)
+        if task == "ultra_short":
+            b_mean, c_mean = np.mean(base_versions, axis=0), np.mean(cand_versions, axis=0)
+            main_cohorts = _cohorts(turbines, base_actual, cand_actual, b_mean, c_mean, b_mean.sum(axis=1),
+                                     c_mean.sum(axis=1), start, capacity, bootstrap, task)
+        else:
+            main_cohorts = by_lead[4 if task == "medium_term" else 0]
+        if not any(row["baseline"]["paired_points"] for row in main_cohorts["per_turbine"].values()):
             raise ValueError(f"No common finite prediction and actual pairs in {split}")
-        site_base = _fleet_forecast(baseline_dir, baseline, base_actual, base_forecast, split, start, end)
-        site_candidate = _fleet_forecast(candidate_dir, candidate, cand_actual, cand_forecast, split, start, end)
-        fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1), site_base, site_candidate,
-                                start, capacity["fleet_sum_kw"], bootstrap)
-        periods[split] = {
-            "start": start.isoformat(), "end_exclusive": end.isoformat(), "fleet_sum": fleet, "per_turbine": per_turbine,
-        }
+        periods[split] = {"start": start.isoformat(), "end_exclusive": end.isoformat(), **main_cohorts}
+        if task != "day_ahead":
+            periods[split]["by_lead"] = by_lead
         if cand_config.document["evaluation"]["compare_15m"]:
+            shared_reference = np.isfinite(base_actual) & np.isfinite(cand_actual)
             actual = np.where(shared_reference.all(axis=1), base_actual.sum(axis=1), np.nan)
             cycles = tuple(cfg.document["data"]["gfs"]["cycle_utc"] for cfg in (base_config, cand_config))
             periods[split]["policy_15m"] = compare_resampled_fleet(
@@ -127,6 +158,7 @@ def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test:
             )
     return {
         "baseline": baseline["experiment_id"], "candidate": candidate["experiment_id"],
+        "task": task,
         "fleet_prediction_sources": [m.get("fleet_prediction_source", "turbine_sum") for m in manifests],
         "rule_version": GX_RULE, "bootstrap": bootstrap, "periods": periods,
     }
@@ -156,6 +188,10 @@ def comparison_markdown(comparison: dict) -> str:
     if comparison["fleet_prediction_sources"] != ["turbine_sum", "turbine_sum"]:
         before, after = comparison["fleet_prediction_sources"]
         lines.append(f"十机实测为网侧功率求和。场站预测来源为 `{before}` → `{after}`。")
+    if comparison["task"] == "ultra_short":
+        lines.append("主表以每个目标的 24 次预测均值计分，采用原生 10 分钟研究代理与 65% 达标线。")
+    elif comparison["task"] == "medium_term":
+        lines.append("主表对应中期 D+4（第 73–96 个商业提前小时），日评分沿用日前研究代理公式。")
     for split, period in comparison["periods"].items():
         turbines = period["per_turbine"]
         fleet_label = "十机求和" if len(turbines) == 10 else f"{len(turbines)} 台求和"
@@ -215,4 +251,20 @@ def comparison_markdown(comparison: dict) -> str:
                              f"{_display(c['mean_daily_accuracy'], scale=100)} | "
                              f"{_display(paired['mean_accuracy_difference'], scale=100, signed=True)} | {interval} | "
                              f"{b['passing_days']}/{c['passing_days']} |")
+        if leads := period.get("by_lead"):
+            lines += ["", "| 提前量 | 十机 Δ pp | 95% CI pp | 基线/候选达标日 | 共同完整日 | 十机 Δ MAE/RMSE/Bias kW |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            for lead, lead_result in leads.items():
+                row = lead_result["fleet_sum"]
+                b, c = row["baseline"], row["candidate"]
+                paired = row["paired_daily_comparison"]
+                ci = paired["accuracy_difference_95pct"]
+                interval = "—" if ci is None else f"[{_display(ci[0], scale=100)}, {_display(ci[1], scale=100)}]"
+                errors = " / ".join(_display(_delta((b["raw_errors_kw"] or {}).get(key),
+                                                     (c["raw_errors_kw"] or {}).get(key)), signed=True)
+                                    for key in ("MAE", "RMSE", "Bias"))
+                label = f"D+{lead}" if comparison["task"] == "medium_term" else f"{lead}m"
+                lines.append(f"| {label} | {_display(paired['mean_accuracy_difference'], scale=100, signed=True)} "
+                             f"| {interval} | {b['passing_days']}/{c['passing_days']} "
+                             f"| {b['complete_days']}/{b['expected_days']} | {errors} |")
     return "\n".join(lines)

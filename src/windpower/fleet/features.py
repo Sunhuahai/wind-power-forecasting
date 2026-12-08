@@ -33,6 +33,7 @@ def _paired_windows(grid, start_index, end_index, lags, horizon):
 def curve_inputs(
     power: np.ndarray, weather: np.ndarray, *, wind_columns: tuple[int, int] = (0, 1),
     groups: tuple[str, ...] = D1_CURVE_GROUPS,
+    power_lag: int = POWER_LAG,
 ) -> np.ndarray:
     """Build the selected groups in the registered feature order, retaining NaNs."""
     targets = np.arange(len(power))
@@ -47,7 +48,7 @@ def curve_inputs(
             columns.extend((speed * np.sin(angle), speed * np.cos(angle)))
     if "power_lag_48h" in groups:
         history = np.full(len(power), np.nan)
-        history[POWER_LAG:] = power[:-POWER_LAG]
+        history[power_lag:] = power[:-power_lag]
         columns.append(history)
     if "time_of_day" in groups:
         phase = 2 * np.pi * (targets % STEPS_PER_DAY) / STEPS_PER_DAY
@@ -57,6 +58,7 @@ def curve_inputs(
 
 def daily_power_history(
     power: np.ndarray, days: int, last_at: time, *, scada_cutoff: time = D1_CUTOFF,
+    issue_days_before: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """One history row per target day, ending at the previous day's SCADA cutoff."""
     minute = last_at.hour * 60 + last_at.minute
@@ -70,7 +72,7 @@ def daily_power_history(
     if days == 0:
         return np.empty((n_days, 0), dtype=power.dtype), np.ones(n_days, dtype=bool)
     width = days * STEPS_PER_DAY
-    first = (np.arange(n_days) - 1) * STEPS_PER_DAY + minute // STEP_MINUTES - width + 1
+    first = (np.arange(n_days) - issue_days_before) * STEPS_PER_DAY + minute // STEP_MINUTES - width + 1
     covered = first >= 0
     history = np.full((len(first), width), np.nan, dtype=power.dtype)
     if covered.any():

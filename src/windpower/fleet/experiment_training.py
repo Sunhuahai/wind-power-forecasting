@@ -34,11 +34,12 @@ class DayAheadForecast:
     fits: list[dict]
 
 
-def _static_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindow, ...]:
+def _static_schedule(config: ExperimentConfig, read_end: date, *, additional_gap_days=0) -> tuple[FitWindow, ...]:
     windows = config.windows
     fit_end = (windows.train_end_exclusive - windows.train_start).days * STEPS_PER_DAY
     prediction = slice((windows.validation_start - windows.train_start).days * STEPS_PER_DAY,
                        (read_end - windows.train_start).days * STEPS_PER_DAY)
+    fit_end = min(fit_end, prediction.start - (windows.gap_days + additional_gap_days) * STEPS_PER_DAY)
     return (_fit_window(config, fit_end, prediction),)
 
 
@@ -51,16 +52,16 @@ def _fit_window(config: ExperimentConfig, fit_end: int, prediction: slice) -> Fi
     return FitWindow(slice(0, train_stop), slice(inner_start, fit_end), prediction)
 
 
-def _expanding_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindow, ...]:
+def _expanding_schedule(config: ExperimentConfig, read_end: date, *, additional_gap_days=0) -> tuple[FitWindow, ...]:
     windows = config.windows
     step = config.document["retrain_schedule"]["step_days"] * STEPS_PER_DAY
-    gap = windows.gap_days * STEPS_PER_DAY
+    gap = (windows.gap_days + additional_gap_days) * STEPS_PER_DAY
     first, stop, original_train_stop, test_start = (
         (day - windows.train_start).days * STEPS_PER_DAY
         for day in (windows.validation_start, read_end, windows.train_end_exclusive, windows.test_start)
     )
     return tuple(
-        _fit_window(config, min(original_train_stop if left == first else left - gap, test_start),
+        _fit_window(config, min(original_train_stop if left == first else test_start, left - gap),
                     slice(left, min(left + step, stop)))
         for left in range(first, stop, step)
     )
@@ -106,13 +107,14 @@ class FeaturePanel:
         return period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
 
 
-def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None) -> FeaturePanel:
+def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None, *, issue_days_before=1) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
     base = curve_inputs(
         power, weather, wind_columns=tuple(columns.get(name, 0) for name in GFS_WIND_VARIABLES),
         groups=tuple(name for name in D1_CURVE_GROUPS if groups[name]),
+        power_lag=(issue_days_before + 1) * STEPS_PER_DAY,
     )
     if extra := groups.get("extra_weather"):
         hourly_extra = weather[:, [columns[name] for name in extra]]
@@ -124,7 +126,8 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
     if groups.get("scada_lowdim_state"):
         if online is None:
             raise ValueError("SCADA low-dimensional state requires generating_h observations")
-        state = scada_state_features(power, online, weather[:, columns[GFS_WIND_VARIABLES[0]]])
+        state = scada_state_features(power, online, weather[:, columns[GFS_WIND_VARIABLES[0]]],
+                                     issue_days_before=issue_days_before)
         base = np.column_stack((base, state))
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
@@ -138,7 +141,8 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
     history = np.empty((0, 0), dtype=base.dtype)
     if settings := groups.get("history_window"):
         days = settings["days"]
-        history, covered = daily_power_history(power, days, time.fromisoformat(settings["last_at"]))
+        history, covered = daily_power_history(power, days, time.fromisoformat(settings["last_at"]),
+                                                issue_days_before=issue_days_before)
         eligible &= np.repeat(covered & feature_rows(history, allow_nan=allow_nan), STEPS_PER_DAY)
     return FeaturePanel(base, history, days, eligible, power)
 
@@ -267,24 +271,24 @@ def _predict_pooled(settings, panels, power, window, forecasts, *, normalize: bo
 
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
-    *, online=None,
+    *, online=None, issue_days_before=1,
 ) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
     if settings.get("ensemble"):
-        return _fit_ensemble(config, power, weather, schedule, online)
+        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before)
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}
     online_by_turbine = online.T if online is not None else [None] * len(turbines)
-    panels = [_day_ahead_panel(values, weather, document, flags)
+    panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before)
               for values, flags in zip(power.T, online_by_turbine, strict=True)]
     fleet = fleet_panel = None
     if settings.get("fleet_head") == "direct":
         fleet = np.full(len(power), np.nan)
         fleet_panel = _day_ahead_panel(power.sum(axis=1), weather, document,
-                                       None if online is None else online.mean(axis=1))
+                                       None if online is None else online.mean(axis=1), issue_days_before=issue_days_before)
     for window in schedule:
         sizes = {}
         downweighted = {}
@@ -363,26 +367,37 @@ def _reconcile_fleet(config, power, weather, forecast, online):
     }
 
 
-def _fit_ensemble(config, power, weather, schedule, online):
+def _fit_ensemble(config, power, weather, schedule, online, issue_days_before):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
-    holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"])
-    first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
-    oof_period = slice(first, stop)
-    oof_estimates, metadata = [], []
-    for member in members:
-        folds = training_oof_schedule(member, settings["block_days"], settings["folds"])
-        result = fit_day_ahead(member, power, weather, folds, online=online)
-        aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
-        oof_estimates.append(aggregate[oof_period])
-        metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
-    labels = power.sum(axis=1)
-    weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
-                                            training_capacity_kw(labels[:stop]))
+    if "frozen_weights" in settings:
+        weights = np.asarray(settings["frozen_weights"])
+        calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
+    else:
+        holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"])
+        first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
+        oof_period = slice(first, stop)
+        oof_estimates, metadata = [], []
+        for member in members:
+            folds = training_oof_schedule(member, settings["block_days"], settings["folds"])
+            result = fit_day_ahead(member, power, weather, folds, online=online)
+            aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
+            oof_estimates.append(aggregate[oof_period])
+            metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
+        labels = power.sum(axis=1)
+        weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
+                                                training_capacity_kw(labels[:stop]))
+        origin = config.windows.train_start
+        calibration = {
+            "weights": weights.tolist(), "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
+            "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
+            "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
+        }
     active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
-    forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online) for index in active}
+    forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online,
+                                    issue_days_before=issue_days_before) for index in active}
     blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
     fleet = None
     if any(result.fleet_kw is not None for result in forecast.values()):
@@ -390,10 +405,7 @@ def _fit_ensemble(config, power, weather, schedule, online):
                      for result in forecast.values()]
         fleet = blend_with_incumbent(estimates, weights[active])
     fits = forecast[0].fits
-    origin = config.windows.train_start
-    fits[0]["ensemble_calibration"] = {
-        "weights": weights.tolist(), "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
-        "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
-        "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
-    }
+    fits[0]["ensemble_calibration"] = calibration | {"member_final_fits": {
+        str(index): fit.fits for index, fit in forecast.items() if index != 0
+    }}
     return DayAheadForecast(blended, fleet, fits)

@@ -1,4 +1,4 @@
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 import json
 import os
@@ -424,11 +424,53 @@ def test_policy_replay_preserves_predictions_and_uses_common_96_point_days(synth
     def fail(*args, **kwargs):
         raise AssertionError("A scoring-only replay must not fit a model")
 
-    monkeypatch.setitem(experiment.TASKS, "day_ahead", (
-        experiment._load_day_ahead, fail, experiment.score_experiment_split,
-    ))
+    monkeypatch.setattr(experiment, "fit_day_ahead", fail)
     after = _invoke_run(config, path, output)
     assert before.equals(after)
     policy = compare_experiments(source, output)["periods"]["validation"]["policy_15m"]
     assert 0 < policy["shared_complete_days"] < 3
     assert policy["days_10m"]["mean_accuracy_difference"] == policy["days_15m"]["mean_accuracy_difference"] == 0.
+
+
+def test_ultra_short_rolling_predictions_use_only_prior_scada(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    config.update(task="ultra_short", product={"lags": [1, 2, 6], "training_issue_stride": 6})
+    config["data"].pop("gfs")
+    config["model"].update(type="persistence", params={}, weight_mode="uniform")
+    source = tmp_path / "rolling_persistence"
+    frame = _invoke_run(config, path, source)
+    assert set(frame["lead"].unique()) == set(range(10, 241, 10))
+    row = frame.filter((pl.col("lead") == 240) & (pl.col("turbine") == "F01")).row(0, named=True)
+    assert (row["valid_at"] - row["issued_at"]) == timedelta(minutes=240)
+    last_visible = (VALIDATION_START - START).days * STEPS_PER_DAY - 25
+    assert row["prediction_kw"] == pytest.approx(400 + 150 * np.sin(last_visible / 12))
+    roundtrip = compare_experiments(source, source)["periods"]["validation"]
+    assert list(roundtrip["by_lead"]) == list(range(10, 241, 10))
+    assert roundtrip["fleet_sum"]["paired_daily_comparison"]["mean_accuracy_difference"] == 0
+
+
+def test_medium_term_tracks_issuance_and_training_gap_by_lead(synthetic_experiment, monkeypatch, tmp_path):
+    config, path, _ = synthetic_experiment
+    config["task"] = "medium_term"
+    config["features"]["missing_policy"] = "allow_feature_nan"
+    config["data"]["gfs"]["source"] = "postgres_gfs_7d"
+    windows = config["data"]["windows"]
+    windows.update(train_end_exclusive="2025-01-14", validation_start="2025-01-15",
+                   validation_end_exclusive="2025-01-17", test_start="2025-01-17", test_end_exclusive="2025-01-19")
+
+    def weather(snapshot, grid, start, end, *, cycle, lead_day, variables, allow_missing):
+        assert end.date() == date(2025, 1, 17)
+        hours = np.arange((end - start).days * 24)
+        return np.column_stack((8 + hours % 5, np.full(len(hours), 180.))), f"weather-{lead_day}"
+
+    monkeypatch.setattr(experiment, "load_medium_gfs", weather)
+    output = tmp_path / "medium"
+    frame = _invoke_run(config, path, output)
+    assert set(frame["lead"].unique()) == set(range(1, 8))
+    row = frame.filter(pl.col("lead") == 4).row(0, named=True)
+    assert row["issued_at"] == datetime(2025, 1, 11, 8, 45, tzinfo=SITE_TZ)
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["fits"]["4"][0]["train_end_exclusive"] == "2025-01-11"
+    assert manifest["capacity_train_end_exclusive"] == "2025-01-08"
+    assert compare_experiments(output, output)["periods"]["validation"]["by_lead"][4]["fleet_sum"][
+        "paired_daily_comparison"]["mean_accuracy_difference"] == 0

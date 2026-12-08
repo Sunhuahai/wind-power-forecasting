@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import date, time
 from functools import cache
@@ -67,9 +68,41 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     if (windows.validation_start - windows.train_end_exclusive).days < windows.gap_days:
         raise ValueError("The registered training gap must precede the validation window")
 
-    if document["task"] == "day_ahead":
+    task = document["task"]
+    ensemble = document["model"].get("ensemble", {})
+    if weights := ensemble.get("frozen_weights"):
+        if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
+            raise ValueError("Frozen weights must sum to one and match the ensemble members")
+    if task == "ultra_short":
+        _validate_ultra_config(document, windows)
+    else:
+        expected = "postgres_gfs_d1" if task == "day_ahead" else "postgres_gfs_7d"
+        if document["data"].get("gfs", {}).get("source") != expected:
+            raise ValueError(f"{task} requires {expected}")
         _validate_d1_config(document, windows)
+        if task == "medium_term" and (document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from")
+                                     or document["model"].get("fleet_head") == "reconcile"
+                                     or (ensemble and not weights)
+                                     or document["model"].get("early_stopping")):
+            raise ValueError("Medium term supports native scoring and pre-frozen model and blend settings")
     return ExperimentConfig(document, text, hashlib.sha256(raw).hexdigest(), windows)
+
+
+def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
+    model = document["model"]
+    settings = document.get("product", {})
+    if windows.gap_days < 1 or not settings or settings["lags"][0] != 1:
+        raise ValueError("Ultra-short forecasts need a full day of training gap and a last-completed-slot input")
+    if document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from"):
+        raise ValueError("Ultra-short experiments use the native ten-minute research grid")
+    if model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine":
+        raise ValueError("Ultra-short experiments support per-turbine persistence and LightGBM")
+    if model.get("early_stopping") or model.get("training_cleaning") or model.get("fleet_head"):
+        raise ValueError("Ultra-short models use causal SCADA history and a fixed training objective")
+    if ensemble := model.get("ensemble"):
+        if (model["type"] != "lightgbm" or "frozen_weights" not in ensemble or len(ensemble["members"]) != 1
+                or ensemble["members"][0]["type"] != "day_torch"):
+            raise ValueError("Ultra-short ensembles require a fixed LightGBM and rolling sequence blend")
 
 
 def _validate_d1_config(document: dict, windows: DateWindows) -> None:
@@ -101,6 +134,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
 
     model = document["model"]
     model_type = model["type"]
+    if model_type == "persistence":
+        raise ValueError("Persistence is registered only for ultra_short")
     tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}
     sequence_types = {"day_torch", "day_ridge"}
     if model.get("fleet_head") == "reconcile" and not (model.get("reconcile") and GFS_WIND_VARIABLES[0] in variables):

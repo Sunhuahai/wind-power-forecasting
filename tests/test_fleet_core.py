@@ -122,6 +122,23 @@ def test_extended_weather_uses_same_grib_and_cutoff():
     assert params == ("snapshot", "snapshot:18Z", 24., 109., begin, begin + data.DAY)
 
 
+def test_medium_interpolation_uses_the_same_run_and_keeps_late_scheduled_hours_missing():
+    origin = date(2025, 10, 20)
+    issued, _, cutoff = data.day_times(origin, 18)
+    target = origin + 6 * data.DAY
+    rows = [
+        (origin, issued, issued + data.HOUR * lead, release, lead, "grib", "etag", value, 0., 0., 0., 0.)
+        for lead, release, value in [(168, cutoff, 4.), (171, cutoff, 10.), (174, cutoff + data.HOUR, 200.)]
+    ]
+    raw, scheduled = data.medium_weather_grid(rows, target, target + data.DAY, 18, 7)
+    assert scheduled[:3].tolist() == [2, 5, 8]
+    np.testing.assert_array_equal(raw[:6, 0], [4., 4., 4., 6., 8., 10.])
+    assert np.isnan(raw[6:9, 0]).all()
+    with pytest.raises(ValueError, match="issue and lead grid"):
+        broken = [(origin, issued + data.HOUR, *rows[0][2:])]
+        data.medium_weather_grid(broken, target, target + data.DAY, 18, 7)
+
+
 def test_feature_rows_and_lightgbm_preserve_missing_history():
     day = STEPS_PER_DAY
     power = np.linspace(0, 500, 4 * day)
