@@ -1,0 +1,144 @@
+from datetime import date
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+from subprocess import run
+import sys
+
+import numpy as np
+import pytest
+
+from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.fleet.data import HOUR, day_times, gfs_context_grid
+from windpower.fleet.experiment_training import FitWindow, _transformer_folds
+from windpower.fleet.features import day_transformer_history, day_transformer_weather
+from windpower.fleet.models import DayTransformerModel, TransformerTraining
+
+CONFIG = Path("configs/experiments/w4_04_gx_transformer.json")
+
+
+def test_context_uses_one_run_and_masks_unavailable_boundary_hours():
+    target = date(2025, 1, 1)
+    issued, midnight, cutoff = day_times(target, 18)
+    stop = date(2025, 1, 2)
+    records = [
+        (target, issued, midnight, cutoff, 22, "grib", "etag", 3., 4., 0., 3., 7.),
+        (target, issued, midnight + 29 * HOUR, cutoff, 51, "grib", "etag", 5., 12., 0., 4., 9.),
+        (target, issued, midnight + HOUR, cutoff + HOUR, 23, "grib", "etag", 3., 4., 0., 3., 7.),
+    ]
+    context = gfs_context_grid(records, target, stop, 18)
+    assert context.shape == (1, 36, 5)
+    assert np.isnan(context[0, :6]).all() and np.isnan(context[0, 7]).all()
+    assert context[0, -1, 0] == 5.
+    channels = day_transformer_weather(context, target)
+    np.testing.assert_allclose(channels[0, 6], [3., 4., 5., 0., 3., 3., 7., 2., 0., 1., 0., 1.])
+    assert np.isfinite(channels[0, [0, 35], -4:]).all()
+    with pytest.raises(ValueError, match="Invalid issue"):
+        wrong_run = (target, issued + HOUR, *records[0][2:])
+        gfs_context_grid([wrong_run], target, stop, 18)
+    with pytest.raises(ValueError, match="Invalid issue"):
+        late_issue = (target, cutoff + HOUR, midnight, cutoff + 2 * HOUR, *records[0][4:])
+        gfs_context_grid([late_issue], target, stop, 18)
+
+
+def test_scada_cutoff_and_chronological_inner_fold():
+    day = STEPS_PER_DAY
+    power = np.arange(4 * day * 10, dtype=float).reshape(-1, 10)
+    original = day_transformer_history(power)
+    changed = np.copy(power)
+    changed[day + 53:] = -1e6
+    np.testing.assert_array_equal(day_transformer_history(changed)[2], original[2])
+    assert np.isnan(original[:2]).all()
+    short_lag = day_transformer_history(power, lag_steps=day)
+    assert np.isfinite(short_lag[2, 8, :, 4]).all()
+    assert np.isnan(short_lag[2, 8, :, 5]).all()
+    outer = FitWindow(slice(0, 20 * day), None, slice(21 * day, 25 * day))
+    train, inner = _transformer_folds(outer, 1, .15, 20)
+    assert (train, inner) == (slice(0, 16), slice(17, 20))
+    expanded = FitWindow(slice(0, 50 * day), None, slice(51 * day, 55 * day))
+    assert _transformer_folds(expanded, 1, .15, 20) == (train, inner)
+
+
+@pytest.fixture
+def torch_python():
+    python = os.environ.get("WINDPOWER_TORCH_PYTHON")
+    if python:
+        return python
+    if find_spec("torch") is None:
+        pytest.skip("Set WINDPOWER_TORCH_PYTHON to run CPU PyTorch tests")
+    return sys.executable
+
+
+def test_cpu_gradients_and_masked_multitask_loss(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+from math import sqrt
+
+module = runpy.run_path(sys.argv[1])
+network = module["build_transformer"](24, 10, {
+    "d_model": 64, "nhead": 4, "num_layers": 2, "dim_feedforward": 256, "dropout": .2,
+})
+torch.set_num_threads(1)
+weather = torch.zeros(2, 36, 24)
+padding = torch.ones(2, 36, dtype=torch.bool)
+padding[0, 6:30] = False
+history = torch.zeros(2, 24, 10, 12)
+capacity = torch.arange(100., 110.)
+prediction = network(weather, padding, history, capacity)
+assert prediction.shape == (2, 10, 144)
+assert (prediction >= 0).all() and (prediction <= capacity[:, None]).all()
+power = torch.full_like(prediction, 30.)
+power[0, 0, :-1] = float("nan")
+power[1] = float("nan")
+loss = module["multitask_loss"]
+score = loss(prediction, power, capacity, capacity.sum(), torch.ones_like(power),
+             torch.ones_like(power[:, 0]), .5, .15, .1)
+score.backward()
+assert torch.isfinite(score)
+assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in network.parameters())
+assert 100_000 <= sum(p.numel() for p in network.parameters()) <= 300_000
+
+p = torch.tensor([[[30., 0.], [90., 70.]]], requires_grad=True)
+y = torch.tensor([[[10., float("nan")], [50., 50.]]])
+w = torch.tensor([[[.25, 1.], [1., 1.]]])
+f = torch.tensor([[.5, 1.]])
+s = loss(p, y, torch.tensor([100., 200.]), torch.tensor(250.), w, f, .5, .15, .1)
+expected = sqrt(.5 + 1e-8) + .5 * (sqrt(.25 + 1e-8) + sqrt(.4 + 1e-8)) / 2 + .15 * (.15 + .15 + .05) / 3
+assert abs(float(s.detach()) - expected) < 1e-6
+s.backward()
+assert torch.isfinite(p.grad).all() and p.grad[0, 0, 1] == 0
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cpu_bridge_trains_and_predicts_with_missing_inputs(torch_python, monkeypatch):
+    monkeypatch.setenv("WINDPOWER_TORCH_PYTHON", torch_python)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    params = json.loads(CONFIG.read_text())["model"]["params"]
+    params.update(epochs=1, seeds=[21], batch_size=2)
+    rng = np.random.default_rng(7)
+    weather = rng.normal(size=(5, 36, 12))
+    weather[:, :6] = np.nan
+    history = rng.normal(size=(5, 24, 10, 6))
+    history[:, 0] = np.nan
+    power = rng.uniform(0, 100, size=(5, 10, 144))
+    power[0, 0, :-1] = np.nan
+    dates = np.arange(5)
+    selection = TransformerTraining(dates[:2], np.full(10, 100.), 1_000.,
+                                    np.ones_like(power[:2]), np.ones_like(power[:2, 0]))
+    refit = TransformerTraining(dates[:3], np.full(10, 100.), 1_000.,
+                                np.ones_like(power[:3]), np.ones_like(power[:3, 0]))
+    model = DayTransformerModel(params)
+    args = (weather, ~np.isfinite(weather[:, :, 0]), history, power, refit, dates[3:])
+    estimates, runtime = model.fit_predict(*args, selection=selection, inner=dates[2:3])
+    assert runtime["requested_device"] == "cuda" and runtime["device"] == "cpu"
+    assert runtime["seeds"][0]["best_epoch"] == 1
+    assert estimates.shape == (2, 10, 144)
+    assert np.isfinite(estimates).all() and (estimates >= 0).all() and (estimates <= 100).all()
+    repeated, reused = model.fit_predict(*args, selection=None, inner=None, early_stop=runtime["seeds"])
+    assert reused["early_stopping_reused"] is True
+    np.testing.assert_array_equal(estimates, repeated)

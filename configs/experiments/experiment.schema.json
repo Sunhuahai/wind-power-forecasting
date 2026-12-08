@@ -107,8 +107,8 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "persistence"]},
-        "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "persistence"]},
+        "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized", "joint_fleet"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
         "ensemble": {
           "type": "object",
@@ -172,7 +172,9 @@
             "weight_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
           }
         }
-      }
+      },
+      "if": {"properties": {"type": {"const": "day_transformer"}}},
+      "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}
     },
     "evaluation": {
       "type": "object",
@@ -211,6 +213,32 @@
     }
   ],
   "$defs": {
+    "transformerParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["d_model", "nhead", "num_layers", "dim_feedforward", "dropout", "device",
+                   "epochs", "batch_size", "patience", "seeds", "inner_fraction", "learning_rate", "weight_decay",
+                   "max_grad_norm", "beta", "gamma", "smooth_beta"],
+      "properties": {
+        "d_model": {"type": "integer", "minimum": 1},
+        "nhead": {"type": "integer", "minimum": 1},
+        "num_layers": {"type": "integer", "minimum": 1},
+        "dim_feedforward": {"type": "integer", "minimum": 1},
+        "dropout": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+        "device": {"enum": ["auto", "cpu", "cuda"]},
+        "epochs": {"type": "integer", "minimum": 1},
+        "batch_size": {"type": "integer", "minimum": 1},
+        "patience": {"type": "integer", "minimum": 1},
+        "seeds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
+        "inner_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "weight_decay": {"type": "number", "minimum": 0},
+        "max_grad_norm": {"type": "number", "exclusiveMinimum": 0},
+        "beta": {"type": "number", "minimum": 0},
+        "gamma": {"type": "number", "minimum": 0},
+        "smooth_beta": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
     "date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
   }
 }

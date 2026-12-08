@@ -1,0 +1,162 @@
+"""PyTorch worker for joint ten-minute turbine curves from an issued weather sequence."""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import sys
+from time import perf_counter
+
+import numpy as np
+
+
+def build_transformer(weather_width, turbines, settings):
+    import torch
+    from torch import nn
+
+    width = settings["d_model"]
+
+    class DayTransformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weather = nn.Linear(weather_width, width)
+            self.position = nn.Parameter(torch.empty(36, width))
+            nn.init.normal_(self.position, std=.02)
+            self.encoder = nn.ModuleList(
+                nn.TransformerEncoderLayer(
+                    width, settings["nhead"], settings["dim_feedforward"], settings["dropout"],
+                    activation="gelu", batch_first=True, norm_first=True,
+                )
+                for _ in range(settings["num_layers"])
+            )
+            self.norm = nn.LayerNorm(width)
+            self.turbine = nn.Embedding(turbines, width)
+            self.history = nn.Linear(12, width)
+            self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6))
+
+        def forward(self, weather, padding, history, capacity):
+            # Give an entirely masked sequence a finite attention key.
+            padding = torch.cat((padding[:, :1] & ~padding.all(dim=1, keepdim=True), padding[:, 1:]), dim=1)
+            tokens = self.weather(weather) + self.position
+            for layer in self.encoder:
+                tokens = layer(tokens, src_key_padding_mask=padding)
+            target_hours = self.norm(tokens[:, 6:30])[:, :, None, :]
+            joint = target_hours + self.turbine.weight + self.history(history)
+            normalized = self.head(joint).sigmoid().transpose(1, 2).flatten(2)
+            return normalized * capacity[None, :, None]
+
+    return DayTransformer()
+
+
+def multitask_loss(predicted, observed, capacity, fleet_capacity, turbine_weight, fleet_weight, beta, gamma, smooth_beta):
+    import torch
+    from torch.nn import functional as F
+
+    def valid_mean(values, available):
+        return torch.where(available, values, 0.).sum() / available.sum().clamp_min(1)
+
+    def gx(estimate, reference, scale, weights, available):
+        denominator = torch.maximum(reference, .2 * scale)
+        squared = weights * ((estimate - reference) / denominator).square()
+        per_day = (squared * available).sum(dim=-1) / available.sum(dim=-1).clamp_min(1)
+        return valid_mean((per_day + 1e-8).sqrt(), available.any(dim=-1))
+
+    known = torch.isfinite(observed)
+    reference = torch.where(known, observed, 0.)
+    turbine = gx(predicted, reference, capacity[:, None], turbine_weight, known)
+    fleet = gx(predicted.sum(dim=1), reference.sum(dim=1), fleet_capacity, fleet_weight, known.all(dim=1))
+    normalized = F.smooth_l1_loss(predicted / capacity[:, None], reference / capacity[:, None],
+                                  reduction="none", beta=smooth_beta)
+    return fleet + beta * turbine + gamma * valid_mean(normalized, known)
+
+
+def train_transformer(arrays, settings):
+    started = perf_counter()
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    import torch
+
+    requested = settings["device"]
+    device = "cuda" if requested != "cpu" and torch.cuda.is_available() else "cpu"
+    torch.set_num_threads(1)
+    tensors = {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
+    def inputs(split, indices=slice(None)):
+        return tuple(tensors[f"{split}_{name}"][indices] for name in ("weather", "padding", "history"))
+
+    def loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight):
+        return multitask_loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight,
+                              settings["beta"], settings["gamma"], settings["smooth_beta"])
+
+    old_determinism = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    devices = [torch.cuda.current_device()] if device == "cuda" else []
+    final_capacity = tensors["refit_capacity"]
+    mean = torch.zeros((len(tensors["predict_weather"]), len(final_capacity), 144), device=device)
+
+    def fit(split, seed, epochs, *, select_epoch=False):
+        capacity, fleet_capacity = tensors[f"{split}_capacity"], tensors[f"{split}_fleet_capacity"]
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed)
+            network = build_transformer(tensors[f"{split}_weather"].shape[-1], len(capacity), settings).to(device)
+            optimizer = torch.optim.AdamW(network.parameters(), lr=settings["learning_rate"],
+                                          weight_decay=settings["weight_decay"])
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, settings["epochs"])
+            best, best_epoch = float("inf"), 0
+            if select_epoch:
+                inner = tensors["inner_power"]
+                inner_turbine_weight, inner_fleet_weight = torch.ones_like(inner), torch.ones_like(inner[:, 0])
+            for epoch in range(1, epochs + 1):
+                network.train()
+                for batch in torch.randperm(len(tensors[f"{split}_power"]), device=device).split(settings["batch_size"]):
+                    optimizer.zero_grad(set_to_none=True)
+                    estimate = network(*inputs(split, batch), capacity)
+                    objective = loss(estimate, tensors[f"{split}_power"][batch], capacity, fleet_capacity,
+                                     tensors[f"{split}_turbine_weight"][batch], tensors[f"{split}_fleet_weight"][batch])
+                    objective.backward()
+                    torch.nn.utils.clip_grad_norm_(network.parameters(), settings["max_grad_norm"])
+                    optimizer.step()
+                scheduler.step()
+                if select_epoch:
+                    network.eval()
+                    with torch.no_grad():
+                        estimate = network(*inputs("inner"), capacity)
+                        score = float(loss(estimate, inner, capacity, fleet_capacity, inner_turbine_weight,
+                                           inner_fleet_weight))
+                    if score < best - 1e-5:
+                        best, best_epoch = score, epoch
+                    if epoch - best_epoch >= settings["patience"]:
+                        break
+        if select_epoch and best_epoch == 0:
+            raise ValueError("Transformer early stopping did not find a finite inner-fold loss")
+        return network.eval(), {"seed": seed, "epochs_run": epoch, "best_epoch": best_epoch, "inner_loss": best}
+
+    try:
+        early_stop = settings.get("early_stop")
+        seed_records = early_stop if early_stop is not None else [
+            fit("train", seed, settings["epochs"], select_epoch=True)[1] for seed in settings["seeds"]
+        ]
+        for record in seed_records:
+            network, _ = fit("refit", record["seed"], record["best_epoch"])
+            with torch.no_grad():
+                for start in range(0, len(mean), settings["batch_size"]):
+                    batch = slice(start, start + settings["batch_size"])
+                    mean[batch] += network(*inputs("predict", batch), final_capacity) / len(seed_records)
+    finally:
+        torch.use_deterministic_algorithms(old_determinism)
+    predictions = mean.cpu().numpy()
+    return predictions, {
+        "torch": str(torch.__version__), "python": platform.python_version(),
+        "requested_device": requested, "device": device,
+        "device_name": torch.cuda.get_device_name() if device == "cuda" else "CPU",
+        "parameters": sum(parameter.numel() for parameter in network.parameters()),
+        "elapsed_seconds": perf_counter() - started, "seeds": seed_records,
+        "early_stopping_reused": early_stop is not None,
+    }
+
+
+if __name__ == "__main__":
+    source, destination = sys.argv[1:]
+    with np.load(source, allow_pickle=False) as data:
+        settings = json.loads(data["config"].item())
+        arrays = {name: data[name] for name in data.files if name != "config"}
+    predictions, runtime = train_transformer(arrays, settings)
+    np.savez(destination, predictions=predictions, runtime=json.dumps(runtime))

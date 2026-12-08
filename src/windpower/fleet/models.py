@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from itertools import product
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from subprocess import CalledProcessError, run
 from tempfile import TemporaryDirectory
@@ -23,6 +24,7 @@ from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.features import POWER_LAG, STEPS_PER_HOUR, curve_inputs, feature_rows
 from windpower.fleet.sequence_network import train_network
+from windpower.fleet.transformer_network import train_transformer
 from windpower.models.physics import PhysicsCurve
 
 MODELS = ("weighted_curve", "physics_curve", "lightgbm")
@@ -61,6 +63,19 @@ def suspect_operation_weights(wind, power, capacity_kw: float, settings: dict) -
     """Downweight high-wind, near-zero examples in the caller's training data."""
     affected = (wind >= settings["minimum_wind_ms"]) & (power <= capacity_kw * settings["maximum_power_fraction"])
     return np.where(affected, settings["weight_factor"], 1.)
+
+
+def _run_sequence_worker(python, script, config, arrays):
+    with TemporaryDirectory(prefix="windpower-sequence-") as temporary:
+        source = Path(temporary) / "training.npz"
+        destination = Path(temporary) / "result.npz"
+        np.savez(source, **arrays, config=json.dumps(config))
+        try:
+            run([python, Path(__file__).with_name(script), source, destination], check=True)
+        except (OSError, CalledProcessError) as exc:
+            raise ValueError(f"Training in the configured PyTorch environment failed: {exc}") from exc
+        with np.load(destination, allow_pickle=False) as data:
+            return dict(data)
 
 
 class WeightedCurveModel(BaseFleetModel):
@@ -283,18 +298,10 @@ class DaySequenceModel:
             self.layers_, self.runtime_ = train_network(x, y, multiplier, self.params, self.weighted)
             return
 
-        with TemporaryDirectory(prefix="windpower-sequence-") as temporary:
-            source = Path(temporary) / "training.npz"
-            destination = Path(temporary) / "parameters.npz"
-            config = json.dumps({"params": self.params, "weighted": self.weighted})
-            np.savez(source, x=x, y=y, multiplier=multiplier, config=config)
-            try:
-                run([python, Path(__file__).with_name("sequence_network.py"), source, destination], check=True)
-            except (OSError, CalledProcessError) as exc:
-                raise ValueError(f"Day-sequence training in the configured PyTorch environment failed: {exc}") from exc
-            with np.load(destination, allow_pickle=False) as data:
-                self.layers_ = [data[f"arr_{index}"] for index in range(4)]
-                self.runtime_ = json.loads(data["runtime"].item())
+        data = _run_sequence_worker(python, "sequence_network.py", {"params": self.params, "weighted": self.weighted},
+                                    {"x": x, "y": y, "multiplier": multiplier})
+        self.layers_ = [data[f"arr_{index}"] for index in range(4)]
+        self.runtime_ = json.loads(data["runtime"].item())
 
     def predict(self, features):
         x = self._inputs(features)
@@ -306,6 +313,68 @@ class DaySequenceModel:
             hidden *= ndtr(hidden)
             result = (hidden @ weight2.T + bias2).astype(float) * self.capacity_kw
         return np.clip(result, *self.prediction_bounds) if self.prediction_bounds else result
+
+
+def _masked_standardizer(training, axes):
+    finite = np.isfinite(training)
+    counts = np.maximum(finite.sum(axis=axes, keepdims=True), 1)
+    center = np.where(finite, training, 0.).sum(axis=axes, keepdims=True) / counts
+    variance = np.where(finite, (training - center) ** 2, 0.).sum(axis=axes, keepdims=True) / counts
+    scale = np.where(variance > 1e-12, np.sqrt(variance), 1.)
+
+    def transform(values):
+        valid = np.isfinite(values)
+        standardized = np.where(valid, (values - center) / scale, 0.)
+        return np.concatenate((standardized, valid), axis=-1).astype(np.float32)
+
+    return transform
+
+
+@dataclass(frozen=True)
+class TransformerTraining:
+    days: np.ndarray
+    capacity: np.ndarray
+    fleet_capacity: float
+    turbine_weight: np.ndarray
+    fleet_weight: np.ndarray
+
+
+class DayTransformerModel:
+    """Fit and predict joint turbine curves within one runtime invocation."""
+
+    def __init__(self, settings):
+        self.settings = settings
+
+    def fit_predict(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None):
+        arrays = {}
+
+        def pack(stage, training, forecast_name, forecast_days):
+            to_weather = _masked_standardizer(weather[training.days], (0, 1))
+            to_history = _masked_standardizer(history[training.days], (0, 1, 3))
+            for split, indices in ((stage, training.days), (forecast_name, forecast_days)):
+                arrays[f"{split}_weather"] = to_weather(weather[indices])
+                arrays[f"{split}_padding"] = padding[indices]
+                arrays[f"{split}_history"] = to_history(history[indices])
+            arrays[f"{stage}_power"] = power[training.days].astype(np.float32)
+            arrays[f"{stage}_capacity"] = training.capacity.astype(np.float32)
+            arrays[f"{stage}_fleet_capacity"] = np.asarray(training.fleet_capacity, dtype=np.float32)
+            arrays[f"{stage}_turbine_weight"] = training.turbine_weight.astype(np.float32)
+            arrays[f"{stage}_fleet_weight"] = training.fleet_weight.astype(np.float32)
+
+        pack("refit", refit, "predict", prediction)
+        if early_stop is None:
+            pack("train", selection, "inner", inner)
+            arrays["inner_power"] = power[inner].astype(np.float32)
+        settings = self.settings | {"early_stop": early_stop}
+        if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
+            result = _run_sequence_worker(python, "transformer_network.py", settings, arrays)
+            return result["predictions"], json.loads(result["runtime"].item())
+        try:
+            return train_transformer(arrays, settings)
+        except ModuleNotFoundError as exc:
+            if exc.name != "torch":
+                raise
+            raise ValueError("Set WINDPOWER_TORCH_PYTHON to a compatible Python with PyTorch") from exc
 
 
 def fit_fleet_blend(actual, predictions, capacity_kw):

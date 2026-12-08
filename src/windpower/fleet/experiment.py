@@ -15,7 +15,7 @@ import numpy as np
 import polars as pl
 
 from windpower.data.scada_grid import STEPS_PER_DAY
-from windpower.fleet.data import SITE_TZ, load_gfs, load_medium_gfs, read_scada_matrix, training_capacity_kw
+from windpower.fleet.data import SITE_TZ, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix, training_capacity_kw
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_evaluation import (
@@ -37,12 +37,17 @@ def _load_power(data, start, stop, use_online):
     return observations[:, :, 0], grid, online
 
 
-def _load_day_ahead(data: dict, start, stop, *, use_online=False):
+def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     gfs = data["gfs"]
     weather, weather_hash = load_gfs(gfs["snapshot"], grid, start, stop, cycle=gfs["cycle_utc"],
                                     allow_missing=gfs["allow_missing"], variables=gfs["variables"])
-    return power, weather, weather_hash, online
+    context = None
+    if use_context:
+        context, context_hash = load_gfs_day_context(gfs["snapshot"], grid, start.date(), stop.date(),
+                                                    cycle=gfs["cycle_utc"])
+        weather_hash = hashlib.sha256((weather_hash + context_hash).encode()).hexdigest()
+    return power, weather, weather_hash, online, context
 
 
 def _available_output(path: Path) -> None:
@@ -104,12 +109,18 @@ def _product_forecasts(cfg, read_end, directory):
     read_days = (read_end - start).days
     replay = None
     if task == "day_ahead":
-        power, weather, weather_hash, online = _load_day_ahead(data, left, right, use_online=use_online)
+        model = config["model"]
+        use_context = any(estimator["type"] == "day_transformer"
+                          for estimator in (model, *model.get("ensemble", {}).get("members", ())))
+        power, weather, weather_hash, online, context = _load_day_ahead(
+            data, left, right, use_online=use_online, use_context=use_context,
+        )
         _shape_guard(power, weather, cfg, read_days)
         if source := config["evaluation"].get("replay_from"):
             forecast, replay = _replay_forecast(cfg, directory / source, power, _numeric_digest(power), weather_hash)
         else:
-            forecast = fit_day_ahead(cfg, power, weather, make_schedule(cfg, read_end), online=online)
+            forecast = fit_day_ahead(cfg, power, weather, make_schedule(cfg, read_end), online=online,
+                                     sequence_weather=context)
         forecasts = {0: forecast}
     else:
         power, grid, online = _load_power(data, left, right, use_online)
@@ -229,7 +240,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         manifest["fleet_prediction_source"] = fleet_source
     if config["model"]["type"] == "catboost":
         manifest["environment"]["catboost"] = version("catboost")
-    if config["model"]["type"] == "day_torch":
+    if config["model"]["type"] in {"day_torch", "day_transformer"}:
         manifest["environment"]["sequence"] = next(iter(forecasts.values())).fits[0]["sequence_runtime"]
     if replay_manifest is not None:
         with (out_dir.parent / replay_from / "predictions.parquet").open("rb") as predictions_file:

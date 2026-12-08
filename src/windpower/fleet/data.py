@@ -45,6 +45,7 @@ _GFS_VARIABLES = {
 }
 GFS_D1_EXTRA_FIELDS = ("wind_u_80m", "wind_v_80m", "wind_gust_surface")
 GFS_VARIABLES = (*_GFS_VARIABLES, *GFS_D1_EXTRA_FIELDS)
+GFS_CONTEXT_HOURS = range(-6, 30)
 
 
 def training_capacity_kw(train_power: np.ndarray) -> float:
@@ -456,6 +457,37 @@ def read_extended_gfs_rows(cursor, d1_snapshot, snapshot, grid, left, right):
           AND d.valid_at >= %s AND d.valid_at < %s
         ORDER BY d.valid_at
     """, (snapshot, d1_snapshot, *grid, left, right)).fetchall()
+
+
+def gfs_context_grid(rows, first, stop, cycle):
+    """Lay out the same issued run per target day, retaining unobserved context hours."""
+    context = np.full(((stop - first).days, len(GFS_CONTEXT_HOURS), 5), np.nan)
+    for target, issued, valid, published, lead, _, _, *values in rows:
+        expected, midnight, cutoff = day_times(target, cycle)
+        hour = lead - (40 - cycle)
+        if (not first <= target < stop or hour not in GFS_CONTEXT_HOURS
+                or issued != expected or valid != midnight + hour * HOUR or published < issued):
+            raise ValueError("Invalid issue or valid time in the GFS day context")
+        if issued <= cutoff and published <= cutoff:
+            context[(target - first).days, hour - GFS_CONTEXT_HOURS.start] = values
+    return context
+
+
+def load_gfs_day_context(snapshot, grid, first, stop, *, cycle):
+    """Read only forecast runs for the requested target days and their causal context."""
+    lead = 40 - cycle
+    with local_database().connect() as connection, connection.connection.cursor() as cursor:
+        rows = cursor.execute(f"""
+            SELECT target_day, issued_at, valid_at, public_at, lead_hour, grib_key, grib_etag,
+                   wind_u_100m, wind_v_100m, wind_u_80m, wind_v_80m, wind_gust_surface
+            FROM {GFS_SEVEN_DAY_TABLE}
+            WHERE snapshot = %s AND grid_lat = %s AND grid_lon = %s AND cycle = %s
+              AND target_day >= %s AND target_day < %s AND lead_hour >= %s AND lead_hour < %s
+            ORDER BY target_day, lead_hour
+        """, (snapshot, *grid, cycle, first, stop, lead + GFS_CONTEXT_HOURS.start,
+              lead + GFS_CONTEXT_HOURS.stop)).fetchall()
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    return gfs_context_grid(rows, first, stop, cycle), digest
 
 
 def load_medium_gfs(snapshot, grid, start, end, *, cycle, lead_day, variables, allow_missing):

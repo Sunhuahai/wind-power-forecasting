@@ -134,6 +134,19 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
 
     model = document["model"]
     model_type = model["type"]
+    transformer = model_type == "day_transformer"
+    if transformer:
+        params = model["params"]
+        if (document["task"] != "day_ahead" or document["data"]["gfs"]["cycle_utc"] != 18
+                or features["missing_policy"] != "allow_feature_nan"
+                or not all(groups[name] for name in ("wind_speed", "power_lag_48h", "time_of_day"))
+                or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
+            raise ValueError("Day Transformer requires D+1 18Z, wind and history groups, missing-feature masks and GX loss")
+        if (params["d_model"] % params["nhead"] or model.get("fleet_head") or model.get("prediction_bounds_kw")
+                or model.get("ensemble")):
+            raise ValueError("Day Transformer requires divisible attention heads and a single capacity-bounded fleet output")
+    elif model["scope"] == "joint_fleet":
+        raise ValueError("Joint fleet fitting is registered for Day Transformer")
     if model_type == "persistence":
         raise ValueError("Persistence is registered only for ultra_short")
     tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}
@@ -144,11 +157,12 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Normalized pooled fitting requires a tree model")
     if model_type in sequence_types and (model["scope"] != "per_turbine" or model.get("fleet_head") == "direct"):
         raise ValueError("Day-sequence fitting expects a separate curve for each turbine")
-    if features["missing_policy"] == "allow_feature_nan" and model_type not in tree_types | sequence_types:
+    missing_aware = tree_types | sequence_types | {"day_transformer"}
+    if features["missing_policy"] == "allow_feature_nan" and model_type not in missing_aware:
         raise ValueError("allow_feature_nan requires a missing-aware model")
     if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:
         raise ValueError("Curve models require wind_speed in the first feature column")
-    if model.get("training_cleaning") and (model_type not in tree_types | sequence_types or not groups["wind_speed"]):
+    if model.get("training_cleaning") and (model_type not in missing_aware or not groups["wind_speed"]):
         raise ValueError("Training cleaning requires a weighted model and wind_speed")
     if model_type == "physics_curve" and model["weight_mode"] != "uniform":
         raise ValueError("The physics curve supports uniform weights")
