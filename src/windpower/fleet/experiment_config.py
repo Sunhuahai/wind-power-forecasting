@@ -1,0 +1,123 @@
+"""Configuration contract shared by fleet experiment commands."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import date, time
+from functools import cache
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+from windpower.data.scada_grid import STEP_MINUTES
+from windpower.fleet.data import D1_CUTOFF, GFS_VARIABLES, GFS_WIND_VARIABLES
+from windpower.fleet.features import D1_CURVE_GROUPS
+
+
+@dataclass(frozen=True)
+class DateWindows:
+    train_start: date
+    train_end_exclusive: date
+    validation_start: date
+    validation_end_exclusive: date
+    test_start: date
+    test_end_exclusive: date
+    gap_days: int
+
+    def splits(self, unlock_test: bool) -> dict[str, tuple[date, date]]:
+        periods = {"validation": (self.validation_start, self.validation_end_exclusive)}
+        if unlock_test:
+            periods["test"] = (self.test_start, self.test_end_exclusive)
+        return periods
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    document: dict
+    text: str
+    sha256: str
+    windows: DateWindows
+
+
+@cache
+def _schema_validator() -> Draft202012Validator:
+    path = Path(__file__).with_name("experiment.schema.json")
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[3] / "configs/experiments/experiment.schema.json"
+    return Draft202012Validator(json.loads(path.read_text(encoding="utf-8")),
+                                format_checker=Draft202012Validator.FORMAT_CHECKER)
+
+
+def parse_experiment_config(raw: bytes) -> ExperimentConfig:
+    text = raw.decode("utf-8")
+    document = json.loads(text)
+    json.dumps(document, allow_nan=False)
+    error = next(_schema_validator().iter_errors(document), None)
+    if error is not None:
+        path = ".".join(map(str, error.absolute_path)) or "config"
+        raise ValueError(f"{path}: {error.message}")
+    windows = DateWindows(**{
+        key: date.fromisoformat(value) if key != "gap_days" else value
+        for key, value in document["data"]["windows"].items()
+    })
+    if not (windows.train_start < windows.train_end_exclusive <= windows.validation_start
+            < windows.validation_end_exclusive <= windows.test_start < windows.test_end_exclusive):
+        raise ValueError("Expected chronological, non-overlapping train, validation and test dates")
+    if (windows.validation_start - windows.train_end_exclusive).days < windows.gap_days:
+        raise ValueError("The registered training gap must precede the validation window")
+
+    if document["task"] == "day_ahead":
+        _validate_d1_config(document, windows)
+    return ExperimentConfig(document, text, hashlib.sha256(raw).hexdigest(), windows)
+
+
+def _validate_d1_config(document: dict, windows: DateWindows) -> None:
+    if windows.gap_days < 1:
+        raise ValueError("D+1 training needs a full-day gap before the first validation target")
+    features = document["features"]
+    groups = features["groups"]
+    variables = set(document["data"]["gfs"]["variables"])
+    if variables.difference(GFS_VARIABLES):
+        raise ValueError("Requested GFS fields are unavailable from the registered D+1 archive")
+    if not (any(groups[name] for name in D1_CURVE_GROUPS)
+            or groups.get("extra_weather") or groups.get("history_window")):
+        raise ValueError("At least one feature group is required")
+    required = set(groups.get("extra_weather", ()))
+    if groups["wind_speed"] or groups["wind_direction_components"]:
+        required.add(GFS_WIND_VARIABLES[0])
+    if groups["wind_direction_components"]:
+        required.add(GFS_WIND_VARIABLES[1])
+    if not required <= variables:
+        raise ValueError(f"Missing configured GFS fields: {sorted(required - variables)}")
+    if history := groups.get("history_window"):
+        last_at = time.fromisoformat(history["last_at"])
+        if last_at.minute % STEP_MINUTES or last_at > D1_CUTOFF:
+            raise ValueError("SCADA history must end on the ten-minute grid by D-1 08:45")
+
+    model = document["model"]
+    model_type = model["type"]
+    if features["missing_policy"] == "allow_feature_nan" and model_type != "lightgbm":
+        raise ValueError("allow_feature_nan requires a LightGBM model")
+    if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:
+        raise ValueError("Curve models require wind_speed in the first feature column")
+    if model_type == "physics_curve" and model["weight_mode"] != "uniform":
+        raise ValueError("The physics curve supports uniform weights")
+    if early := model.get("early_stopping"):
+        if model_type != "lightgbm":
+            raise ValueError("Early stopping is available for LightGBM")
+        train_length = (windows.train_end_exclusive - windows.train_start).days
+        if train_length <= early["inner_validation_days"] + windows.gap_days:
+            raise ValueError("Early stopping needs an inner fold and gap within the training window")
+    if bounds := model.get("prediction_bounds_kw"):
+        if bounds.get("min", -float("inf")) > bounds.get("max", float("inf")):
+            raise ValueError("Prediction bounds must be in increasing order")
+    if model_type == "weighted_curve":
+        required_params = {"curve_quantile_knots", "curve_degree", "ridge_alpha"}
+    elif model_type == "physics_curve":
+        required_params = {"cut_in_min", "cut_in_max", "rated_min", "rated_max",
+                           "grid_step", "plateau_min", "plateau_max"}
+    else:
+        required_params = set()
+    if missing := required_params.difference(model["params"]):
+        raise ValueError(f"Missing {model_type} parameters: {sorted(missing)}")

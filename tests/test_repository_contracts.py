@@ -6,6 +6,7 @@ from scripts.check_repository import violations
 @pytest.mark.parametrize("name", [
     "data/raw/private.csv",
     "backups/dev.dump",
+    "runs/d1_baseline/manifest.json",
     "src/.env.local",
     ".venv/lib/windpower.py",
     "artifacts/checkpoint.joblib",

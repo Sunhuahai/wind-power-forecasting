@@ -1,0 +1,206 @@
+from datetime import date, datetime, time
+from hashlib import sha256
+import json
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+from typer.testing import CliRunner
+
+from windpower.cli import app
+from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.fleet import experiment
+from windpower.fleet.data import SITE_TZ
+from windpower.fleet.experiment_comparison import compare_experiments
+from windpower.fleet.experiment_config import parse_experiment_config
+
+BASELINE = Path("configs/experiments/d1_gfs18z_lgbm_baseline.json")
+START = date(2025, 1, 1)
+VALIDATION_START = date(2025, 1, 8)
+VALIDATION_END = date(2025, 1, 11)
+TEST_START = date(2025, 1, 12)
+TEST_END = date(2025, 1, 14)
+
+
+@pytest.fixture
+def synthetic_experiment(tmp_path, monkeypatch):
+    config = json.loads(BASELINE.read_text())
+    config["experiment_id"] = "synthetic_day_ahead"
+    config["data"]["turbines"] = ["F01", "F02"]
+    config["data"]["windows"] = {
+        "train_start": START.isoformat(), "train_end_exclusive": "2025-01-07",
+        "validation_start": VALIDATION_START.isoformat(), "validation_end_exclusive": VALIDATION_END.isoformat(),
+        "test_start": TEST_START.isoformat(), "test_end_exclusive": TEST_END.isoformat(), "gap_days": 1,
+    }
+    config["model"]["params"].update(n_estimators=6, min_child_samples=10)
+    config["evaluation"]["bootstrap"]["replicates"] = 100
+    config_path = tmp_path / "synthetic.json"
+    calls = []
+
+    def load_scada(cfg, start, end, fields, *, all_partitions):
+        calls.append(("scada", end.date()))
+        assert start.date() == START and fields == ("grid_active_power_kw",)
+        assert cfg["turbines"] == ["F01", "F02"] and all_partitions
+        points = np.arange((end - start).days * STEPS_PER_DAY, dtype=float)
+        observed = np.column_stack((400 + 150 * np.sin(points / 12), 600 + 50 * np.cos(points / 10)))
+        observed[8 * STEPS_PER_DAY + 10, 0] = np.nan
+        observed[(TEST_START - START).days * STEPS_PER_DAY:] += 10_000
+        return observed[:, :, None], (24.75, 109.25)
+
+    def load_weather(snapshot, grid, start, end, *, cycle, allow_missing, variables):
+        calls.append(("gfs", end.date()))
+        assert start.date() == START and cycle == 18 and allow_missing
+        assert variables == ["wind_speed_100m", "wind_direction_100m"]
+        hours = np.arange((end - start).days * 24)
+        weather = np.column_stack((5 + hours % 10, hours % 360)).astype(float)
+        weather[8 * 24 + 3] = np.nan
+        return weather, sha256(weather.tobytes()).hexdigest()
+
+    monkeypatch.setattr(experiment, "read_scada_matrix", load_scada)
+    monkeypatch.setattr(experiment, "load_gfs", load_weather)
+    return config, config_path, calls
+
+
+def _invoke_run(config, config_path, directory, *options):
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    result = CliRunner().invoke(app, ["run-exp", str(config_path), "--out-dir", str(directory), *options])
+    assert result.exit_code == 0, (result.output, result.exception)
+    return pl.read_parquet(directory / "predictions.parquet")
+
+
+def test_run_exp_test_gate_and_artifact_roundtrip(synthetic_experiment, tmp_path):
+    config, config_path, calls = synthetic_experiment
+    config["evaluation"].update(compare_15m=True, assume_10m_interval_start=True)
+    locked, unlocked = tmp_path / "locked", tmp_path / "unlocked"
+    frame = _invoke_run(config, config_path, locked)
+    assert calls == [("scada", VALIDATION_END), ("gfs", VALIDATION_END)]
+    assert set(p.name for p in locked.iterdir()) == {"manifest.json", "metrics.json", "per_day.csv", "predictions.parquet"}
+    manifest = json.loads((locked / "manifest.json").read_text())
+    assert not manifest["test_unlocked"] and manifest["scored_splits"] == ["validation"]
+    assert manifest["config"] == config and manifest["config_sha256"] == sha256(config_path.read_bytes()).hexdigest()
+    assert sha256(manifest["config_text"].encode()).hexdigest() == manifest["config_sha256"]
+    assert manifest["read_end_exclusive"] == VALIDATION_END.isoformat()
+    assert len(manifest["data_sha256"]) == len(manifest["weather_sha256"]) == 64
+    assert frame.height == 2 * 3 * STEPS_PER_DAY
+    assert frame["split"].unique().to_list() == ["validation"]
+    assert frame["actual_kw"].null_count() == 1
+    assert frame["prediction_kw"].null_count() == 12
+    assert frame["valid_at"].min() == datetime.combine(VALIDATION_START, time.min, SITE_TZ)
+    assert frame["issued_at"].min() == datetime(2025, 1, 7, 8, 45, tzinfo=SITE_TZ)
+    assert frame["actual_kw"].max() < 1000
+    assert frame.schema["prediction_kw"] == frame.schema["actual_kw"] == pl.Float64
+
+    daily = pl.read_csv(locked / "per_day.csv")
+    assert daily.height == 9 and daily["split"].unique().to_list() == ["validation"]
+    assert set(daily["status_15m"]) == {"complete", "incomplete"}
+    metrics = json.loads((locked / "metrics.json").read_text())
+    assert list(metrics) == ["validation"]
+    assert metrics["validation"]["fleet_sum"]["complete_days"] == 2
+
+    open_frame = _invoke_run(config, config_path, unlocked, "--unlock-test")
+    assert calls[-2:] == [("scada", TEST_END), ("gfs", TEST_END)]
+    manifest = json.loads((unlocked / "manifest.json").read_text())
+    assert manifest["test_unlocked"] and manifest["scored_splits"] == ["validation", "test"]
+    assert set(json.loads((unlocked / "metrics.json").read_text())) == {"validation", "test"}
+    assert set(pl.read_csv(unlocked / "per_day.csv")["split"]) == {"validation", "test"}
+    assert open_frame.filter(pl.col("split") == "validation").equals(frame)
+    test_rows = open_frame.filter(pl.col("split") == "test")
+    assert test_rows.height == 2 * 2 * STEPS_PER_DAY and test_rows["actual_kw"].min() > 10_000
+    assert test_rows["valid_at"].min().date() == TEST_START
+
+    runner = CliRunner()
+    locked_report = runner.invoke(app, ["compare-exp", str(unlocked), str(unlocked)])
+    assert locked_report.exit_code == 0, locked_report.output
+    assert "## validation" in locked_report.output and "## test" not in locked_report.output
+    unlocked_report = runner.invoke(app, ["compare-exp", str(unlocked), str(unlocked), "--unlock-test"])
+    assert unlocked_report.exit_code == 0 and "## test" in unlocked_report.output
+    denied = runner.invoke(app, ["compare-exp", str(locked), str(unlocked), "--unlock-test"])
+    assert denied.exit_code == 1 and "Both experiment manifests" in denied.output
+
+    existing = runner.invoke(app, ["run-exp", str(config_path), "--out-dir", str(locked), "--unlock-test"])
+    assert existing.exit_code == 1 and "Output already exists" in existing.output
+    assert pl.read_parquet(locked / "predictions.parquet").equals(frame)
+
+
+def test_compare_pairs_native_keys_and_uses_common_complete_days(synthetic_experiment, tmp_path):
+    config, config_path, _ = synthetic_experiment
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    frame = _invoke_run(config, config_path, baseline)
+    config["experiment_id"] = "candidate"
+    _invoke_run(config, config_path, candidate)
+    date_col = pl.col("valid_at").dt.date()
+    # Use known labels and forecast errors so the expected daily scores are analytic.
+    low_to_high = np.array([100., 500., 900.]).repeat(48)
+    actual = np.tile(low_to_high, 6)
+    manifest = json.loads((baseline / "manifest.json").read_text())
+    scale = np.repeat([manifest["training_capacity_kw"]["per_turbine"][name] for name in ("F01", "F02")],
+                      3 * STEPS_PER_DAY)
+    normalizer = np.maximum(actual, 0.2 * scale)
+    base_error = np.tile(np.repeat([.50, .25, .50], STEPS_PER_DAY), 2) * normalizer
+    cand_error = np.tile(np.repeat([.25, .50, .50], STEPS_PER_DAY), 2) * normalizer
+    labels = frame.with_columns(pl.Series("actual_kw", actual))
+    drop = (pl.col("turbine") == "F01") & (date_col == date(2025, 1, 10)) & (pl.col("valid_at").dt.hour() == 0)
+    missing = (pl.col("turbine") == "F02") & (date_col == date(2025, 1, 10)) & (pl.col("valid_at").dt.minute() == 10)
+    common = labels.select(~(drop | missing)).to_series().to_numpy()
+    base_error[~common] += 10_000
+    labels.with_columns(pl.Series("prediction_kw", actual + base_error)).write_parquet(baseline / "predictions.parquet")
+    (labels.with_columns(pl.Series("prediction_kw", actual + cand_error))
+     .with_columns(pl.when(missing).then(None).otherwise("prediction_kw").alias("prediction_kw"))
+     .filter(~drop).reverse().write_parquet(candidate / "predictions.parquet"))
+
+    report = compare_experiments(baseline, candidate)["periods"]["validation"]
+    for turbine in ("F01", "F02"):
+        scores = report["per_turbine"][turbine]
+        own = (labels["turbine"] == turbine).to_numpy()
+        assert scores["baseline"]["paired_points"] == int((own & common).sum())
+        assert scores["baseline_coverage"]["complete_days"] == 3
+        assert scores["candidate_coverage"]["complete_days"] == scores["baseline"]["complete_days"] == 2
+        assert scores["baseline"]["raw_errors_kw"]["MAE"] == pytest.approx(base_error[own & common].mean())
+        assert scores["candidate"]["raw_errors_kw"]["RMSE"] == pytest.approx(np.sqrt((cand_error[own & common]**2).mean()))
+        assert sum(row["n"] for row in scores["baseline"]["power_bands_mw"].values()) == int((own & common).sum())
+        paired = scores["paired_daily_comparison"]
+        assert paired["newly_passing_days"] == paired["newly_failing_days"] == 1
+        assert paired["accuracy_difference_95pct"] == pytest.approx([0., 0.])
+    fleet = report["fleet_sum"]
+    assert fleet["baseline"]["paired_points"] == int(common.reshape(2, -1).all(axis=0).sum())
+    assert fleet["baseline"]["complete_days"] == 2
+    result = CliRunner().invoke(app, ["compare-exp", str(baseline), str(candidate)])
+    assert result.exit_code == 0, result.output
+    assert "95% CI pp" in result.output and "单侧完整日覆盖率" in result.output and "Δ RMSE MW" in result.output
+
+    bad = pl.read_parquet(candidate / "predictions.parquet")
+    pl.concat([bad, bad.head(1)]).write_parquet(candidate / "predictions.parquet")
+    with pytest.raises(ValueError, match="Duplicate forecast keys"):
+        compare_experiments(baseline, candidate)
+    bad.with_columns(pl.col("actual_kw") + 1.).write_parquet(candidate / "predictions.parquet")
+    with pytest.raises(ValueError, match="SCADA actuals disagree"):
+        compare_experiments(baseline, candidate)
+
+
+def test_pooled_inner_fold_and_feature_nan(synthetic_experiment, tmp_path):
+    config, config_path, _ = synthetic_experiment
+    config["features"]["missing_policy"] = "allow_feature_nan"
+    config["model"].update(scope="pooled", weight_mode="uniform",
+                           early_stopping={"rounds": 2, "inner_validation_days": 1},
+                           prediction_bounds_kw={"min": 0, "max": 300})
+    directory = tmp_path / "pooled"
+    frame = _invoke_run(config, config_path, directory)
+    assert frame["prediction_kw"].null_count() == 0
+    assert frame["prediction_kw"].max() == 300
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["fits"] == [{"training_points": {"pooled": 2 * 4 * STEPS_PER_DAY},
+                                 "train_end_exclusive": "2025-01-05"}]
+
+
+def test_config_rejects_future_history_and_reserved_schedule(synthetic_experiment, tmp_path):
+    config, config_path, calls = synthetic_experiment
+    config["features"]["groups"]["history_window"] = {"days": 2, "last_at": "08:50"}
+    with pytest.raises(ValueError, match="by D-1 08:45"):
+        parse_experiment_config(json.dumps(config).encode())
+    config["features"]["groups"]["history_window"]["last_at"] = "08:30"
+    config.update(retrain_mode="rolling", retrain_schedule={"step_days": 7, "lookback_days": 30})
+    config_path.write_text(json.dumps(config))
+    result = CliRunner().invoke(app, ["run-exp", str(config_path), "--out-dir", str(tmp_path / "reserved")])
+    assert result.exit_code == 1 and "scheduler currently supports static" in result.output
+    assert not calls

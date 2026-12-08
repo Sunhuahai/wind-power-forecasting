@@ -11,6 +11,7 @@ from windpower.fleet.data import D1_CUTOFF
 
 STEPS_PER_HOUR = 60 // STEP_MINUTES
 POWER_LAG = 2 * STEPS_PER_DAY
+D1_CURVE_GROUPS = ("wind_speed", "wind_direction_components", "power_lag_48h", "time_of_day")
 
 
 def feature_rows(features: np.ndarray, *, allow_nan: bool = False) -> np.ndarray:
@@ -31,16 +32,27 @@ def _paired_windows(grid, start_index, end_index, lags, horizon):
 
 def curve_inputs(
     power: np.ndarray, weather: np.ndarray, *, wind_columns: tuple[int, int] = (0, 1),
+    groups: tuple[str, ...] = D1_CURVE_GROUPS,
 ) -> np.ndarray:
-    """Build the registered six features, retaining NaN values for the caller."""
+    """Build the selected groups in the registered feature order, retaining NaNs."""
     targets = np.arange(len(power))
-    speed, direction = weather[targets[:, None] // STEPS_PER_HOUR, wind_columns].T
-    angle = np.deg2rad(direction)
-    phase = 2 * np.pi * (targets % STEPS_PER_DAY) / STEPS_PER_DAY
-    history = np.full(len(power), np.nan)
-    history[POWER_LAG:] = power[:-POWER_LAG]
-    return np.column_stack((speed, speed * np.sin(angle), speed * np.cos(angle),
-                            history, np.sin(phase), np.cos(phase)))
+    hourly_targets = targets // STEPS_PER_HOUR
+    columns = []
+    if "wind_speed" in groups or "wind_direction_components" in groups:
+        speed = weather[hourly_targets, wind_columns[0]]
+        if "wind_speed" in groups:
+            columns.append(speed)
+        if "wind_direction_components" in groups:
+            angle = np.deg2rad(weather[hourly_targets, wind_columns[1]])
+            columns.extend((speed * np.sin(angle), speed * np.cos(angle)))
+    if "power_lag_48h" in groups:
+        history = np.full(len(power), np.nan)
+        history[POWER_LAG:] = power[:-POWER_LAG]
+        columns.append(history)
+    if "time_of_day" in groups:
+        phase = 2 * np.pi * (targets % STEPS_PER_DAY) / STEPS_PER_DAY
+        columns.extend((np.sin(phase), np.cos(phase)))
+    return np.column_stack(columns) if columns else np.empty((len(power), 0))
 
 
 def daily_power_history(

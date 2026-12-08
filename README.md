@@ -13,12 +13,12 @@
 在项目根目录运行。默认从本机开发库读取训练期和验证期的十机实测与 GFS 18Z 快照。
 
 ```sh
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python -m scripts.run_fleet_d1_gfs_turbines
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run windpower run-exp configs/experiments/d1_gfs18z_lgbm_baseline.json
 ```
 
-训练使用 2023-12-11 至 2025-10-18 的资料，首个可能的训练目标是 2023-12-13。验证为 2025-10-20 至 2026-04-19。需要复算 2026-04-20 至 2026-10-19 的登记测试期时，加上 `--unlock-test`。报告比较加权曲线、等效物理曲线和固定参数的 LightGBM，包含逐台误差、配对样本数，以及按广西日前公式计算的逐台和十机求和研究准确率。[逐台实验配置](configs/fleet_d1_gfs_turbines.json)
+训练使用 2023-12-11 至 2025-10-18 的资料，首个可能的训练目标是 2023-12-13。验证为 2025-10-20 至 2026-04-19。运行目录为 `runs/d1_gfs18z_lgbm_baseline/`，其中保存逐台及十机求和指标和每 10 分钟预测。新候选可使用 `windpower compare-exp <基线运行目录> <候选运行目录>` 在共同有效点和完整日上重算差异。[实验配置与产物规范](configs/experiments/README.md)
 
-可指定验证或测试日期，导出每台当天 144 个按时间排列的预测位置。CSV 单位为 kW，空值对应缺失输入。
+样例日也可通过逐台三模型入口导出。每台当天有 144 个按时间排列的预测位置，CSV 单位为 kW，空值对应缺失输入。
 
 ```sh
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python -m scripts.run_fleet_d1_gfs_turbines \

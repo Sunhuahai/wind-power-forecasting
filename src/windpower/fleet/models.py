@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import datetime
 
 import numpy as np
 from lightgbm import LGBMRegressor, early_stopping
@@ -10,10 +9,9 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import SplineTransformer, StandardScaler
 
-from windpower.data.scada_grid import STEP, STEPS_PER_DAY
+from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.evaluation.scada_scores import basic_metrics
-from windpower.fleet.evaluation import score_fleet_policy_proxy
 from windpower.fleet.features import POWER_LAG, STEPS_PER_HOUR, curve_inputs, feature_rows
 from windpower.models.physics import PhysicsCurve
 
@@ -60,13 +58,15 @@ class WeightedCurveModel(BaseFleetModel):
         self.scaler = StandardScaler()
         self.regressor = Ridge(alpha=settings["ridge_alpha"])
 
-    def fit(self, features: np.ndarray, power: np.ndarray, *, policy_reference=None) -> WeightedCurveModel:
+    def fit(
+        self, features: np.ndarray, power: np.ndarray, *, policy_reference=None, capacity_kw: float | None = None,
+    ) -> WeightedCurveModel:
         """Fit on finite rows; an optional policy reference supplies weights."""
         reference = power if policy_reference is None else policy_reference
         train = feature_rows(features) & np.isfinite(power) & np.isfinite(reference)
         if not train.any():
             raise ValueError("No usable training rows or forecast inputs")
-        capacity = np.max(reference[np.isfinite(reference)])
+        capacity = np.max(reference[np.isfinite(reference)]) if capacity_kw is None else capacity_kw
         if capacity <= 0:
             raise ValueError("A positive training capacity proxy is required")
         self.training_points_ = int(train.sum())
@@ -122,12 +122,14 @@ class LightGBMFleetModel(BaseFleetModel):
     def __init__(
         self, settings: dict, *, capacity_kw: float, prediction_threads: int = 1,
         early_stopping_rounds: int | None = None, prediction_bounds=None,
+        weighted: bool = True,
     ):
         super().__init__(prediction_bounds=prediction_bounds)
         self.settings = settings
         self.capacity_kw = capacity_kw
         self.prediction_threads = prediction_threads
         self.early_stopping_rounds = early_stopping_rounds
+        self.weighted = weighted
 
     def fit(
         self, features: np.ndarray, power: np.ndarray, *,
@@ -141,11 +143,13 @@ class LightGBMFleetModel(BaseFleetModel):
             validation_x, validation_y = validation
             options = {
                 "eval_set": [(validation_x, validation_y)],
-                "eval_sample_weight": [inverse_denominator_weights(validation_y, self.capacity_kw)],
                 "callbacks": [early_stopping(self.early_stopping_rounds, verbose=False)],
             }
+            if self.weighted:
+                options["eval_sample_weight"] = [inverse_denominator_weights(validation_y, self.capacity_kw)]
         model = LGBMRegressor(**self.settings)
-        model.fit(features, power, sample_weight=inverse_denominator_weights(power, self.capacity_kw), **options)
+        weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+        model.fit(features, power, sample_weight=weights, **options)
         self.booster_ = model.booster_
         return self
 
@@ -217,33 +221,6 @@ def score(grid, weather, split, *, fit_stop=None):
     metrics = dict(train_points=int(train.sum()), validation_points=int(validation.sum()),
                    validation_power_pairs=int((eligible & (target >= split)).sum()), models=result)
     return metrics, predictions
-
-
-def select_exponent(inputs, power, start, protocol):
-    exponents = protocol["inverse_denominator_exponents"]
-    accuracy_sums = dict.fromkeys(exponents, 0.0)
-    folds = []
-    for begin, end in protocol["inner_windows"]:
-        date = datetime.fromisoformat(begin)
-        left = (date - start) // STEP
-        right = (datetime.fromisoformat(end) - start) // STEP
-        cutoff = left - protocol["fit_gap_days"] * STEPS_PER_DAY
-        predictions, fit_points = fit_curves(inputs, power, cutoff, left, right, exponents, protocol)
-        report = score_fleet_policy_proxy(power[:right], predictions, left, date, scale_end=cutoff)
-        if not report["complete_days"]:
-            raise ValueError(f"No comparable complete days in training fold {begin}")
-        scores = {}
-        for exponent, model in report["models"].items():
-            accuracy_sums[exponent] += model["mean_daily_accuracy"] * report["complete_days"]
-            scores[exponent] = dict(mean_daily_accuracy=model["mean_daily_accuracy"],
-                                    passing_days=model["passing_days"])
-        folds.append(dict(start=begin, end_exclusive=end, fit_end_exclusive=str(start + cutoff * STEP),
-                          fit_points=fit_points, complete_days=report["complete_days"],
-                          scale_kw=report["scale_kw"], scores=scores))
-    n_days = sum(fold["complete_days"] for fold in folds)
-    means = {exponent: total / n_days for exponent, total in accuracy_sums.items()}
-    winner = max(exponents, key=lambda exponent: (means[exponent], -exponent))
-    return dict(exponent=winner, complete_days=n_days, mean_daily_accuracy=means, folds=folds)
 
 
 def fit_turbine(power, weather, cutoff, left, curve_settings, physics_settings, tree_settings, *, score_training=False):

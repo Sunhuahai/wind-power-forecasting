@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from xml.etree import ElementTree
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -19,12 +20,12 @@ from windpower.data.quality_scada import FIELD_MAP, parse_number
 from windpower.data.scada_f01 import sha256_of
 from windpower.data.scada_grid import STEP
 from windpower.db.core import engine
-from windpower.evaluation.guangxi import BEIJING as SITE_TZ
 
 SCADA_PROTOCOL = Path("configs/fleet_scada_validation.json")
 ROW_FIELDS = ("统计时间", "设备名称", "平均网侧有功功率(kW)")
 STATE_FIELDS = ("平均风速(m/s)", "风机故障时间(h)", "风机维护时间(h)", "风机发电时间(h)")
 SCADA_COLUMNS = tuple(FIELD_MAP[field] for field in (ROW_FIELDS[2], *STATE_FIELDS))
+SITE_TZ = ZoneInfo("Asia/Shanghai")
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 D1_CUTOFF = clock(8, 45)
@@ -41,6 +42,17 @@ _GFS_VARIABLES = {
     "wind_u_100m": lambda row: row[8],
     "wind_v_100m": lambda row: row[9],
 }
+GFS_VARIABLES = tuple(_GFS_VARIABLES)
+
+
+def training_capacity_kw(train_power: np.ndarray) -> float:
+    train_available = np.isfinite(train_power)
+    if not train_available.any():
+        raise ValueError("No usable training power for the policy proxy")
+    capacity_kw = float(train_power[train_available].max())
+    if capacity_kw <= 0:
+        raise ValueError("Training maximum must be positive for the policy proxy")
+    return capacity_kw
 
 
 def _load_grid(zipped, member, turbine, start, end):
@@ -184,7 +196,7 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
         partition_clause = "" if all_partitions else "AND f.partition_name = %s"
         params = (archive,) if all_partitions else (archive, partition)
         cutoff_clause = "" if scada_cutoff is None else "AND s.observed_at <= %s"
-        params += (start, min(end, observed_before or end))
+        params += (list(turbines), start, min(end, observed_before or end))
         if scada_cutoff is not None:
             params += (scada_cutoff,)
         cursor.execute(
@@ -192,6 +204,7 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
             FROM research_scada.fleet_files f
             JOIN research_scada.fleet_scada_10m s USING (file_id)
             WHERE f.archive_sha256 = %s {partition_clause}
+              AND f.turbine = ANY(%s)
               AND s.observed_at >= %s AND s.observed_at < %s {cutoff_clause}
             ORDER BY f.turbine, s.observed_at
             """, params,

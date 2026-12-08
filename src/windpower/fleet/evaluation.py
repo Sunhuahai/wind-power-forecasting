@@ -11,7 +11,7 @@ from windpower.data.scada_grid import STEP, STEP_MINUTES, STEPS_PER_DAY
 from windpower.evaluation import guangxi
 from windpower.evaluation.paired import calendar_block_indices, paired_comparison
 from windpower.evaluation.scada_scores import basic_metrics
-from windpower.fleet.data import D1_CUTOFF, HOUR
+from windpower.fleet.data import D1_CUTOFF, HOUR, training_capacity_kw
 from windpower.fleet.features import STEPS_PER_HOUR
 
 GX_RULE = guangxi.PUBLIC_RULE
@@ -48,14 +48,15 @@ def score_native_d1_proxy(power, models, split, validation_start, *, scale_end=N
         scale_end = split
     if not 0 < scale_end <= split:
         raise ValueError("Capacity proxy must come from the training period")
-    train_power = power[:scale_end]
-    train_available = np.isfinite(train_power)
-    if not train_available.any():
-        raise ValueError("No usable training power for the policy proxy")
-    capacity_kw = float(train_power[train_available].max())
-    if capacity_kw <= 0:
-        raise ValueError("Training maximum must be positive for the policy proxy")
-    actual = power[split:].reshape(-1, STEPS_PER_DAY)
+    capacity_kw = training_capacity_kw(power[:scale_end])
+    return score_d1_with_capacity(power[split:], models, validation_start.date(), capacity_kw, diagnostics=diagnostics)
+
+
+def score_d1_with_capacity(actual, models, start_day: date, capacity_kw: float, *, diagnostics=True):
+    """Score one shared native target grid with a precomputed training scale."""
+    if not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("A positive training capacity proxy is required")
+    actual = actual.reshape(-1, STEPS_PER_DAY)
     reference_available = np.isfinite(actual)
     threshold = guangxi.POLICIES[GX_RULE]["thresholds"]["day_ahead"]
     predicted = {name: values.reshape(actual.shape) for name, values in models.items()}
@@ -64,7 +65,7 @@ def score_native_d1_proxy(power, models, split, validation_start, *, scale_end=N
     days = []
     for index, paired_day in enumerate(paired):
         days.append(dict(
-            target_day=str(validation_start.date() + timedelta(days=index)),
+            target_day=str(start_day + timedelta(days=index)),
             paired_points=int(paired_day.sum()),
             missing_reference_points=int((~reference_available[index]).sum()),
             missing_prediction_points={
@@ -108,6 +109,10 @@ def score_native_d1_proxy(power, models, split, validation_start, *, scale_end=N
     )
 
 
+class NegativeResampledPower(ValueError):
+    """The nonnegative reference or forecast required by score_day is unavailable."""
+
+
 def score_resampled_d1_proxy(
     target_day: date, actual_kw: np.ndarray, predicted_kw: np.ndarray, *,
     issued_at: datetime, capacity_kw: float, assume_interval_start: bool, rule_version: str = GX_RULE,
@@ -131,6 +136,8 @@ def score_resampled_d1_proxy(
                     for row in resample(actual_kw)]
     forecasts = [guangxi.Forecast(issued_at, row["valid_at"], row["proxy_kw"] / 1000)
                  for row in resample(predicted_kw)]
+    if any(row.actual_mw < 0 for row in observations) or any(row.predicted_mw < 0 for row in forecasts):
+        raise NegativeResampledPower("15-minute proxy requires nonnegative resampled power")
     result = guangxi.score_day(
         target_day, "day_ahead", capacity_kw / 1000, observations, forecasts, rule_version=rule_version,
     )

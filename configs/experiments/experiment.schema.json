@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Windpower fleet experiment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["experiment_id", "task", "data", "retrain_mode", "features", "model", "evaluation"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "experiment_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
+    "task": {"enum": ["ultra_short", "day_ahead", "medium_term"]},
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turbines", "scada", "gfs", "windows"],
+      "properties": {
+        "turbines": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"}},
+        "scada": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "archive_sha256", "partition"],
+          "properties": {
+            "source": {"const": "postgres_fleet_scada_10m"},
+            "archive_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "partition": {"type": ["string", "null"], "minLength": 1}
+          }
+        },
+        "gfs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "snapshot", "cycle_utc", "variables", "allow_missing"],
+          "properties": {
+            "source": {"const": "postgres_gfs_d1"},
+            "snapshot": {"type": "string", "minLength": 1},
+            "cycle_utc": {"enum": [12, 18]},
+            "variables": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+            "allow_missing": {"type": "boolean"}
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["train_start", "train_end_exclusive", "validation_start", "validation_end_exclusive", "test_start", "test_end_exclusive", "gap_days"],
+          "properties": {
+            "train_start": {"$ref": "#/$defs/date"},
+            "train_end_exclusive": {"$ref": "#/$defs/date"},
+            "validation_start": {"$ref": "#/$defs/date"},
+            "validation_end_exclusive": {"$ref": "#/$defs/date"},
+            "test_start": {"$ref": "#/$defs/date"},
+            "test_end_exclusive": {"$ref": "#/$defs/date"},
+            "gap_days": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "retrain_mode": {"enum": ["static", "rolling", "expanding"]},
+    "retrain_schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step_days"],
+      "properties": {
+        "step_days": {"type": "integer", "minimum": 1},
+        "lookback_days": {"type": "integer", "minimum": 1}
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["groups", "missing_policy"],
+      "properties": {
+        "groups": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wind_speed", "wind_direction_components", "power_lag_48h", "time_of_day"],
+          "properties": {
+            "wind_speed": {"type": "boolean"},
+            "wind_direction_components": {"type": "boolean"},
+            "power_lag_48h": {"type": "boolean"},
+            "time_of_day": {"type": "boolean"},
+            "extra_weather": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "history_window": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["days", "last_at"],
+              "properties": {
+                "days": {"type": "integer", "minimum": 1},
+                "last_at": {"type": "string", "pattern": "^(0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]$"}
+              }
+            }
+          }
+        },
+        "missing_policy": {"enum": ["drop_any_nan", "allow_feature_nan"]}
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "scope", "params", "weight_mode"],
+      "properties": {
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve"]},
+        "scope": {"enum": ["per_turbine", "pooled"]},
+        "params": {"type": "object"},
+        "weight_mode": {"enum": ["guangxi_inverse_denominator_squared", "uniform"]},
+        "early_stopping": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rounds", "inner_validation_days"],
+          "properties": {
+            "rounds": {"type": "integer", "minimum": 1},
+            "inner_validation_days": {"type": "integer", "minimum": 1}
+          }
+        },
+        "prediction_bounds_kw": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
+        }
+      }
+    },
+    "evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["primary_metric", "require_complete_days", "compare_15m", "bootstrap"],
+      "properties": {
+        "primary_metric": {"enum": ["gx_day_ahead_proxy_accuracy", "MAE", "RMSE", "Bias"]},
+        "require_complete_days": {"const": true},
+        "compare_15m": {"type": "boolean"},
+        "assume_10m_interval_start": {"type": "boolean"},
+        "bootstrap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["calendar_block_days", "replicates", "seed"],
+          "properties": {
+            "calendar_block_days": {"const": 7},
+            "replicates": {"type": "integer", "minimum": 1},
+            "seed": {"type": "integer", "minimum": 0}
+          }
+        }
+      },
+      "if": {"properties": {"compare_15m": {"const": true}}},
+      "then": {"required": ["assume_10m_interval_start"], "properties": {"assume_10m_interval_start": {"const": true}}}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"retrain_mode": {"enum": ["rolling", "expanding"]}}},
+      "then": {"required": ["retrain_schedule"]},
+      "else": {"not": {"required": ["retrain_schedule"]}}
+    },
+    {
+      "if": {"properties": {"retrain_mode": {"const": "rolling"}}},
+      "then": {"properties": {"retrain_schedule": {"required": ["lookback_days"]}}}
+    }
+  ],
+  "$defs": {
+    "date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+  }
+}

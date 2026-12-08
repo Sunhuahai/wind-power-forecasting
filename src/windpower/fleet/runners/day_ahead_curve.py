@@ -10,9 +10,36 @@ from windpower.data.scada_grid import STEP, STEPS_PER_DAY
 from windpower.fleet.data import load_delivery
 from windpower.fleet.evaluation import compare_days, power_bands, score_fleet_policy_proxy
 from windpower.fleet.features import curve_inputs
-from windpower.fleet.models import fit_curves, score, select_exponent
+from windpower.fleet.models import fit_curves, score
 
 PROTOCOL = Path("configs/fleet_day_ahead_curve.json")
+
+
+def select_exponent(inputs, power, start, protocol):
+    exponents = protocol["inverse_denominator_exponents"]
+    accuracy_sums = dict.fromkeys(exponents, 0.0)
+    folds = []
+    for begin, end in protocol["inner_windows"]:
+        date = datetime.fromisoformat(begin)
+        left = (date - start) // STEP
+        right = (datetime.fromisoformat(end) - start) // STEP
+        cutoff = left - protocol["fit_gap_days"] * STEPS_PER_DAY
+        predictions, fit_points = fit_curves(inputs, power, cutoff, left, right, exponents, protocol)
+        report = score_fleet_policy_proxy(power[:right], predictions, left, date, scale_end=cutoff)
+        if not report["complete_days"]:
+            raise ValueError(f"No comparable complete days in training fold {begin}")
+        scores = {}
+        for exponent, model in report["models"].items():
+            accuracy_sums[exponent] += model["mean_daily_accuracy"] * report["complete_days"]
+            scores[exponent] = dict(mean_daily_accuracy=model["mean_daily_accuracy"],
+                                    passing_days=model["passing_days"])
+        folds.append(dict(start=begin, end_exclusive=end, fit_end_exclusive=str(start + cutoff * STEP),
+                          fit_points=fit_points, complete_days=report["complete_days"],
+                          scale_kw=report["scale_kw"], scores=scores))
+    n_days = sum(fold["complete_days"] for fold in folds)
+    means = {exponent: total / n_days for exponent, total in accuracy_sums.items()}
+    winner = max(exponents, key=lambda exponent: (means[exponent], -exponent))
+    return dict(exponent=winner, complete_days=n_days, mean_daily_accuracy=means, folds=folds)
 
 
 def run(path):

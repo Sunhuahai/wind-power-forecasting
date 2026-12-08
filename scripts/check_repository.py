@@ -37,11 +37,11 @@ def violations(paths: Iterable[str]) -> list[str]:
         path = PurePosixPath(name)
         parts = path.parts
         private_data = len(parts) > 1 and parts[0] == "data" and parts[1] in PRIVATE_DATA
-        if (parts[0] == "backups" or private_data
+        if (parts[0] in {"backups", "runs"} or private_data
                 or LOCAL_DIRS.intersection(parts)
                 or (path.name.startswith(".env") and path.name != ".env.example")
                 or path.suffix.lower() in GENERATED_SUFFIXES):
-            errors.append(f"{name}: 私有输入、缓存或训练权重不应入库")
+            errors.append(f"{name}: 私有输入、缓存或运行产物不应入库")
         if parts[0] == "docs" and name != "docs/README.md" and (len(parts) < 3 or parts[1] not in DOC_SECTIONS):
             errors.append(f"{name}: 文档应放在已登记的分类目录")
         elif parts[0] == "周进展" and name != "周进展/README.md":

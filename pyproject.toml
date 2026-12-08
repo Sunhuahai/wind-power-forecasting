@@ -2,7 +2,20 @@
 name = "wind-power-forecasting"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
-dependencies = ["psycopg[binary]>=3.2", "sqlalchemy>=2", "alembic>=1.14", "polars>=1.20", "numpy>=2", "scikit-learn>=1.6", "lightgbm>=4.6", "matplotlib>=3.10", "typer>=0.15", "python-dotenv>=1", "joblib>=1.4"]
+dependencies = [
+    "psycopg[binary]>=3.2",
+    "sqlalchemy>=2",
+    "alembic>=1.14",
+    "polars>=1.20",
+    "numpy>=2",
+    "scikit-learn>=1.6",
+    "lightgbm>=4.6",
+    "matplotlib>=3.10",
+    "typer>=0.15",
+    "python-dotenv>=1",
+    "joblib>=1.4",
+    "jsonschema>=4.23,<5",
+]
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 [project.scripts]
@@ -14,3 +27,6 @@ build-backend = "hatchling.build"
 packages = ["src/windpower"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"configs/experiments/experiment.schema.json" = "windpower/fleet/experiment.schema.json"

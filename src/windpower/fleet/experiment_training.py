@@ -1,0 +1,150 @@
+"""Issue-safe D+1 designs and chronological experiment fit schedules."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, time, timedelta
+
+import numpy as np
+
+from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.fleet.data import GFS_WIND_VARIABLES, training_capacity_kw
+from windpower.fleet.experiment_config import ExperimentConfig
+from windpower.fleet.features import (
+    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, design, feature_rows,
+)
+from windpower.fleet.models import LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel
+
+
+@dataclass(frozen=True)
+class FitWindow:
+    training: slice
+    inner_validation: slice | None
+    prediction: slice
+
+
+def _static_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindow, ...]:
+    windows = config.windows
+    fit_end = (windows.train_end_exclusive - windows.train_start).days * STEPS_PER_DAY
+    prediction = slice((windows.validation_start - windows.train_start).days * STEPS_PER_DAY,
+                       (read_end - windows.train_start).days * STEPS_PER_DAY)
+    early = config.document["model"].get("early_stopping")
+    if early is None:
+        return (FitWindow(slice(0, fit_end), None, prediction),)
+    inner_start = fit_end - early["inner_validation_days"] * STEPS_PER_DAY
+    train_stop = inner_start - windows.gap_days * STEPS_PER_DAY
+    return (FitWindow(slice(0, train_stop), slice(inner_start, fit_end), prediction),)
+
+
+# Each schedule yields chronological fit/forecast slices on the master target grid.
+RETRAIN_SCHEDULES = {"static": _static_schedule}
+
+
+@dataclass(frozen=True)
+class FeaturePanel:
+    base: np.ndarray
+    history: np.ndarray
+    history_days: int
+    eligible: np.ndarray
+    power: np.ndarray
+
+    def at(self, positions: np.ndarray, identity: np.ndarray | None) -> np.ndarray:
+        matrix = design(self.base, self.history, positions, self.history_days)
+        if identity is not None:
+            matrix = np.column_stack((matrix, np.broadcast_to(identity, (len(positions), len(identity)))))
+        return matrix
+
+    def labeled(self, period: slice, identity: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        positions = period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
+        return self.at(positions, identity), self.power[positions]
+
+
+def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict) -> FeaturePanel:
+    fields = config["data"]["gfs"]["variables"]
+    columns = {name: index for index, name in enumerate(fields)}
+    groups = config["features"]["groups"]
+    base = curve_inputs(
+        power, weather, wind_columns=tuple(columns.get(name, 0) for name in GFS_WIND_VARIABLES),
+        groups=tuple(name for name in D1_CURVE_GROUPS if groups[name]),
+    )
+    if extra := groups.get("extra_weather"):
+        hourly_extra = weather[:, [columns[name] for name in extra]]
+        base = np.column_stack((base, np.repeat(hourly_extra, STEPS_PER_HOUR, axis=0)))
+
+    allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
+    eligible = feature_rows(base, allow_nan=allow_nan)
+    days = 0
+    history = np.empty((0, 0), dtype=base.dtype)
+    if settings := groups.get("history_window"):
+        days = settings["days"]
+        history, covered = daily_power_history(power, days, time.fromisoformat(settings["last_at"]))
+        eligible &= np.repeat(covered & feature_rows(history, allow_nan=allow_nan), STEPS_PER_DAY)
+    return FeaturePanel(base, history, days, eligible, power)
+
+
+def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None):
+    if not len(train[1]) or (inner is not None and not len(inner[1])):
+        raise ValueError("The selected training or inner validation window has no eligible labels")
+    params = settings["params"]
+    weighted = settings["weight_mode"] == "guangxi_inverse_denominator_squared"
+    bounds = settings.get("prediction_bounds_kw")
+    bounds = (bounds.get("min"), bounds.get("max")) if bounds else None
+    if settings["type"] == "lightgbm":
+        early = settings.get("early_stopping")
+        model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,
+                                  early_stopping_rounds=early["rounds"] if early else None)
+        return model.fit(*train, validation=inner)
+    if settings["type"] == "weighted_curve":
+        model = WeightedCurveModel(params, exponent=2 if weighted else 0, prediction_bounds=bounds)
+        return model.fit(*train, capacity_kw=capacity_kw)
+    return PhysicsCurveModel(params, prediction_bounds=bounds).fit(*train)
+
+
+def _predict_panel(model, panel: FeaturePanel, period: slice, identity, output: np.ndarray) -> None:
+    eligible = period.start + np.flatnonzero(panel.eligible[period])
+    # Bound the temporary raw history matrix even for long prediction periods.
+    batch_size = 7 * STEPS_PER_DAY
+    for offset in range(0, len(eligible), batch_size):
+        positions = eligible[offset:offset + batch_size]
+        output[positions] = model.predict(panel.at(positions, identity))
+
+
+def _pooled_examples(panels: list[FeaturePanel], identity: np.ndarray, period: slice) -> tuple:
+    features, labels = zip(*(panel.labeled(period, turbine_id)
+                             for panel, turbine_id in zip(panels, identity, strict=True)), strict=True)
+    return np.concatenate(features), np.concatenate(labels)
+
+
+def fit_day_ahead(
+    config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
+) -> tuple[np.ndarray, list[dict]]:
+    document = config.document
+    turbines = document["data"]["turbines"]
+    settings = document["model"]
+    forecasts = np.full_like(power, np.nan)
+    fit_records = []
+    panels = [_day_ahead_panel(values, weather, document) for values in power.T]
+    for window in schedule:
+        sizes = {}
+        if settings["scope"] == "pooled":
+            identity = np.eye(len(turbines))
+            train = _pooled_examples(panels, identity, window.training)
+            inner = _pooled_examples(panels, identity, window.inner_validation) if window.inner_validation else None
+            model = _fit_model(settings, training_capacity_kw(power[window.training]), train, inner)
+            sizes["pooled"] = len(train[1])
+            for panel, turbine_id, output in zip(panels, identity, forecasts.T, strict=True):
+                _predict_panel(model, panel, window.prediction, turbine_id, output)
+        else:
+            for turbine, panel, output in zip(turbines, panels, forecasts.T, strict=True):
+                try:
+                    train = panel.labeled(window.training, None)
+                    inner = panel.labeled(window.inner_validation, None) if window.inner_validation else None
+                    capacity = training_capacity_kw(panel.power[window.training])
+                    model = _fit_model(settings, capacity, train, inner)
+                    _predict_panel(model, panel, window.prediction, None, output)
+                    sizes[turbine] = len(train[1])
+                except ValueError as exc:
+                    raise ValueError(f"{turbine}: {exc}") from exc
+        fit_records.append({"training_points": sizes,
+                            "train_end_exclusive": (config.windows.train_start
+                                                    + timedelta(days=window.training.stop // STEPS_PER_DAY)).isoformat()})
+    return forecasts, fit_records

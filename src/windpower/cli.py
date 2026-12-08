@@ -9,7 +9,7 @@ from sqlalchemy import text
 from alembic import command
 from alembic.config import Config
 from windpower.db.core import engine, health
-app=typer.Typer(no_args_is_help=True,help='F01 单机 SCADA 审计、入库与验证；请在项目根目录运行。')
+app=typer.Typer(no_args_is_help=True,help='广西十机预测实验与 F01 单机工作流；请在项目根目录运行。')
 
 F01_OUTPUT_DIR = Path('artifacts/f01-validation')
 F01OutputDir = Annotated[Path, typer.Option(help='审计或模型产物目录；验证回放读取同一目录。')]
@@ -255,5 +255,33 @@ def final_test_f01(turbine_id: int = typer.Option(1, help='风机 ID'),
     else:
         emit({m: dict(MAE=round(s['MAE'], 4), RMSE=round(s['RMSE'], 4))
               for m, s in summary.items()})
+
+@app.command('run-exp')
+def run_exp(
+    config: Annotated[Path, typer.Argument(help='单文件实验 JSON 配置')],
+    out_dir: Annotated[Path | None, typer.Option(help='输出目录，默认 runs/<experiment_id>')] = None,
+    unlock_test: Annotated[bool, typer.Option(help='显式开启配置中的测试期评价')] = False,
+):
+    """执行十机预测实验，生成配置、指标、逐日评分和预测产物。"""
+    from windpower.fleet.experiment import run_experiment
+
+    with _data_errors():
+        directory = run_experiment(config, out_dir, unlock_test=unlock_test)
+    typer.echo(str(directory))
+
+
+@app.command('compare-exp')
+def compare_exp(
+    baseline_run_dir: Path,
+    candidate_run_dir: Path,
+    unlock_test: Annotated[bool, typer.Option(help='对两个已解锁的实验追加测试期比较')] = False,
+):
+    """在共同有效点和完整日上重算两次实验的 Markdown 对比表。"""
+    from windpower.fleet.experiment_comparison import compare_experiments, comparison_markdown
+
+    with _data_errors():
+        comparison = compare_experiments(baseline_run_dir, candidate_run_dir, unlock_test=unlock_test)
+    typer.echo(comparison_markdown(comparison))
+
 
 if __name__=='__main__':app()
