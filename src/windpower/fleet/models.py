@@ -45,6 +45,12 @@ def inverse_denominator_weights(reference: np.ndarray, capacity_kw: float, expon
     return weights / weights.mean()
 
 
+def suspect_operation_weights(wind, power, capacity_kw: float, settings: dict) -> np.ndarray:
+    """Downweight high-wind, near-zero examples in the caller's training data."""
+    affected = (wind >= settings["minimum_wind_ms"]) & (power <= capacity_kw * settings["maximum_power_fraction"])
+    return np.where(affected, settings["weight_factor"], 1.)
+
+
 class WeightedCurveModel(BaseFleetModel):
     """Ridge regression over spline wind speed and the remaining linear features."""
 
@@ -134,6 +140,7 @@ class LightGBMFleetModel(BaseFleetModel):
     def fit(
         self, features: np.ndarray, power: np.ndarray, *,
         validation: tuple[np.ndarray, np.ndarray] | None = None,
+        training_multiplier: np.ndarray | None = None,
     ) -> LightGBMFleetModel:
         """Use a caller-supplied later inner fold when early stopping is enabled."""
         options = {}
@@ -149,6 +156,9 @@ class LightGBMFleetModel(BaseFleetModel):
                 options["eval_sample_weight"] = [inverse_denominator_weights(validation_y, self.capacity_kw)]
         model = LGBMRegressor(**self.settings)
         weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+        if training_multiplier is not None:
+            weights = training_multiplier if weights is None else weights * training_multiplier
+            weights = weights / weights.mean()
         model.fit(features, power, sample_weight=weights, **options)
         self.booster_ = model.booster_
         return self

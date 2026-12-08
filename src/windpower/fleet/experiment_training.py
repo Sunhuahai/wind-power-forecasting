@@ -12,7 +12,7 @@ from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
     D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, design, feature_rows,
 )
-from windpower.fleet.models import LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel
+from windpower.fleet.models import LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, suspect_operation_weights
 
 
 @dataclass(frozen=True)
@@ -122,7 +122,10 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
         early = settings.get("early_stopping")
         model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,
                                   early_stopping_rounds=early["rounds"] if early else None)
-        return model.fit(*train, validation=inner)
+        cleaning = settings.get("training_cleaning")
+        multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity_kw, cleaning) if cleaning else None
+        model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
+        return model.fit(*train, validation=inner, training_multiplier=multiplier)
     if settings["type"] == "weighted_curve":
         model = WeightedCurveModel(params, exponent=2 if weighted else 0, prediction_bounds=bounds)
         return model.fit(*train, capacity_kw=capacity_kw)
@@ -155,12 +158,14 @@ def fit_day_ahead(
     panels = [_day_ahead_panel(values, weather, document) for values in power.T]
     for window in schedule:
         sizes = {}
+        downweighted = {}
         if settings["scope"] == "pooled":
             identity = np.eye(len(turbines))
             train = _pooled_examples(panels, identity, window.training)
             inner = _pooled_examples(panels, identity, window.inner_validation) if window.inner_validation else None
             model = _fit_model(settings, training_capacity_kw(power[window.training]), train, inner)
             sizes["pooled"] = len(train[1])
+            downweighted["pooled"] = model.downweighted_points_ if settings.get("training_cleaning") else 0
             for panel, turbine_id, output in zip(panels, identity, forecasts.T, strict=True):
                 _predict_panel(model, panel, window.prediction, turbine_id, output)
         else:
@@ -172,9 +177,13 @@ def fit_day_ahead(
                     model = _fit_model(settings, capacity, train, inner)
                     _predict_panel(model, panel, window.prediction, None, output)
                     sizes[turbine] = len(train[1])
+                    if settings.get("training_cleaning"):
+                        downweighted[turbine] = model.downweighted_points_
                 except ValueError as exc:
                     raise ValueError(f"{turbine}: {exc}") from exc
         fit_records.append({"training_points": sizes,
                             "train_end_exclusive": (config.windows.train_start
                                                     + timedelta(days=window.training.stop // STEPS_PER_DAY)).isoformat()})
+        if settings.get("training_cleaning"):
+            fit_records[-1]["downweighted_training_points"] = downweighted
     return forecasts, fit_records

@@ -116,7 +116,17 @@
           "minProperties": 1,
           "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
         },
-        "clip_to_training_capacity": {"type": "boolean"}
+        "clip_to_training_capacity": {"type": "boolean"},
+        "training_cleaning": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minimum_wind_ms", "maximum_power_fraction", "weight_factor"],
+          "properties": {
+            "minimum_wind_ms": {"type": "number", "minimum": 0},
+            "maximum_power_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+            "weight_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+          }
+        }
       }
     },
     "evaluation": {

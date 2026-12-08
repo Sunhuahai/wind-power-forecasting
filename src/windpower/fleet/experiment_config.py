@@ -103,6 +103,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("allow_feature_nan requires a LightGBM model")
     if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:
         raise ValueError("Curve models require wind_speed in the first feature column")
+    if model.get("training_cleaning") and (model_type != "lightgbm" or not groups["wind_speed"]):
+        raise ValueError("Training cleaning requires LightGBM and wind_speed")
     if model_type == "physics_curve" and model["weight_mode"] != "uniform":
         raise ValueError("The physics curve supports uniform weights")
     if early := model.get("early_stopping"):

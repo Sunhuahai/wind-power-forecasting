@@ -238,3 +238,24 @@ def test_expanding_refit_gaps_and_test_labels(synthetic_experiment):
     future = _expanding_schedule(parsed, date(2025, 2, 1))
     assert all(w.training.stop <= w.prediction.start - step for w in future)
     assert max(w.training.stop for w in future) == 11 * step
+
+
+def test_training_cleaning_counts_only_high_wind_near_zero_training_labels(monkeypatch):
+    from windpower.fleet.models import LightGBMFleetModel
+
+    seen = {}
+
+    def fit(model, x, y, *, validation, training_multiplier):
+        seen.update(y=y, validation=validation, multiplier=training_multiplier)
+        return model
+
+    monkeypatch.setattr(LightGBMFleetModel, "fit", fit)
+    settings = json.loads(BASELINE.read_text())["model"]
+    settings["training_cleaning"] = {"minimum_wind_ms": 8, "maximum_power_fraction": .02, "weight_factor": .25}
+    wind = np.array([[8.], [7.99], [10.], [10.]])
+    power = np.array([20., -5., -80., 20.01])
+    inner = (wind, -power)
+    model = _fit_model(settings, 1000., (wind, power), inner)
+    assert seen["y"] is power and seen["validation"] is inner
+    np.testing.assert_array_equal(seen["multiplier"], [.25, 1., .25, 1.])
+    assert model.downweighted_points_ == 2
