@@ -31,6 +31,7 @@ DAY = timedelta(days=1)
 D1_CUTOFF = clock(8, 45)
 GFS_D1_TABLE = "research_nwp.fleet_gfs_d1"
 GFS_SEVEN_DAY_TABLE = "research_nwp.fleet_gfs_7d"
+GFS_12Z_CONTEXT_TABLE = "research_nwp.fleet_gfs_12z_context"
 GFS_D1_COLUMNS = "snapshot, grid_lat, grid_lon, issued_at, valid_at, public_at, grib_key, grib_etag, u100, v100"
 IFS_D1_TABLE = "research_nwp.fleet_ifs_d1"
 FIELD_WEATHER_TABLE = "research_nwp.fleet_field_hourly"
@@ -459,35 +460,68 @@ def read_extended_gfs_rows(cursor, d1_snapshot, snapshot, grid, left, right):
     """, (snapshot, d1_snapshot, *grid, left, right)).fetchall()
 
 
-def gfs_context_grid(rows, first, stop, cycle):
+def gfs_context_grid(rows, first, stop, cycle, *, lead_day=1):
     """Lay out the same issued run per target day, retaining unobserved context hours."""
     context = np.full(((stop - first).days, len(GFS_CONTEXT_HOURS), 5), np.nan)
-    for target, issued, valid, published, lead, _, _, *values in rows:
-        expected, midnight, cutoff = day_times(target, cycle)
-        hour = lead - (40 - cycle)
+    lead_offset = lead_day - 1
+    first_lead = 40 - cycle + 24 * lead_offset
+    for origin, issued, valid, published, lead, _, _, *values in rows:
+        expected, midnight, cutoff = day_times(origin, cycle)
+        target = origin + lead_offset * DAY
+        hour = lead - first_lead
         if (not first <= target < stop or hour not in GFS_CONTEXT_HOURS
-                or issued != expected or valid != midnight + hour * HOUR or published < issued):
+                or issued != expected or valid != midnight + (hour + 24 * lead_offset) * HOUR
+                or published < issued):
             raise ValueError("Invalid issue or valid time in the GFS day context")
         if issued <= cutoff and published <= cutoff:
             context[(target - first).days, hour - GFS_CONTEXT_HOURS.start] = values
+    if lead_day > 1:
+        leads = first_lead + np.asarray(GFS_CONTEXT_HOURS)
+        archived = (leads >= 40 - cycle) & (leads < 208 - cycle)
+        scheduled = archived & ((leads <= 120) | (leads % 3 == 0))
+        missing_hours = np.flatnonzero(archived & ~scheduled)
+        if len(missing_hours):
+            for day in context:
+                for field in day.T:
+                    field[missing_hours] = np.interp(missing_hours, np.flatnonzero(scheduled), field[scheduled])
     return context
 
 
-def load_gfs_day_context(snapshot, grid, first, stop, *, cycle):
-    """Read only forecast runs for the requested target days and their causal context."""
-    lead = 40 - cycle
+def load_gfs_day_context(snapshot, grid, first, stop, *, cycle, dual_cycle=False, lead_day=1):
+    """Align selected runs by valid hour and keep the target's original issue cutoff."""
+    offset = (lead_day - 1) * DAY
+    origin_first, origin_stop = first - offset, stop - offset
     with local_database().connect() as connection, connection.connection.cursor() as cursor:
-        rows = cursor.execute(f"""
-            SELECT target_day, issued_at, valid_at, public_at, lead_hour, grib_key, grib_etag,
-                   wind_u_100m, wind_v_100m, wind_u_80m, wind_v_80m, wind_gust_surface
-            FROM {GFS_SEVEN_DAY_TABLE}
-            WHERE snapshot = %s AND grid_lat = %s AND grid_lon = %s AND cycle = %s
-              AND target_day >= %s AND target_day < %s AND lead_hour >= %s AND lead_hour < %s
-            ORDER BY target_day, lead_hour
-        """, (snapshot, *grid, cycle, first, stop, lead + GFS_CONTEXT_HOURS.start,
-              lead + GFS_CONTEXT_HOURS.stop)).fetchall()
+        def read(run_cycle):
+            lead = 40 - run_cycle + 24 * (lead_day - 1)
+            rows = cursor.execute(f"""
+                SELECT target_day, issued_at, valid_at, public_at, lead_hour, grib_key, grib_etag,
+                       wind_u_100m, wind_v_100m, wind_u_80m, wind_v_80m, wind_gust_surface
+                FROM {GFS_SEVEN_DAY_TABLE}
+                WHERE snapshot = %s AND grid_lat = %s AND grid_lon = %s AND cycle = %s
+                  AND target_day >= %s AND target_day < %s AND lead_hour >= %s AND lead_hour < %s
+                ORDER BY target_day, lead_hour
+            """, (snapshot, *grid, run_cycle, origin_first, origin_stop, lead + GFS_CONTEXT_HOURS.start,
+                  lead + GFS_CONTEXT_HOURS.stop)).fetchall()
+            if run_cycle == 12 and lead_day == 1:
+                rows += cursor.execute(f"""
+                    SELECT target_day, issued_at, valid_at, public_at, lead_hour, grib_key, grib_etag,
+                           wind_u_100m, wind_v_100m, wind_u_80m, wind_v_80m, wind_gust_surface
+                    FROM {GFS_12Z_CONTEXT_TABLE}
+                    WHERE snapshot = %s AND grid_lat = %s AND grid_lon = %s
+                      AND target_day >= %s AND target_day < %s ORDER BY target_day, lead_hour
+                """, (snapshot, *grid, origin_first, origin_stop)).fetchall()
+            return rows
+
+        rows = read(cycle)
+        context = gfs_context_grid(rows, first, stop, cycle, lead_day=lead_day)
+        if dual_cycle:
+            other_rows = read(12)
+            other = gfs_context_grid(other_rows, first, stop, 12, lead_day=lead_day)
+            context = np.concatenate((context, other), axis=-1)
+            rows.extend(other_rows)
     digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
-    return gfs_context_grid(rows, first, stop, cycle), digest
+    return context, digest
 
 
 def load_medium_gfs(snapshot, grid, start, end, *, cycle, lead_day, variables, allow_missing):

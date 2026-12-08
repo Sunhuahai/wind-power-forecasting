@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 
 from windpower.data.scada_grid import STEPS_PER_DAY
-from windpower.fleet.data import HOUR, day_times, gfs_context_grid
+from windpower.fleet.data import DAY, HOUR, day_times, gfs_context_grid
+from windpower.fleet.experiment_products import route_rolling_forecast
 from windpower.fleet.experiment_training import FitWindow, _transformer_folds
-from windpower.fleet.features import day_transformer_history, day_transformer_weather
-from windpower.fleet.models import DayTransformerModel, TransformerTraining
+from windpower.fleet.features import cycle_evolution, day_context_padding, day_transformer_history, day_transformer_weather
+from windpower.fleet.models import DayTransformerModel, TransformerTraining, fit_rolling_transformer
 
 CONFIG = Path("configs/experiments/w4_04_gx_transformer.json")
 
@@ -58,6 +59,48 @@ def test_scada_cutoff_and_chronological_inner_fold():
     assert (train, inner) == (slice(0, 16), slice(17, 20))
     expanded = FitWindow(slice(0, 50 * day), None, slice(51 * day, 55 * day))
     assert _transformer_folds(expanded, 1, .15, 20) == (train, inner)
+
+
+def test_dual_context_fills_only_visible_prefix_and_preserves_true_cycle_difference():
+    target = date(2025, 1, 1)
+    issued12, midnight, cutoff = day_times(target, 12)
+    issued18, _, _ = day_times(target, 18)
+    stop = target + DAY
+    older = gfs_context_grid([
+        (target, issued12, midnight - 6 * HOUR, cutoff, 22, "g", "e", 3., 4., 0., 3., None),
+        (target, issued12, midnight, cutoff, 28, "g", "e", 3., 4., 0., 3., 7.),
+        (target, issued12, midnight - 5 * HOUR, cutoff + HOUR, 23, "g", "e", 3., 4., 0., 3., 7.),
+    ], target, stop, 12)
+    newer = gfs_context_grid([
+        (target, issued18, midnight, cutoff, 22, "g", "e", 6., 8., 0., 6., 8.),
+    ], target, stop, 18)
+    raw = np.concatenate((newer, older), axis=-1)
+    padding = day_context_padding(raw)
+    assert not padding[0, 0] and padding[0, 1] and not padding[0, 6]
+    inputs = day_transformer_weather(raw, target)
+    assert inputs[0, 0, 2] == 5. and np.isnan(inputs[0, 0, -8:]).all()
+    assert cycle_evolution(raw)[0, 6, 10] == 5.
+    assert np.isnan(inputs[0, 0, 6])
+
+
+def test_medium_context_uses_registered_origin_and_structural_interpolation():
+    origin = date(2025, 1, 1)
+    issued, midnight, cutoff = day_times(origin, 18)
+    target = origin + 5 * DAY
+    context = gfs_context_grid([
+        (origin, issued, midnight + 119 * HOUR, cutoff, 141, "g", "e", 2., 4., 0., 3., 7.),
+        (origin, issued, midnight + 122 * HOUR, cutoff, 144, "g", "e", 8., 4., 0., 3., 7.),
+    ], target, target + DAY, 18, lead_day=6)
+    np.testing.assert_allclose(context[0, 5:9, 0], [2., 4., 6., 8.])
+    assert np.isnan(context[0, 9, 0])
+
+
+def test_persistence_route_switches_after_30_minutes_only():
+    values = np.arange(48).reshape(2, 24).astype(float)
+    latest = np.array([100., 200.])
+    result = route_rolling_forecast(values, latest, 30)
+    np.testing.assert_array_equal(result[:, :3], np.broadcast_to(latest[:, None], (2, 3)))
+    np.testing.assert_array_equal(result[:, 3:], values[:, 3:])
 
 
 @pytest.fixture
@@ -142,3 +185,18 @@ def test_cpu_bridge_trains_and_predicts_with_missing_inputs(torch_python, monkey
     repeated, reused = model.fit_predict(*args, selection=None, inner=None, early_stop=runtime["seeds"])
     assert reused["early_stopping_reused"] is True
     np.testing.assert_array_equal(estimates, repeated)
+
+
+def test_rolling_transformer_cpu_worker_predicts_all_24_leads(torch_python, monkeypatch):
+    monkeypatch.setenv("WINDPOWER_TORCH_PYTHON", torch_python)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    rng = np.random.default_rng(33)
+    history = rng.uniform(0, 300, size=(6, 5))
+    history[::2, 1] = np.nan
+    labels = rng.uniform(0, 300, size=(6, 24))
+    labels[0, 3:] = np.nan
+    settings = dict(device="cuda", d_model=8, nhead=2, num_layers=1, dim_feedforward=16, dropout=0.1,
+                    epochs=1, batch_size=3, learning_rate=0.001, random_state=13)
+    result, runtime = fit_rolling_transformer(settings, history, labels, history[:2], 300.)
+    assert runtime["device"] == "cpu"
+    assert result.shape == (2, 24) and np.isfinite(result).all()

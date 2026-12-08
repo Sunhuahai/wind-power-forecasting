@@ -14,10 +14,37 @@ POWER_LAG = 2 * STEPS_PER_DAY
 D1_CURVE_GROUPS = ("wind_speed", "wind_direction_components", "power_lag_48h", "time_of_day")
 
 
-def day_transformer_weather(raw: np.ndarray, first) -> np.ndarray:
-    """Build weather and clock channels for each timestamp in a single issued run."""
+def _wind_channels(raw):
     u100, v100, u80, v80, gust = raw.transpose(2, 0, 1)
     speed100, speed80 = np.hypot(u100, v100), np.hypot(u80, v80)
+    return np.stack((u100, v100, speed100, u80, v80, speed80, gust, speed100 - speed80), axis=-1)
+
+
+def day_context_padding(raw: np.ndarray) -> np.ndarray:
+    """Core-hour availability follows 18Z, with a causal older run usable for the prefix."""
+    missing = ~np.isfinite(raw[..., :2]).all(axis=-1)
+    if raw.shape[-1] == 10:
+        missing[:, :6] &= ~np.isfinite(raw[:, :6, 5:7]).all(axis=-1)
+    return missing
+
+
+def cycle_evolution(raw: np.ndarray) -> np.ndarray:
+    """Aligned 12Z weather and true 18Z minus 12Z evolution; absent pairs stay missing."""
+    if raw.shape[-1] != 10:
+        raise ValueError("Cycle evolution requires aligned 18Z and 12Z context")
+    older = _wind_channels(raw[..., 5:])
+    newer = _wind_channels(raw[..., :5])
+    return np.concatenate((older, newer - older), axis=-1)
+
+
+def day_transformer_weather(raw: np.ndarray, first) -> np.ndarray:
+    """Build issued weather channels and local-clock features on the context grid."""
+    primary = _wind_channels(raw[..., :5])
+    evolution = None
+    if raw.shape[-1] == 10:
+        evolution = cycle_evolution(raw)
+        older_prefix = evolution[:, :6, :primary.shape[-1]]
+        primary[:, :6] = np.where(np.isfinite(primary[:, :6]), primary[:, :6], older_prefix)
     hours = np.arange(len(raw))[:, None] * 24 + np.asarray(GFS_CONTEXT_HOURS)
     dates = (np.datetime64(first, "h") + hours.astype("timedelta64[h]")).astype("datetime64[D]")
     year = dates.astype("datetime64[Y]")
@@ -25,16 +52,17 @@ def day_transformer_weather(raw: np.ndarray, first) -> np.ndarray:
     next_year = (year + np.timedelta64(1, "Y")).astype("datetime64[D]")
     year_phase = 2 * np.pi * (dates - first_day) / (next_year - first_day)
     day_phase = 2 * np.pi * (hours % 24) / 24
-    return np.stack((u100, v100, speed100, u80, v80, speed80, gust, speed100 - speed80,
-                     np.sin(day_phase), np.cos(day_phase), np.sin(year_phase), np.cos(year_phase)), axis=-1)
+    calendar = np.stack((np.sin(day_phase), np.cos(day_phase), np.sin(year_phase), np.cos(year_phase)), axis=-1)
+    return (np.concatenate((primary, calendar), axis=-1) if evolution is None
+            else np.concatenate((primary, calendar, evolution), axis=-1))
 
 
-def day_transformer_history(power: np.ndarray, *, lag_steps: int = POWER_LAG) -> np.ndarray:
-    """Align prior SCADA to requested target slots while enforcing the D−1 issue cutoff."""
+def day_transformer_history(power: np.ndarray, *, lag_steps: int = POWER_LAG, issue_days_before=1) -> np.ndarray:
+    """Align prior SCADA to requested target slots while enforcing the product's issue cutoff."""
     targets = np.arange(len(power))
     observed = targets - lag_steps
     last_slot = (D1_CUTOFF.hour * 60 + D1_CUTOFF.minute) // STEP_MINUTES
-    cutoff = (targets // STEPS_PER_DAY - 1) * STEPS_PER_DAY + last_slot
+    cutoff = (targets // STEPS_PER_DAY - issue_days_before) * STEPS_PER_DAY + last_slot
     visible = (observed >= 0) & (observed < len(power)) & (observed <= cutoff)
     history = np.full_like(power, np.nan, dtype=float)
     history[visible] = power[observed[visible]]

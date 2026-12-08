@@ -32,6 +32,7 @@
             "source": {"enum": ["postgres_gfs_d1", "postgres_gfs_7d"]},
             "snapshot": {"type": "string", "minLength": 1},
             "cycle_utc": {"enum": [12, 18]},
+            "dual_cycle": {"type": "boolean"},
             "variables": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
             "allow_missing": {"type": "boolean"}
           }
@@ -58,7 +59,8 @@
       "required": ["lags", "training_issue_stride"],
       "properties": {
         "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
-        "training_issue_stride": {"type": "integer", "minimum": 1}
+        "training_issue_stride": {"type": "integer", "minimum": 1},
+        "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10}
       }
     },
     "retrain_mode": {"enum": ["static", "rolling", "expanding"]},
@@ -107,18 +109,26 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "persistence"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "persistence"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized", "joint_fleet"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
+        "cycle_evolution": {"type": "boolean"},
         "ensemble": {
           "type": "object",
           "additionalProperties": false,
           "required": ["members"],
-          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_weights", "weight_source"]}],
+          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_weights", "weight_source"]},
+                    {"required": ["frozen_weights_by_lead", "weight_source"]}],
           "properties": {
             "block_days": {"type": "integer", "minimum": 1},
             "folds": {"type": "integer", "minimum": 2},
             "frozen_weights": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+            "frozen_weights_by_lead": {
+              "type": "object",
+              "required": ["1", "2", "3", "4", "5", "6", "7"],
+              "propertyNames": {"pattern": "^[1-7]$"},
+              "additionalProperties": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}
+            },
             "weight_source": {"type": "string", "minLength": 1},
             "members": {"type": "array", "minItems": 1, "items": {"$ref": "#/properties/model"}}
           }
@@ -173,8 +183,12 @@
           }
         }
       },
-      "if": {"properties": {"type": {"const": "day_transformer"}}},
-      "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "day_transformer"}}},
+         "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}},
+        {"if": {"properties": {"type": {"const": "rolling_transformer"}}},
+         "then": {"properties": {"scope": {"const": "per_turbine"}, "params": {"$ref": "#/$defs/rollingTransformerParams"}}}}
+      ]
     },
     "evaluation": {
       "type": "object",
@@ -213,6 +227,24 @@
     }
   ],
   "$defs": {
+    "rollingTransformerParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["d_model", "nhead", "num_layers", "dim_feedforward", "dropout", "device",
+                   "epochs", "batch_size", "learning_rate", "random_state"],
+      "properties": {
+        "d_model": {"type": "integer", "minimum": 1},
+        "nhead": {"type": "integer", "minimum": 1},
+        "num_layers": {"type": "integer", "minimum": 1},
+        "dim_feedforward": {"type": "integer", "minimum": 1},
+        "dropout": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+        "device": {"enum": ["auto", "cpu", "cuda"]},
+        "epochs": {"type": "integer", "minimum": 1},
+        "batch_size": {"type": "integer", "minimum": 1},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "random_state": {"type": "integer", "minimum": 0}
+      }
+    },
     "transformerParams": {
       "type": "object",
       "additionalProperties": false,

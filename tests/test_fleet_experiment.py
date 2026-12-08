@@ -474,3 +474,50 @@ def test_medium_term_tracks_issuance_and_training_gap_by_lead(synthetic_experime
     assert manifest["capacity_train_end_exclusive"] == "2025-01-08"
     assert compare_experiments(output, output)["periods"]["validation"]["by_lead"][4]["fleet_sum"][
         "paired_daily_comparison"]["mean_accuracy_difference"] == 0
+
+
+def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_early_stop(
+    synthetic_experiment, monkeypatch, tmp_path,
+):
+    from windpower.fleet.experiment_training import DayTransformerModel
+
+    config, path, calls = synthetic_experiment
+    config.update(task="medium_term", retrain_mode="expanding", retrain_schedule={"step_days": 2})
+    config["features"]["missing_policy"] = "allow_feature_nan"
+    config["data"]["gfs"].update(source="postgres_gfs_7d", dual_cycle=True)
+    config["data"]["windows"].update(
+        train_end_exclusive="2025-01-23", validation_start="2025-01-24",
+        validation_end_exclusive="2025-01-28", test_start="2025-01-28", test_end_exclusive="2025-02-01",
+    )
+    settings = json.loads(Path("configs/experiments/w4_04_gx_transformer.json").read_text())["model"]
+    weights = {str(lead): [1 - lead / 10, lead / 10] for lead in range(1, 8)}
+    config["model"]["ensemble"] = {
+        "members": [settings], "frozen_weights_by_lead": weights, "weight_source": "synthetic_oof"
+    }
+
+    def weather(snapshot, grid, start, end, *, cycle, lead_day, variables, allow_missing):
+        return np.tile([8., 180.], ((end - start).days * 24, 1)), str(lead_day)
+
+    def context(snapshot, grid, start, end, *, cycle, dual_cycle, lead_day):
+        calls.append(("context", lead_day))
+        assert dual_cycle and end == date(2025, 1, 28)
+        return np.full(((end - start).days, 36, 10), 3.), str(lead_day)
+
+    def fit(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None):
+        assert weather.shape[-1] == 28 and not padding.any()
+        return np.full((len(prediction), 2, STEPS_PER_DAY), 90.), {"seeds": [1]}
+
+    monkeypatch.setattr(experiment, "load_medium_gfs", weather)
+    monkeypatch.setattr(experiment, "load_gfs_day_context", context)
+    monkeypatch.setattr(DayTransformerModel, "fit_predict", fit)
+    output = tmp_path / "medium_dual"
+    _invoke_run(config, path, output)
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert [value for label, value in calls if label == "context"] == list(range(1, 8))
+    for lead in range(1, 8):
+        fit = manifest["fits"][str(lead)][0]["ensemble_calibration"]
+        assert fit["weights"] == weights[str(lead)]
+        for member_fit in fit["member_final_fits"]["1"]:
+            earliest_issue = date.fromisoformat(member_fit["forecast_start"]) - timedelta(days=lead)
+            assert date.fromisoformat(member_fit["train_end_exclusive"]) <= earliest_issue
+            assert member_fit["inner_end_exclusive"] <= "2025-01-23"

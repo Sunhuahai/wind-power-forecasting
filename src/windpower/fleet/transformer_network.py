@@ -10,6 +10,18 @@ from time import perf_counter
 import numpy as np
 
 
+def transformer_layers(settings):
+    from torch import nn
+
+    return nn.ModuleList(
+        nn.TransformerEncoderLayer(
+            settings["d_model"], settings["nhead"], settings["dim_feedforward"], settings["dropout"],
+            activation="gelu", batch_first=True, norm_first=True,
+        )
+        for _ in range(settings["num_layers"])
+    )
+
+
 def build_transformer(weather_width, turbines, settings):
     import torch
     from torch import nn
@@ -22,13 +34,7 @@ def build_transformer(weather_width, turbines, settings):
             self.weather = nn.Linear(weather_width, width)
             self.position = nn.Parameter(torch.empty(36, width))
             nn.init.normal_(self.position, std=.02)
-            self.encoder = nn.ModuleList(
-                nn.TransformerEncoderLayer(
-                    width, settings["nhead"], settings["dim_feedforward"], settings["dropout"],
-                    activation="gelu", batch_first=True, norm_first=True,
-                )
-                for _ in range(settings["num_layers"])
-            )
+            self.encoder = transformer_layers(settings)
             self.norm = nn.LayerNorm(width)
             self.turbine = nn.Embedding(turbines, width)
             self.history = nn.Linear(12, width)
@@ -153,10 +159,72 @@ def train_transformer(arrays, settings):
     }
 
 
+def train_rolling_transformer(arrays, settings):
+    """A short lead head over the SCADA lag tokens available at each rolling issue."""
+    started = perf_counter()
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    import torch
+    from torch import nn
+
+    use_cuda = settings["device"] != "cpu" and torch.cuda.is_available()
+    device = "cuda" if use_cuda else "cpu"
+    torch.set_num_threads(1)
+    x, future, labels = (torch.as_tensor(arrays[name], device=device) for name in ("x", "future", "labels"))
+    known = torch.isfinite(labels)
+    labels = torch.where(known, labels, 0.)
+    width = settings["d_model"]
+    lag_count = x.shape[1] // 2 - 2
+
+    class RollingTransformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = nn.Linear(2, width)
+            self.position = nn.Parameter(torch.empty(lag_count, width))
+            nn.init.normal_(self.position, std=.02)
+            self.encoder = transformer_layers(settings)
+            self.norm = nn.LayerNorm(width)
+            self.output = nn.Linear(width + 2, labels.shape[1])
+
+        def forward(self, values):
+            values, mask = values.chunk(2, dim=-1)
+            lags = torch.stack((values[:, :-2], mask[:, :-2]), dim=-1)
+            tokens = self.projection(lags) + self.position
+            for layer in self.encoder:
+                tokens = layer(tokens, src_key_padding_mask=mask[:, :-2] == 0)
+            return self.output(torch.cat((self.norm(tokens[:, 0]), values[:, -2:]), dim=-1))
+
+    old_determinism = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()] if use_cuda else []):
+            torch.manual_seed(settings["random_state"])
+            model = RollingTransformer().to(device)
+            opt = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"])
+            batch_size = settings["batch_size"]
+            for _ in range(settings["epochs"]):
+                for indices in torch.randperm(len(x), device=device).split(batch_size):
+                    opt.zero_grad(set_to_none=True)
+                    residual = (model(x[indices]) - labels[indices]).square() * known[indices]
+                    denominator = known[indices].sum(axis=-1).clamp_min(1)
+                    (residual.sum(axis=-1) / denominator + 1e-8).sqrt().mean().backward()
+                    opt.step()
+            model.eval()
+            with torch.no_grad():
+                predictions = torch.cat([model(batch) for batch in future.split(batch_size)], dim=0).cpu().numpy()
+    finally:
+        torch.use_deterministic_algorithms(old_determinism)
+    return predictions, {
+        "device": device, "torch": str(torch.__version__),
+        "parameters": sum(parameter.numel() for parameter in model.parameters()),
+        "elapsed_seconds": perf_counter() - started,
+    }
+
+
 if __name__ == "__main__":
     source, destination = sys.argv[1:]
     with np.load(source, allow_pickle=False) as data:
         settings = json.loads(data["config"].item())
         arrays = {name: data[name] for name in data.files if name != "config"}
-    predictions, runtime = train_transformer(arrays, settings)
+    train = train_rolling_transformer if settings.get("rolling") else train_transformer
+    predictions, runtime = train(arrays, settings)
     np.savez(destination, predictions=predictions, runtime=json.dumps(runtime))

@@ -45,7 +45,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
     context = None
     if use_context:
         context, context_hash = load_gfs_day_context(gfs["snapshot"], grid, start.date(), stop.date(),
-                                                    cycle=gfs["cycle_utc"])
+                                                    cycle=gfs["cycle_utc"], dual_cycle=gfs.get("dual_cycle", False))
         weather_hash = hashlib.sha256((weather_hash + context_hash).encode()).hexdigest()
     return power, weather, weather_hash, online, context
 
@@ -108,10 +108,10 @@ def _product_forecasts(cfg, read_end, directory):
     use_online = config["features"]["groups"].get("scada_lowdim_state", False)
     read_days = (read_end - start).days
     replay = None
+    model = config["model"]
+    use_context = any(estimator["type"] == "day_transformer" or estimator.get("cycle_evolution")
+                      for estimator in (model, *model.get("ensemble", {}).get("members", ())))
     if task == "day_ahead":
-        model = config["model"]
-        use_context = any(estimator["type"] == "day_transformer"
-                          for estimator in (model, *model.get("ensemble", {}).get("members", ())))
         power, weather, weather_hash, online, context = _load_day_ahead(
             data, left, right, use_online=use_online, use_context=use_context,
         )
@@ -137,8 +137,16 @@ def _product_forecasts(cfg, read_end, directory):
                     variables=gfs["variables"], allow_missing=gfs["allow_missing"],
                 )
                 _shape_guard(power, weather, cfg, read_days)
+                context = None
+                if use_context:
+                    context, context_hash = load_gfs_day_context(
+                        gfs["snapshot"], grid, start, read_end, cycle=gfs["cycle_utc"],
+                        dual_cycle=gfs.get("dual_cycle", False), lead_day=lead,
+                    )
+                    weather_digests[lead] = hashlib.sha256((weather_digests[lead] + context_hash).encode()).hexdigest()
                 schedule = make_schedule(cfg, read_end, additional_gap_days=lead - 1)
-                forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead)
+                forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead,
+                                                sequence_weather=context)
             weather_hash = hashlib.sha256(json.dumps(weather_digests).encode()).hexdigest()
     return power, forecasts, weather_hash, online, _numeric_digest(power), replay
 

@@ -6,7 +6,7 @@ import numpy as np
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, _fit_model
-from windpower.fleet.models import DaySequenceModel, blend_with_incumbent
+from windpower.fleet.models import DaySequenceModel, blend_with_incumbent, fit_rolling_transformer
 
 ULTRA_LEADS = tuple(range(STEP_MINUTES, 241, STEP_MINUTES))
 MEDIUM_LEADS = tuple(range(1, 8))
@@ -19,11 +19,18 @@ def rolling_power_inputs(power, issues, lags):
     return np.column_stack((inputs, np.sin(phase), np.cos(phase)))
 
 
+def route_rolling_forecast(curves, latest, persistence_through):
+    """Use the registered short-lead persistence route on the same visible SCADA."""
+    use_persistence = np.asarray(ULTRA_LEADS) <= persistence_through
+    return np.where(use_persistence, latest[:, None], curves)
+
+
 def fit_ultra_short(config, power, schedule):
     """Train on historical issues and materialize native targets for all 24 leads."""
     model = config.document["model"]
     product = config.document["product"]
     lags = product["lags"]
+    persistence_through = product.get("persistence_through_minutes", 0)
     horizons = np.asarray(ULTRA_LEADS) // STEP_MINUTES
     estimates = np.full((len(horizons), *power.shape), np.nan)
     records = []
@@ -45,13 +52,14 @@ def fit_ultra_short(config, power, schedule):
                 valid = np.isfinite(x[:, 0]) & np.isfinite(labels).any(axis=1)
                 cap = training_capacity_kw(series[window.training])
                 curves, fits[turbine] = _rolling_blend(model, x[valid], labels[valid], features, horizons, cap)
+                curves = route_rolling_forecast(curves, features[:, 0], persistence_through)
             targets = issues[:, None] + horizons
             inside = (targets >= window.prediction.start) & (targets < window.prediction.stop)
             for lead_index in range(len(horizons)):
                 mask = inside[:, lead_index]
                 estimates[lead_index, targets[mask, lead_index], index] = curves[mask, lead_index]
         records.append({"turbines": fits, "last_training_target_index_exclusive": window.training.stop,
-                        "issue_scada_lag_minutes": STEP_MINUTES})
+                        "issue_scada_lag_minutes": STEP_MINUTES, "persistence_through_minutes": persistence_through})
     return {lead: DayAheadForecast(estimates[index], None, records) for index, lead in enumerate(ULTRA_LEADS)}
 
 
@@ -67,9 +75,13 @@ def _rolling_blend(model, x, labels, future, horizons, capacity):
     description = {"training_points": int(finite.sum())}
     if blend := model.get("ensemble"):
         settings, = blend["members"]
-        sequence = DaySequenceModel("day_torch", settings["params"], capacity_kw=capacity, weighted=False)
-        sequence.fit(x[:, None, :], labels, np.ones_like(labels))
-        curves = sequence.predict(future[:, None, :])
+        if settings["type"] == "rolling_transformer":
+            curves, runtime = fit_rolling_transformer(settings["params"], x, labels, future, capacity)
+        else:
+            sequence = DaySequenceModel("day_torch", settings["params"], capacity_kw=capacity, weighted=False)
+            sequence.fit(x[:, None, :], labels, np.ones_like(labels))
+            curves = sequence.predict(future[:, None, :])
+            runtime = sequence.runtime_
         forecast = blend_with_incumbent([forecast, curves], np.asarray(blend["frozen_weights"]))
-        description["sequence_runtime"] = sequence.runtime_
+        description["sequence_runtime"] = runtime
     return forecast, description

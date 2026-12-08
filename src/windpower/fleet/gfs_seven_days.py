@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import date, datetime
+from os.path import commonprefix
 from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError, URLError
@@ -109,11 +110,12 @@ class PointClient:
                     raise
                 time.sleep(max(2**attempt, delay) + random.random())
 
-    def fields(self, grid, issued, valid_start, leads):
+    def fields(self, grid, issued, valid_start, leads, *, valid_end=None):
         lat, lon = grid
         indices = f"{round((90-lat)*4)},{round((180+lon)*4)}"
         query = urlencode(dict(variables=",".join(self.variables), initTime=issued.isoformat(),
-                               validTimeStart=valid_start.isoformat(), validTimeEnd=(valid_start + 7 * DAY).isoformat()))
+                               validTimeStart=valid_start.isoformat(),
+                               validTimeEnd=(valid_end or valid_start + 7 * DAY).isoformat()))
         result = self.get(f"{API}/{SOURCE}/{SNAPSHOT}/points/{indices}?{query}")
         point = result["point"]["selected"]
         run, = result["forecasts"]
@@ -179,14 +181,14 @@ class DirectArchive:
 
 def public_objects(issued, leads):
     prefix = grib_prefix(issued)[:-1]
-    query = urlencode({"list-type": 2, "prefix": prefix, "max-keys": 1000})
+    requested = [prefix + f"{lead:03d}" for lead in leads]
+    query = urlencode({"list-type": 2, "prefix": commonprefix(requested), "max-keys": 1000})
     root = ElementTree.fromstring(fetch(BUCKET + "/?" + query)[0])
     if root.findtext("{*}IsTruncated") != "false":
         raise ValueError("Unexpected truncated NOAA object listing")
     objects = {item.findtext("{*}Key"): item for item in root.findall("{*}Contents")}
     rows = []
-    for lead in leads:
-        key = prefix + f"{lead:03d}"
+    for lead, key in zip(leads, requested, strict=True):
         if key not in objects:
             raise ValueError(f"Missing NOAA GRIB archive object at f{lead:03d}")
         item = objects[key]

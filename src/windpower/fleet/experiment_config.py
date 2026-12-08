@@ -70,7 +70,13 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
 
     task = document["task"]
     ensemble = document["model"].get("ensemble", {})
-    if weights := ensemble.get("frozen_weights"):
+    weights_by_lead = ensemble.get("frozen_weights_by_lead", {})
+    if weights_by_lead and task != "medium_term":
+        raise ValueError("Lead-specific frozen weights require medium term")
+    frozen_vectors = list(weights_by_lead.values())
+    if "frozen_weights" in ensemble:
+        frozen_vectors.append(ensemble["frozen_weights"])
+    for weights in frozen_vectors:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
     if task == "ultra_short":
@@ -79,12 +85,13 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         expected = "postgres_gfs_d1" if task == "day_ahead" else "postgres_gfs_7d"
         if document["data"].get("gfs", {}).get("source") != expected:
             raise ValueError(f"{task} requires {expected}")
+        if document["data"]["gfs"].get("dual_cycle") and document["data"]["gfs"]["cycle_utc"] != 18:
+            raise ValueError("Dual context uses 18Z as the primary cycle and 12Z as the earlier run")
         _validate_d1_config(document, windows)
         if task == "medium_term" and (document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from")
                                      or document["model"].get("fleet_head") == "reconcile"
-                                     or (ensemble and not weights)
                                      or document["model"].get("early_stopping")):
-            raise ValueError("Medium term supports native scoring and pre-frozen model and blend settings")
+            raise ValueError("Medium term requires native scoring and lead-safe forecasting")
     return ExperimentConfig(document, text, hashlib.sha256(raw).hexdigest(), windows)
 
 
@@ -101,8 +108,11 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Ultra-short models use causal SCADA history and a fixed training objective")
     if ensemble := model.get("ensemble"):
         if (model["type"] != "lightgbm" or "frozen_weights" not in ensemble or len(ensemble["members"]) != 1
-                or ensemble["members"][0]["type"] != "day_torch"):
+                or ensemble["members"][0]["type"] not in {"day_torch", "rolling_transformer"}):
             raise ValueError("Ultra-short ensembles require a fixed LightGBM and rolling sequence blend")
+        member = ensemble["members"][0]
+        if member["type"] == "rolling_transformer" and member["params"]["d_model"] % member["params"]["nhead"]:
+            raise ValueError("Rolling Transformer requires divisible attention heads")
 
 
 def _validate_d1_config(document: dict, windows: DateWindows) -> None:
@@ -137,18 +147,20 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     transformer = model_type == "day_transformer"
     if transformer:
         params = model["params"]
-        if (document["task"] != "day_ahead" or document["data"]["gfs"]["cycle_utc"] != 18
+        if (document["data"]["gfs"]["cycle_utc"] != 18
                 or features["missing_policy"] != "allow_feature_nan"
                 or not all(groups[name] for name in ("wind_speed", "power_lag_48h", "time_of_day"))
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
-            raise ValueError("Day Transformer requires D+1 18Z, wind and history groups, missing-feature masks and GX loss")
+            raise ValueError("Day Transformer requires 18Z, wind and history groups, missing-feature masks and GX loss")
         if (params["d_model"] % params["nhead"] or model.get("fleet_head") or model.get("prediction_bounds_kw")
                 or model.get("ensemble")):
             raise ValueError("Day Transformer requires divisible attention heads and a single capacity-bounded fleet output")
     elif model["scope"] == "joint_fleet":
         raise ValueError("Joint fleet fitting is registered for Day Transformer")
-    if model_type == "persistence":
-        raise ValueError("Persistence is registered only for ultra_short")
+    if model_type in {"persistence", "rolling_transformer"}:
+        raise ValueError(f"{model_type} is registered only for ultra_short")
+    if model.get("cycle_evolution") and (model_type != "lightgbm" or not document["data"]["gfs"].get("dual_cycle")):
+        raise ValueError("Tree cycle evolution requires LightGBM and dual 12Z/18Z context")
     tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}
     sequence_types = {"day_torch", "day_ridge"}
     if model.get("fleet_head") == "reconcile" and not (model.get("reconcile") and GFS_WIND_VARIABLES[0] in variables):

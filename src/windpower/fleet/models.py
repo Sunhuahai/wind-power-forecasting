@@ -24,7 +24,7 @@ from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.features import POWER_LAG, STEPS_PER_HOUR, curve_inputs, feature_rows
 from windpower.fleet.sequence_network import train_network
-from windpower.fleet.transformer_network import train_transformer
+from windpower.fleet.transformer_network import train_rolling_transformer, train_transformer
 from windpower.models.physics import PhysicsCurve
 
 MODELS = ("weighted_curve", "physics_curve", "lightgbm")
@@ -328,6 +328,19 @@ def _masked_standardizer(training, axes):
         return np.concatenate((standardized, valid), axis=-1).astype(np.float32)
 
     return transform
+
+
+def fit_rolling_transformer(settings, features, labels, forecast_features, capacity):
+    transform = _masked_standardizer(features, (0,))
+    arrays = {
+        "x": transform(features), "future": transform(forecast_features), "labels": (labels / capacity).astype(np.float32),
+    }
+    if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
+        result = _run_sequence_worker(python, "transformer_network.py", settings | {"rolling": True}, arrays)
+        predictions, runtime = result["predictions"], json.loads(result["runtime"].item())
+    else:
+        predictions, runtime = train_rolling_transformer(arrays, settings)
+    return predictions * capacity, runtime
 
 
 @dataclass(frozen=True)
