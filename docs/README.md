@@ -41,7 +41,8 @@
 - 政策研究与实施背景：[2026-W47 概览](../周进展/2026-W47（11-16～11-22）/00_本周总览.md) · [广西政策与考核公式](../周进展/2026-W47（11-16～11-22）/01_广西风电功率预测考核政策与训练评估适配.md) · [F01 数据驱动改造规划](../周进展/2026-W47（11-16～11-22）/02_F01十分钟SCADA数据驱动的项目结构与评价体系规划.md)
 - 工程资料：[场站数据交付与投运验收](部署与工程/guangxi-readiness.md)
 - 架构总览：[数据库→模型](../周进展/2026-W47（11-16～11-22）/03_真实数据项目架构总览.md)
-- 生产库：[PostgreSQL + TimescaleDB 表与数据契约](部署与工程/guangxi-operational-storage.md) · [迁移 0003](../alembic/versions/0003_guangxi_operational.py) · [政策评价器](../src/windpower/evaluation/guangxi.py) · [TimescaleDB 激活](部署与工程/turbine-timescale-activation.sql)
+- 广西场站生产库 [PostgreSQL + TimescaleDB 表与数据契约](部署与工程/guangxi-operational-storage.md) · [迁移 0003](../alembic/versions/0003_guangxi_operational.py) · [政策评价器](../src/windpower/evaluation/guangxi.py) · [场站业务表 TimescaleDB 激活](部署与工程/guangxi-timescale-activation.sql)
+- 单机 SCADA [迁移 0004](../alembic/versions/0004_turbine_scada.py) · [单机时序表 TimescaleDB 激活](部署与工程/turbine-timescale-activation.sql)
 - 选型依据：[数据库选型调研](../周进展/2026-W46（11-09～11-15）/01_数据库选型调研.md) · 汇报材料 [PPT](../周进展/2026-W46（11-09～11-15）/附件/数据库选型与部署方案_2026-11-16.pptx) / [PDF](../周进展/2026-W46（11-09～11-15）/附件/数据库选型与部署方案_2026-11-16.pdf)
 - 运行环境：[Omarchy 环境搭建](部署与工程/omarchy-setup.md)
 
