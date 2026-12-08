@@ -14,7 +14,8 @@ from windpower.fleet.features import (
     design, feature_rows, scada_state_features,
 )
 from windpower.fleet.models import (
-    FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, WeightedTreeModel, search_lightgbm,
+    DaySequenceModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, WeightedTreeModel,
+    search_lightgbm,
     suspect_operation_weights,
 )
 
@@ -196,6 +197,39 @@ def _fit_turbine_window(settings, panel, window, profile):
     return _fit_model(settings, capacity, train, inner, profile=profile), len(train[1]), profile
 
 
+def _fit_day_sequence(settings, panel, window, output):
+    def positions(period, eligible):
+        day_starts = np.arange(period.start, period.stop, STEPS_PER_DAY)
+        indices = day_starts[:, None] + np.arange(STEPS_PER_DAY)
+        return indices[eligible[indices].all(axis=1)]
+
+    def inputs(indices):
+        matrix = panel.at(indices.ravel(), None)
+        return matrix.reshape(len(indices), STEPS_PER_DAY, matrix.shape[1])
+
+    train = positions(window.training, panel.eligible)
+    labels = np.isfinite(panel.power[train])
+    has_labels = labels.all(axis=1) if settings["type"] == "day_ridge" else labels.any(axis=1)
+    train = train[has_labels]
+    prediction = positions(window.prediction, panel.eligible)
+    if not len(train):
+        raise ValueError("Day-sequence fitting requires at least one eligible training day with SCADA")
+    x, y = inputs(train), panel.power[train]
+    capacity = training_capacity_kw(panel.power[window.training])
+    cleaning = settings.get("training_cleaning")
+    multiplier = suspect_operation_weights(x[:, :, 0], y, capacity, cleaning) if cleaning else np.ones_like(y)
+    bounds = settings.get("prediction_bounds_kw")
+    bounds = (bounds.get("min"), bounds.get("max")) if bounds else None
+    if settings.get("clip_to_training_capacity"):
+        bounds = (0., capacity)
+    model = DaySequenceModel(settings["type"], settings["params"], capacity_kw=capacity,
+                             weighted=settings["weight_mode"] != "uniform", prediction_bounds=bounds)
+    model.fit(x, y, multiplier)
+    if len(prediction):
+        output[prediction] = model.predict(inputs(prediction))
+    return model.training_points_, int(np.count_nonzero(multiplier < 1)), getattr(model, "runtime_", None)
+
+
 def _predict_panel(model, panel: FeaturePanel, period: slice, identity, output: np.ndarray, *,
                    scale_kw=1., bounds_kw=None) -> None:
     eligible = period.start + np.flatnonzero(panel.eligible[period])
@@ -252,6 +286,7 @@ def fit_day_ahead(
     for window in schedule:
         sizes = {}
         downweighted = {}
+        sequence_runtime = None
         normalized_scales = None
         if settings["scope"] in {"pooled", "pooled_normalized"}:
             normalized = settings["scope"] == "pooled_normalized"
@@ -263,6 +298,11 @@ def fit_day_ahead(
         else:
             for turbine, panel, output in zip(turbines, panels, forecasts.T, strict=True):
                 try:
+                    if settings["type"] in {"day_torch", "day_ridge"}:
+                        sizes[turbine], downweighted[turbine], sequence_runtime = _fit_day_sequence(
+                            settings, panel, window, output,
+                        )
+                        continue
                     model, size, profile = _fit_turbine_window(settings, panel, window, profiles.get(turbine))
                     _predict_panel(model, panel, window.prediction, None, output)
                     sizes[turbine] = size
@@ -288,6 +328,8 @@ def fit_day_ahead(
             fit_records[-1]["weight_search_profiles"] = dict(profiles)
         if normalized_scales is not None:
             fit_records[-1]["pooled_target_scale_kw"] = normalized_scales
+        if sequence_runtime is not None:
+            fit_records[-1]["sequence_runtime"] = sequence_runtime
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
     if settings.get("fleet_head") == "reconcile":

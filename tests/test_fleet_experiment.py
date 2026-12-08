@@ -1,6 +1,7 @@
 from datetime import date, datetime, time
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -354,3 +355,36 @@ def test_heterogeneous_trees_retain_missing_scada_rows_and_bounds(kind, params):
     assert np.isfinite(prediction).all()
     assert prediction.min() >= 0. and prediction.max() <= 100.
     assert model.downweighted_points_ == 30
+
+
+@pytest.mark.parametrize("kind,params", [
+    ("day_ridge", {"alpha": 100.}),
+    ("day_torch", {"hidden_size": 4, "epochs": 1, "batch_size": 4, "learning_rate": .01, "random_state": 21}),
+])
+def test_day_sequence_skips_incomplete_weather_day_and_never_reads_target_labels(
+    kind, params, synthetic_experiment, monkeypatch, tmp_path,
+):
+    if kind == "day_torch":
+        if os.environ.get("WINDPOWER_TORCH_PYTHON"):
+            params = params | {"device": "cuda"}
+        else:
+            pytest.importorskip("torch")
+    config, path, _ = synthetic_experiment
+    config["model"].update(type=kind, params=params)
+    config["features"]["missing_policy"] = "allow_feature_nan"
+    original_loader = experiment.read_scada_matrix
+    first = _invoke_run(config, path, tmp_path / "before")
+    if kind == "day_torch":
+        manifest = json.loads((tmp_path / "before" / "manifest.json").read_text())
+        assert manifest["environment"]["sequence"]["device"] == params.get("device", "cpu")
+
+    def changed(*args, **kwargs):
+        power, grid = original_loader(*args, **kwargs)
+        power[7 * STEPS_PER_DAY:] += 1e6
+        return power, grid
+
+    monkeypatch.setattr(experiment, "read_scada_matrix", changed)
+    second = _invoke_run(config, path, tmp_path / "after")
+    assert first["prediction_kw"].null_count() == 2 * STEPS_PER_DAY
+    # The first validation day has identical training and 48-hour history inputs.
+    np.testing.assert_array_equal(first["prediction_kw"][:STEPS_PER_DAY], second["prediction_kw"][:STEPS_PER_DAY])

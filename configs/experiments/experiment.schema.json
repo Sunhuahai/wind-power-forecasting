@@ -98,7 +98,7 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
         "reconcile": {

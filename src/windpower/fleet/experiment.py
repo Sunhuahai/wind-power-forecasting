@@ -131,6 +131,8 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         manifest["fleet_prediction_source"] = config["model"]["fleet_head"]
     if config["model"]["type"] == "catboost":
         manifest["environment"]["catboost"] = version("catboost")
+    if config["model"]["type"] == "day_torch":
+        manifest["environment"]["sequence"] = forecast.fits[0]["sequence_runtime"]
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".windpower-exp-", dir=out_dir.parent) as temporary:
         staging = Path(temporary) / "run"

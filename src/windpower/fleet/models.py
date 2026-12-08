@@ -3,9 +3,15 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from itertools import product
+import json
+import os
+from pathlib import Path
+from subprocess import CalledProcessError, run
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from lightgbm import LGBMRegressor, early_stopping
+from scipy.special import ndtr
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
@@ -15,6 +21,7 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.features import POWER_LAG, STEPS_PER_HOUR, curve_inputs, feature_rows
+from windpower.fleet.sequence_network import train_network
 from windpower.models.physics import PhysicsCurve
 
 MODELS = ("weighted_curve", "physics_curve", "lightgbm")
@@ -229,6 +236,75 @@ class WeightedTreeModel(BaseFleetModel):
 
     def predict(self, features):
         return self._postprocess(self.estimator.predict(features))
+
+
+class DaySequenceModel:
+    """Map a full issued day of inputs to a native 144-point power curve."""
+
+    def __init__(self, kind, params, *, capacity_kw, weighted, prediction_bounds=None):
+        self.kind = kind
+        self.params = params
+        self.capacity_kw = capacity_kw
+        self.weighted = weighted
+        self.prediction_bounds = prediction_bounds
+
+    def _inputs(self, features):
+        available = np.isfinite(features)
+        standardized = np.where(available, (features - self.center_) / self.scale_, 0.)
+        design = np.concatenate((standardized, (~available).astype(float)), axis=2)
+        return design.astype(np.float32).reshape(len(features), -1)
+
+    def fit(self, features, power, multiplier):
+        finite = np.isfinite(features)
+        count = np.maximum(finite.sum(axis=(0, 1)), 1)
+        self.center_ = np.where(finite, features, 0.).sum(axis=(0, 1)) / count
+        variance = np.where(finite, (features - self.center_) ** 2, 0.).sum(axis=(0, 1)) / count
+        self.scale_ = np.where(variance > 0, np.sqrt(variance), 1.)
+        x = self._inputs(features)
+        y = power / self.capacity_kw
+        if self.kind == "day_ridge":
+            complete = np.isfinite(y).all(axis=1)
+            if not complete.any():
+                raise ValueError("Day Ridge requires at least one complete training power curve")
+            weights = (np.maximum(y[complete], CAPACITY_FLOOR_FRACTION) ** -2
+                       if self.weighted else np.ones_like(y[complete]))
+            weights = (weights * multiplier[complete]).mean(axis=1)
+            self.estimator = Ridge(alpha=self.params["alpha"]).fit(x[complete], y[complete], sample_weight=weights)
+            self.training_points_ = int(complete.sum()) * STEPS_PER_DAY
+        else:
+            self._fit_network(x, y, multiplier)
+            self.training_points_ = int(np.count_nonzero(np.isfinite(y)))
+        return self
+
+    def _fit_network(self, x, y, multiplier):
+        python = os.environ.get("WINDPOWER_TORCH_PYTHON")
+        if not python:
+            self.layers_, self.runtime_ = train_network(x, y, multiplier, self.params, self.weighted)
+            return
+
+        with TemporaryDirectory(prefix="windpower-sequence-") as temporary:
+            source = Path(temporary) / "training.npz"
+            destination = Path(temporary) / "parameters.npz"
+            config = json.dumps({"params": self.params, "weighted": self.weighted})
+            np.savez(source, x=x, y=y, multiplier=multiplier, config=config)
+            try:
+                run([python, Path(__file__).with_name("sequence_network.py"), source, destination], check=True)
+            except (OSError, CalledProcessError) as exc:
+                raise ValueError(f"Day-sequence training in the configured PyTorch environment failed: {exc}") from exc
+            with np.load(destination, allow_pickle=False) as data:
+                self.layers_ = [data[f"arr_{index}"] for index in range(4)]
+                self.runtime_ = json.loads(data["runtime"].item())
+
+    def predict(self, features):
+        x = self._inputs(features)
+        if self.kind == "day_ridge":
+            result = self.estimator.predict(x) * self.capacity_kw
+        else:
+            weight1, bias1, weight2, bias2 = self.layers_
+            hidden = x @ weight1.T + bias1
+            hidden *= ndtr(hidden)
+            result = (hidden @ weight2.T + bias2).astype(float) * self.capacity_kw
+        return np.clip(result, *self.prediction_bounds) if self.prediction_bounds else result
 
 
 def search_lightgbm(settings, capacity_kw, train, inner, inner_positions, multiplier) -> dict:
