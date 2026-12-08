@@ -2,7 +2,7 @@
 
 F01 单机的构样和指标计算可以独立于数据库与报告运行。数据读取沿用 `features.scada_samples`，纯计算在 `features.scada_matrix` 和 `evaluation.scada_scores`。这一边界由 [隔离导入测试](../../tests/test_f01_boundaries.py) 和 [验证流程测试](../../tests/test_f01_workflow.py) 检查。
 
-原生十分钟网格由 [scada_grid.py](../../src/windpower/data/scada_grid.py) 定义。F01 划分和冻结门禁见 [已注册配置](../../configs/f01_experiment.json)。十机日前研究入口与结果见 [最新周总览](../../周进展/2026-W49（11-30～12-06）/00_本周总览.md)。
+原生十分钟网格由 [scada_grid.py](../../src/windpower/data/scada_grid.py) 定义。F01 划分和冻结门禁见 [已注册配置](../../configs/f01_experiment.json)。十机滚动基线、日前结果和中期回测准备见[当前研究状态](../README.md#当前研究状态)。
 
 ## 重构证据
 

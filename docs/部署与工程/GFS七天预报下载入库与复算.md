@@ -1,6 +1,8 @@
 # GFS 七天预报下载、入库与模型复算
 
-本说明适用于两批 NOAA GFS 场址预报和 W49 逐台模型。下载程序、离线导入程序和模型脚本位于 `源码/`。从 Git 仓库运行时，直接在仓库根目录执行同样的模块命令。
+本说明适用于两批 NOAA GFS 场址预报和 W49 逐台模型。命令以 Git 仓库根目录为工作目录。使用独立交付包时，在解压后的 `源码/` 目录执行，并把输入路径改为随包的数据路径。
+
+2026-12-08 核对了开发库和本地导出。GFS 12Z 与 18Z 各覆盖 1,044 个起始目标日，分别有 123,192 和 127,368 行。两批的 80 米风分量和地面阵风三列均已补齐。七天数据可用于后续中期功率回测。[当前研究状态](../README.md#当前研究状态)
 
 ## 1. 数据时间口径
 
@@ -31,7 +33,6 @@
 需要 Python 3.13、`uv` 和本机 PostgreSQL。使用包内 Docker Compose 时，执行下列命令。已有可用的项目开发库时，从下一节开始即可。
 
 ```bash
-cd 源码
 cp -n .env.example .env
 uv sync --locked --extra dev
 uv run windpower db-start
@@ -40,17 +41,20 @@ uv run windpower db-init
 
 默认开发库为 `127.0.0.1:55432/windpower`。先复制 `.env.example`，本机密码通过 `.env` 配置。七天表名为 `research_nwp.fleet_gfs_7d`，以快照、网格、起报时刻和预报时效为键。模型的日前输入来自 `research_nwp.fleet_gfs_d1`，复算时从原登记输入恢复该表。
 
-## 4. 离线导入随包 CSV
+## 4. 离线导入 CSV
 
-解压后，从 `源码/` 目录执行。离线导入会校验字段名、表约束、重复键及逐字段数据库回读。相同 CSV 可再次导入。
+本机现用 CSV 在 `artifacts/.gfs-wind-extension/exports/`。使用独立交付包时，从 `源码/` 执行，把 `gfs_csv_dir` 设为 `../数据/GFS`。离线导入会校验字段名、表约束、重复键及逐字段数据库回读。相同 CSV 可再次导入。
 
 ```bash
+gfs_csv_dir=artifacts/.gfs-wind-extension/exports
 uv run python -m scripts.fleet_gfs_seven_days import \
-  ../数据/GFS/gfs_12z_7d.csv ../数据/GFS/gfs_18z_7d.csv
+  "$gfs_csv_dir/gfs_12z_7d.csv" "$gfs_csv_dir/gfs_18z_7d.csv"
 
 uv run python -m scripts.fleet_gfs_seven_days import --day-ahead \
-  ../数据/GFS/gfs_18z_w49_model_input.csv
+  "$gfs_csv_dir/gfs_18z_w49_model_input.csv"
 ```
+
+2026-12-08 清理时，旧 `artifacts/.gfs-seven-days/exports/`、根目录 `gfs.zip` 和汇报构建目录已移到本机的 `../wind-power-forecasting-local-archive/2026-12-08-cleanup/`，按原相对路径保留。已核对两批新旧导出的共有字段逐行一致，W49 模型输入的 SHA-256 一致。旧目录内的复算结果、网格文件和下载日志仍在项目内。
 
 查询指定起报批次的七天数据时，可以先按 `target_day` 和 `cycle` 筛选，结果仍保留实际起报时刻和原生时效。
 
@@ -67,29 +71,33 @@ ORDER BY cycle, lead_hour;
 
 下载程序调用 dynamical.org 的固定快照接口，校验源产品版本、网格、起报、原生预报时效和单位，再查询 NOAA 原始 GRIB 对象的归档记录。一个批次成功写入并回读后才提交事务。中断时用原命令继续，完整批次会被跳过。扩展到其他日期时，先核对固定快照中是否包含所需起报。
 
+本机网格文件位于 `artifacts/.gfs-seven-days/场址网格.json`。独立交付包的对应路径为 `../数据/GFS/场址网格.json`。
+
 ```bash
+gfs_grid_file=artifacts/.gfs-seven-days/场址网格.json
+
 # 小样本核对，同一天的 12Z 和 18Z
 uv run python -m scripts.fleet_gfs_seven_days download \
-  --grid-file ../数据/GFS/场址网格.json \
+  --grid-file "$gfs_grid_file" \
   --start 2025-10-21 --end-exclusive 2025-10-22 --workers 2
 
 # 从已登记的首个目标日下载到末日，结束日期不含在范围内
 uv run python -m scripts.fleet_gfs_seven_days download \
-  --grid-file ../数据/GFS/场址网格.json \
+  --grid-file "$gfs_grid_file" \
   --start 2023-12-11 --end-exclusive 2026-10-20
 
 # 补取 80 米风，使用与原预报相同的固定快照、网格和时间轴
 uv run --with icechunk==2.4.1 --with zarr==3.4.2 python \
   -m scripts.fleet_gfs_seven_days download-wind --field 80m --direct-archive \
-  --grid-file ../数据/GFS/场址网格.json
+  --grid-file "$gfs_grid_file"
 
 # 从同一批 NOAA GRIB 读取地面阵风
 uv run --with eccodes==2.50.1 python -m scripts.fleet_gfs_seven_days download-wind \
-  --field gust --grid-file ../数据/GFS/场址网格.json
+  --field gust --grid-file "$gfs_grid_file"
 
 # 从数据库导出 13 个变量的七天 CSV
 uv run python -m scripts.fleet_gfs_seven_days export \
-  --grid-file ../数据/GFS/场址网格.json \
+  --grid-file "$gfs_grid_file" \
   --start 2023-12-11 --end-exclusive 2026-10-20 --output ./exports
 ```
 
@@ -102,17 +110,17 @@ uv run python -m scripts.fleet_gfs_seven_days export \
 ```bash
 uv run --with icechunk==2.4.1 --with zarr==3.4.2 python \
   -m scripts.fleet_gfs_seven_days download --direct-archive \
-  --grid-file ../数据/GFS/场址网格.json \
+  --grid-file "$gfs_grid_file" \
   --start 2023-12-11 --end-exclusive 2026-10-20
 ```
 
 ## 6. 源码入口和结果复算
 
-复算需准备已有的十台风机原始交付 `.tar`。该档案的 SHA-256 为 `8cd0b6f5736aefddf9b9fb5a275bba61f32c922cb9075a1dcc78c2badcd2e2`。从 `源码/` 执行，先完成第 4 节的 W49 输入导入。
+复算需准备已有的十台风机原始交付 `.tar`。该档案的 SHA-256 为 `8cd0b6f5736aefddf9b9fb5a275bba61f32c922cb9075a1dcc78c2badcd2e2`。先完成第 4 节的 W49 输入导入。独立交付包用户把下列 `turbine_archive` 改为私有原始档案的实际路径。
 
 ```bash
-archive='/实际路径/10台风机SCADA10分钟精度等文件.tar'
-uv run python -m scripts.import_fleet_scada "$archive"
+turbine_archive='data/raw/10台风机SCADA10分钟精度等文件.tar'
+uv run python -m scripts.import_fleet_scada "$turbine_archive"
 
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python \
   -m scripts.run_fleet_d1_gfs_turbines > 三模型结果.json
@@ -124,4 +132,4 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python \
   -m scripts.run_fleet_d1_gfs_turbines --target-day 2025-10-21 --model lightgbm > F01样例日十机预测.csv
 ```
 
-三模型命令比较加权功率曲线、物理曲线和 LightGBM。历史窗口命令比较只用单点历史功率，以及添加原始 2、5、10 天历史的 LightGBM。可用 `--workers` 和 `--threads` 控制后者的并发。样例日预测导出包含十台风机，按 `turbine=F01` 筛选即可。原结果采用 GFS 18Z 在目标日当天的风速和风向。新增的温湿压及后续预报时效作为新增数据列保存，原结果按登记配置复算。算法参数、时间边界和字段映射见 `configs/fleet_d1_gfs_turbines.json`、`configs/fleet_d1_gfs_history_windows.json` 和 W49 详报。
+三模型命令比较加权功率曲线、物理曲线和 LightGBM。历史窗口命令比较只用单点历史功率，以及添加原始 2、5、10 天历史的 LightGBM。可用 `--workers` 和 `--threads` 控制后者的并发。样例日预测导出包含十台风机，按 `turbine=F01` 筛选即可。W49 按原登记的 GFS 18Z 日前风速和风向复算。温湿压、80 米风、地面阵风和 D+2 至 D+7 的预报点保存在七天数据表，可用于后续实验。算法参数、时间边界和字段映射见 `configs/fleet_d1_gfs_turbines.json`、`configs/fleet_d1_gfs_history_windows.json` 和 W49 详报。
