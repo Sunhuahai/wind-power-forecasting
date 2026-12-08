@@ -335,3 +335,22 @@ def test_fleet_residual_folds_exclude_outer_validation_and_keep_temporal_gap(syn
         ["2025-01-05", "2025-01-06", "2025-01-07"],
     ]
     assert fitted["training_points"] == 2 * STEPS_PER_DAY
+
+
+@pytest.mark.parametrize("kind,params", [
+    ("catboost", {"iterations": 4, "depth": 3, "verbose": False}),
+    ("hist_gradient_boosting", {"max_iter": 4, "min_samples_leaf": 4}),
+])
+def test_heterogeneous_trees_retain_missing_scada_rows_and_bounds(kind, params):
+    if kind == "catboost":
+        pytest.importorskip("catboost")
+    settings = json.loads(BASELINE.read_text())["model"]
+    settings.update(type=kind, params=params, clip_to_training_capacity=True,
+                    training_cleaning={"minimum_wind_ms": 8, "maximum_power_fraction": .02, "weight_factor": .25})
+    features = np.column_stack((np.arange(180) % 12, np.where(np.arange(180) % 3, 400., np.nan)))
+    power = np.where(np.arange(180) % 2, 100., 0.)
+    model = _fit_model(settings, 100., (features, power), None)
+    prediction = model.predict(features)
+    assert np.isfinite(prediction).all()
+    assert prediction.min() >= 0. and prediction.max() <= 100.
+    assert model.downweighted_points_ == 30

@@ -101,16 +101,17 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
 
     model = document["model"]
     model_type = model["type"]
+    tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}
     if model.get("fleet_head") == "reconcile" and not (model.get("reconcile") and GFS_WIND_VARIABLES[0] in variables):
         raise ValueError("Fleet reconciliation requires OOF settings and the configured GFS wind speed")
-    if model["scope"] == "pooled_normalized" and model_type != "lightgbm":
-        raise ValueError("Normalized pooled fitting requires LightGBM")
-    if features["missing_policy"] == "allow_feature_nan" and model_type != "lightgbm":
-        raise ValueError("allow_feature_nan requires a LightGBM model")
+    if model["scope"] == "pooled_normalized" and model_type not in tree_types:
+        raise ValueError("Normalized pooled fitting requires a tree model")
+    if features["missing_policy"] == "allow_feature_nan" and model_type not in tree_types:
+        raise ValueError("allow_feature_nan requires a missing-aware model")
     if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:
         raise ValueError("Curve models require wind_speed in the first feature column")
-    if model.get("training_cleaning") and (model_type != "lightgbm" or not groups["wind_speed"]):
-        raise ValueError("Training cleaning requires LightGBM and wind_speed")
+    if model.get("training_cleaning") and (model_type not in tree_types or not groups["wind_speed"]):
+        raise ValueError("Training cleaning requires a weighted tree model and wind_speed")
     if model_type == "physics_curve" and model["weight_mode"] != "uniform":
         raise ValueError("The physics curve supports uniform weights")
     if early := model.get("early_stopping"):

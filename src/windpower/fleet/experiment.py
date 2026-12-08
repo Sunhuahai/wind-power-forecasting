@@ -129,6 +129,8 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         manifest["online_state_sha256"] = hashlib.sha256(np.asarray(online, dtype="<f8", order="C").tobytes()).hexdigest()
     if fleet_frames:
         manifest["fleet_prediction_source"] = config["model"]["fleet_head"]
+    if config["model"]["type"] == "catboost":
+        manifest["environment"]["catboost"] = version("catboost")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".windpower-exp-", dir=out_dir.parent) as temporary:
         staging = Path(temporary) / "run"

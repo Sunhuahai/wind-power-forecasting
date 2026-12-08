@@ -6,6 +6,7 @@ from itertools import product
 
 import numpy as np
 from lightgbm import LGBMRegressor, early_stopping
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import SplineTransformer, StandardScaler
@@ -202,6 +203,32 @@ class FleetResidualModel:
         if usable.any():
             forecast[usable] += self.regressor.predict(design[usable])
         return forecast
+
+
+class WeightedTreeModel(BaseFleetModel):
+    """Apply the fleet training weights to an alternative missing-aware tree estimator."""
+
+    def __init__(self, kind, settings, *, capacity_kw, weighted, prediction_bounds=None):
+        super().__init__(prediction_bounds=prediction_bounds)
+        self.capacity_kw = capacity_kw
+        self.weighted = weighted
+        if kind == "catboost":
+            from catboost import CatBoostRegressor
+
+            self.estimator = CatBoostRegressor(**(settings | {"allow_writing_files": False, "thread_count": 1}))
+        else:
+            self.estimator = HistGradientBoostingRegressor(**(settings | {"early_stopping": False}))
+
+    def fit(self, features, power, *, training_multiplier=None):
+        weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+        if training_multiplier is not None:
+            weights = training_multiplier if weights is None else weights * training_multiplier
+            weights = weights / weights.mean()
+        self.estimator.fit(features, power, sample_weight=weights)
+        return self
+
+    def predict(self, features):
+        return self._postprocess(self.estimator.predict(features))
 
 
 def search_lightgbm(settings, capacity_kw, train, inner, inner_positions, multiplier) -> dict:

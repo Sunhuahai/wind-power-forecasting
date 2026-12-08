@@ -14,7 +14,7 @@ from windpower.fleet.features import (
     design, feature_rows, scada_state_features,
 )
 from windpower.fleet.models import (
-    FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, search_lightgbm,
+    FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, WeightedTreeModel, search_lightgbm,
     suspect_operation_weights,
 )
 
@@ -151,6 +151,8 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
     bounds = (bounds.get("min"), bounds.get("max")) if bounds else None
     if settings.get("clip_to_training_capacity"):
         bounds = (0., capacity_kw)
+    cleaning = settings.get("training_cleaning")
+    multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity_kw, cleaning) if cleaning else None
     if settings["type"] == "lightgbm":
         early = settings.get("early_stopping")
         weights = {}
@@ -160,10 +162,13 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
             early = None
         model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,
                                   early_stopping_rounds=early["rounds"] if early else None, **weights)
-        cleaning = settings.get("training_cleaning")
-        multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity_kw, cleaning) if cleaning else None
         model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
         return model.fit(*train, validation=inner, training_multiplier=multiplier)
+    if settings["type"] in {"catboost", "hist_gradient_boosting"}:
+        model = WeightedTreeModel(settings["type"], params, capacity_kw=capacity_kw, weighted=weighted,
+                                  prediction_bounds=bounds)
+        model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
+        return model.fit(*train, training_multiplier=multiplier)
     if settings["type"] == "weighted_curve":
         model = WeightedCurveModel(params, exponent=2 if weighted else 0, prediction_bounds=bounds)
         return model.fit(*train, capacity_kw=capacity_kw)
