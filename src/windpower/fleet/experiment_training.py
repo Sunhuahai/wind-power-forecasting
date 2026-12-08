@@ -169,19 +169,39 @@ def _fit_turbine_window(settings, panel, window, profile):
     return _fit_model(settings, capacity, train, inner, profile=profile), len(train[1]), profile
 
 
-def _predict_panel(model, panel: FeaturePanel, period: slice, identity, output: np.ndarray) -> None:
+def _predict_panel(model, panel: FeaturePanel, period: slice, identity, output: np.ndarray, *,
+                   scale_kw=1., bounds_kw=None) -> None:
     eligible = period.start + np.flatnonzero(panel.eligible[period])
     # Bound the temporary raw history matrix even for long prediction periods.
     batch_size = 7 * STEPS_PER_DAY
     for offset in range(0, len(eligible), batch_size):
         positions = eligible[offset:offset + batch_size]
-        output[positions] = model.predict(panel.at(positions, identity))
+        values = model.predict(panel.at(positions, identity)) * scale_kw
+        output[positions] = np.clip(values, *bounds_kw) if bounds_kw else values
 
 
-def _pooled_examples(panels: list[FeaturePanel], identity: np.ndarray, period: slice) -> tuple:
+def _pooled_examples(panels: list[FeaturePanel], identity: np.ndarray, period: slice, scales) -> tuple:
     features, labels = zip(*(panel.labeled(period, turbine_id)
                              for panel, turbine_id in zip(panels, identity, strict=True)), strict=True)
-    return np.concatenate(features), np.concatenate(labels)
+    return np.concatenate(features), np.concatenate([y / scale for y, scale in zip(labels, scales, strict=True)])
+
+
+def _predict_pooled(settings, panels, power, window, forecasts, *, normalize: bool):
+    scales = ([training_capacity_kw(panel.power[window.training]) for panel in panels]
+              if normalize else [1.] * len(panels))
+    capacity = 1. if normalize else training_capacity_kw(power[window.training])
+    identity = np.eye(len(panels))
+    train = _pooled_examples(panels, identity, window.training, scales)
+    inner = _pooled_examples(panels, identity, window.inner_validation, scales) if window.inner_validation else None
+    model_settings = settings
+    fixed_bounds = settings.get("prediction_bounds_kw")
+    if normalize and fixed_bounds:
+        model_settings = {key: value for key, value in settings.items() if key != "prediction_bounds_kw"}
+    model = _fit_model(model_settings, capacity, train, inner)
+    for panel, turbine_id, output, scale in zip(panels, identity, forecasts.T, scales, strict=True):
+        bounds = (fixed_bounds.get("min"), fixed_bounds.get("max")) if normalize and fixed_bounds else None
+        _predict_panel(model, panel, window.prediction, turbine_id, output, scale_kw=scale, bounds_kw=bounds)
+    return model, len(train[1]), scales
 
 
 def fit_day_ahead(
@@ -200,15 +220,14 @@ def fit_day_ahead(
     for window in schedule:
         sizes = {}
         downweighted = {}
-        if settings["scope"] == "pooled":
-            identity = np.eye(len(turbines))
-            train = _pooled_examples(panels, identity, window.training)
-            inner = _pooled_examples(panels, identity, window.inner_validation) if window.inner_validation else None
-            model = _fit_model(settings, training_capacity_kw(power[window.training]), train, inner)
-            sizes["pooled"] = len(train[1])
+        normalized_scales = None
+        if settings["scope"] in {"pooled", "pooled_normalized"}:
+            normalized = settings["scope"] == "pooled_normalized"
+            model, sizes["pooled"], scales = _predict_pooled(settings, panels, power, window, forecasts,
+                                                            normalize=normalized)
             downweighted["pooled"] = model.downweighted_points_ if settings.get("training_cleaning") else 0
-            for panel, turbine_id, output in zip(panels, identity, forecasts.T, strict=True):
-                _predict_panel(model, panel, window.prediction, turbine_id, output)
+            if normalized:
+                normalized_scales = dict(zip(turbines, scales, strict=True))
         else:
             for turbine, panel, output in zip(turbines, panels, forecasts.T, strict=True):
                 try:
@@ -227,6 +246,8 @@ def fit_day_ahead(
                                                     + timedelta(days=fit_end // STEPS_PER_DAY)).isoformat()})
         if profiles:
             fit_records[-1]["weight_search_profiles"] = dict(profiles)
+        if normalized_scales is not None:
+            fit_records[-1]["pooled_target_scale_kw"] = normalized_scales
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
     return forecasts, fit_records

@@ -101,6 +101,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
 
     model = document["model"]
     model_type = model["type"]
+    if model["scope"] == "pooled_normalized" and model_type != "lightgbm":
+        raise ValueError("Normalized pooled fitting requires LightGBM")
     if features["missing_policy"] == "allow_feature_nan" and model_type != "lightgbm":
         raise ValueError("allow_feature_nan requires a LightGBM model")
     if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:

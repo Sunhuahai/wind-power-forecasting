@@ -275,3 +275,31 @@ def test_weight_search_uses_initial_inner_fold_and_refits_all_past_labels(synthe
     assert second["training_points"]["F01"] == 6 * STEPS_PER_DAY
     assert first["weight_search_profiles"] == second["weight_search_profiles"]
     assert first["weight_search_profiles"]["F01"]["n_estimators"] >= 1
+
+
+def test_normalized_pool_uses_training_max_and_restores_each_turbine_units(synthetic_experiment, monkeypatch, tmp_path):
+    from windpower.fleet import experiment_training
+
+    config, path, _ = synthetic_experiment
+    config["model"]["scope"] = "pooled_normalized"
+    seen = {}
+
+    class Constant:
+        def predict(self, x):
+            np.testing.assert_array_equal(x[:, -2:].sum(axis=1), 1.)
+            return np.full(len(x), .5)
+
+    def fit(settings, capacity, train, inner):
+        seen.update(capacity=capacity, labels=train[1], x=train[0])
+        return Constant()
+
+    monkeypatch.setattr(experiment_training, "_fit_model", fit)
+    output = tmp_path / "pooled_normalized"
+    frame = _invoke_run(config, path, output)
+    manifest = json.loads((output / "manifest.json").read_text())
+    scales = manifest["fits"][0]["pooled_target_scale_kw"]
+    assert scales["F01"] <= 550 and scales["F02"] <= 650
+    assert seen["capacity"] == 1 and seen["labels"].max() <= 1
+    for turbine, capacity in scales.items():
+        values = frame.filter(pl.col("turbine") == turbine)["prediction_kw"].drop_nulls()
+        np.testing.assert_array_equal(values, .5 * capacity)

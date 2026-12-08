@@ -99,7 +99,7 @@
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
         "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve"]},
-        "scope": {"enum": ["per_turbine", "pooled"]},
+        "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
         "params": {"type": "object"},
         "weight_mode": {"enum": ["guangxi_inverse_denominator_squared", "uniform"]},
         "early_stopping": {
