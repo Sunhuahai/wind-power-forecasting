@@ -55,7 +55,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         raise ValueError(f"Task {task} is reserved by the schema; its data, fit and score handlers are pending")
     mode = config["retrain_mode"]
     if mode not in RETRAIN_SCHEDULES:
-        raise ValueError(f"Retrain mode {mode} is reserved by the schema; the scheduler currently supports static")
+        raise ValueError(f"Retrain mode {mode} is reserved by the schema; the scheduler supports static and expanding")
     out_dir = out_dir if out_dir is not None else Path("runs") / config["experiment_id"]
     _available_output(out_dir)
     commit = source_commit()

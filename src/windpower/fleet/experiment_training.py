@@ -27,16 +27,35 @@ def _static_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindo
     fit_end = (windows.train_end_exclusive - windows.train_start).days * STEPS_PER_DAY
     prediction = slice((windows.validation_start - windows.train_start).days * STEPS_PER_DAY,
                        (read_end - windows.train_start).days * STEPS_PER_DAY)
+    return (_fit_window(config, fit_end, prediction),)
+
+
+def _fit_window(config: ExperimentConfig, fit_end: int, prediction: slice) -> FitWindow:
     early = config.document["model"].get("early_stopping")
     if early is None:
-        return (FitWindow(slice(0, fit_end), None, prediction),)
+        return FitWindow(slice(0, fit_end), None, prediction)
     inner_start = fit_end - early["inner_validation_days"] * STEPS_PER_DAY
-    train_stop = inner_start - windows.gap_days * STEPS_PER_DAY
-    return (FitWindow(slice(0, train_stop), slice(inner_start, fit_end), prediction),)
+    train_stop = inner_start - config.windows.gap_days * STEPS_PER_DAY
+    return FitWindow(slice(0, train_stop), slice(inner_start, fit_end), prediction)
+
+
+def _expanding_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWindow, ...]:
+    windows = config.windows
+    step = config.document["retrain_schedule"]["step_days"] * STEPS_PER_DAY
+    gap = windows.gap_days * STEPS_PER_DAY
+    first, stop, original_train_stop, test_start = (
+        (day - windows.train_start).days * STEPS_PER_DAY
+        for day in (windows.validation_start, read_end, windows.train_end_exclusive, windows.test_start)
+    )
+    return tuple(
+        _fit_window(config, min(original_train_stop if left == first else left - gap, test_start),
+                    slice(left, min(left + step, stop)))
+        for left in range(first, stop, step)
+    )
 
 
 # Each schedule yields chronological fit/forecast slices on the master target grid.
-RETRAIN_SCHEDULES = {"static": _static_schedule}
+RETRAIN_SCHEDULES = {"static": _static_schedule, "expanding": _expanding_schedule}
 
 
 @dataclass(frozen=True)

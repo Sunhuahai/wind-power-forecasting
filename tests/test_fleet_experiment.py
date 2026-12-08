@@ -14,7 +14,7 @@ from windpower.fleet import experiment
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.experiment_comparison import compare_experiments
 from windpower.fleet.experiment_config import parse_experiment_config
-from windpower.fleet.experiment_training import _day_ahead_panel, _fit_model
+from windpower.fleet.experiment_training import _day_ahead_panel, _expanding_schedule, _fit_model
 
 BASELINE = Path("configs/experiments/d1_gfs18z_lgbm_baseline.json")
 START = date(2025, 1, 1)
@@ -221,5 +221,20 @@ def test_config_rejects_future_history_and_reserved_schedule(synthetic_experimen
     config.update(retrain_mode="rolling", retrain_schedule={"step_days": 7, "lookback_days": 30})
     config_path.write_text(json.dumps(config))
     result = CliRunner().invoke(app, ["run-exp", str(config_path), "--out-dir", str(tmp_path / "reserved")])
-    assert result.exit_code == 1 and "scheduler currently supports static" in result.output
+    assert result.exit_code == 1 and "scheduler supports static and expanding" in result.output
     assert not calls
+
+
+def test_expanding_refit_gaps_and_test_labels(synthetic_experiment):
+    config, _, _ = synthetic_experiment
+    config.update(retrain_mode="expanding", retrain_schedule={"step_days": 2})
+    parsed = parse_experiment_config(json.dumps(config).encode())
+    step = STEPS_PER_DAY
+    windows = _expanding_schedule(parsed, VALIDATION_END)
+    assert [(w.training, w.prediction) for w in windows] == [
+        (slice(0, 6 * step), slice(7 * step, 9 * step)),
+        (slice(0, 8 * step), slice(9 * step, 10 * step)),
+    ]
+    future = _expanding_schedule(parsed, date(2025, 2, 1))
+    assert all(w.training.stop <= w.prediction.start - step for w in future)
+    assert max(w.training.stop for w in future) == 11 * step
