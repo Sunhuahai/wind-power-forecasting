@@ -321,3 +321,17 @@ def test_direct_fleet_forecast_is_scored_without_overwriting_turbine_panel(synth
     fleet = comparison["periods"]["validation"]["fleet_sum"]
     assert fleet["candidate"]["mean_daily_accuracy"] == scored["mean_daily_accuracy"]
     assert fleet["candidate"]["mean_daily_accuracy"] != fleet["baseline"]["mean_daily_accuracy"]
+
+
+def test_fleet_residual_folds_exclude_outer_validation_and_keep_temporal_gap(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    config["model"].update(fleet_head="reconcile", reconcile={"block_days": 1, "folds": 2, "ridge_alpha": 10.})
+    output = tmp_path / "reconcile"
+    _invoke_run(config, path, output)
+    manifest = json.loads((output / "manifest.json").read_text())
+    fitted = manifest["fits"][0]["fleet_calibration"]
+    assert fitted["oof_dates"] == [
+        ["2025-01-04", "2025-01-05", "2025-01-06"],
+        ["2025-01-05", "2025-01-06", "2025-01-07"],
+    ]
+    assert fitted["training_points"] == 2 * STEPS_PER_DAY

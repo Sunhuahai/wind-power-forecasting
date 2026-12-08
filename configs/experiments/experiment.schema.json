@@ -100,7 +100,17 @@
       "properties": {
         "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized"]},
-        "fleet_head": {"enum": ["direct"]},
+        "fleet_head": {"enum": ["direct", "reconcile"]},
+        "reconcile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["block_days", "folds", "ridge_alpha"],
+          "properties": {
+            "block_days": {"type": "integer", "minimum": 1},
+            "folds": {"type": "integer", "minimum": 2},
+            "ridge_alpha": {"type": "number", "exclusiveMinimum": 0}
+          }
+        },
         "params": {"type": "object"},
         "weight_mode": {"enum": ["guangxi_inverse_denominator_squared", "uniform"]},
         "early_stopping": {

@@ -91,9 +91,14 @@ def daily_weather_context(speed, direction, u80, v80, gust) -> np.ndarray:
         future = (days[:, right] - days) / np.maximum(right - hours, 1)
         turn = (angles[:, right] - angles[:, left] + 180) % 360 - 180
         columns.extend((past.ravel(), future.ravel(), turn.ravel()))
-    stats = (days.mean(axis=1), days.max(axis=1), days.std(axis=1), *np.quantile(days, [.25, .5, .75], axis=1))
-    columns.extend(np.repeat(value, 24) for value in stats)
+    columns.extend(np.repeat(value, 24) for value in daily_wind_modes(speed).T)
     return np.repeat(np.column_stack(columns), STEPS_PER_HOUR, axis=0)
+
+
+def daily_wind_modes(hourly_speed) -> np.ndarray:
+    days = hourly_speed.reshape(-1, 24)
+    return np.column_stack((days.mean(axis=1), days.max(axis=1), days.std(axis=1),
+                            *np.quantile(days, [.25, .5, .75], axis=1)))
 
 
 def scada_state_features(power, online, hourly_speed, *, issue_days_before=1) -> np.ndarray:

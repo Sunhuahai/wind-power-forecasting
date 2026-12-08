@@ -101,6 +101,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
 
     model = document["model"]
     model_type = model["type"]
+    if model.get("fleet_head") == "reconcile" and not (model.get("reconcile") and GFS_WIND_VARIABLES[0] in variables):
+        raise ValueError("Fleet reconciliation requires OOF settings and the configured GFS wind speed")
     if model["scope"] == "pooled_normalized" and model_type != "lightgbm":
         raise ValueError("Normalized pooled fitting requires LightGBM")
     if features["missing_policy"] == "allow_feature_nan" and model_type != "lightgbm":

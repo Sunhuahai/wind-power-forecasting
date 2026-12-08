@@ -178,6 +178,32 @@ class LightGBMFleetModel(BaseFleetModel):
         return self._postprocess(self.booster_.predict(features, num_threads=self.prediction_threads))
 
 
+class FleetResidualModel:
+    """A regularized correction fitted only to out-of-fold fleet residuals."""
+
+    def __init__(self, alpha: float, capacity_kw: float):
+        self.capacity_kw = capacity_kw
+        self.regressor = make_pipeline(StandardScaler(), Ridge(alpha=alpha))
+
+    def fit(self, design, target):
+        eligible = feature_rows(design) & np.isfinite(target)
+        if not eligible.any():
+            raise ValueError("No complete weather and out-of-fold fleet residual pairs")
+        rows, labels = design[eligible], target[eligible]
+        self.training_points_ = len(labels)
+        self.regressor.fit(rows, labels - rows[:, 0],
+                           ridge__sample_weight=inverse_denominator_weights(labels, self.capacity_kw))
+        return self
+
+    def predict(self, design):
+        # Keep the original prediction when an incomplete weather day has no correction.
+        forecast = design[:, 0].copy()
+        usable = feature_rows(design)
+        if usable.any():
+            forecast[usable] += self.regressor.predict(design[usable])
+        return forecast
+
+
 def search_lightgbm(settings, capacity_kw, train, inner, inner_positions, multiplier) -> dict:
     """Select one loss/weight profile on a chronological training-only holdout."""
     search = settings["weight_search"]

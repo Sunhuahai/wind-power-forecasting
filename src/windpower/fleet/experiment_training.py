@@ -1,7 +1,7 @@
 """Issue-safe D+1 designs and chronological experiment fit schedules."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, time, timedelta
 
 import numpy as np
@@ -10,11 +10,12 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet.data import GFS_D1_EXTRA_FIELDS, GFS_WIND_VARIABLES, training_capacity_kw
 from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
-    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, design, feature_rows,
-    scada_state_features,
+    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, daily_wind_modes,
+    design, feature_rows, scada_state_features,
 )
 from windpower.fleet.models import (
-    LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, search_lightgbm, suspect_operation_weights,
+    FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, search_lightgbm,
+    suspect_operation_weights,
 )
 
 
@@ -66,6 +67,20 @@ def _expanding_schedule(config: ExperimentConfig, read_end: date) -> tuple[FitWi
 
 # Each schedule yields chronological fit/forecast slices on the master target grid.
 RETRAIN_SCHEDULES = {"static": _static_schedule, "expanding": _expanding_schedule}
+
+
+def training_oof_schedule(config: ExperimentConfig, block_days: int, folds: int) -> tuple[FitWindow, ...]:
+    windows = config.windows
+    stop = (windows.train_end_exclusive - windows.train_start).days * STEPS_PER_DAY
+    gap = windows.gap_days * STEPS_PER_DAY
+    step = block_days * STEPS_PER_DAY
+    if stop <= folds * step + gap:
+        raise ValueError("Not enough initial training data for the requested chronological OOF blocks")
+    result = tuple(_fit_window(config, left - gap, slice(left, left + step))
+                   for left in range(stop - folds * step, stop, step))
+    if any(window.training.stop <= window.training.start for window in result):
+        raise ValueError("Early stopping leaves no training data in the first OOF fold")
+    return result
 
 
 @dataclass(frozen=True)
@@ -270,4 +285,30 @@ def fit_day_ahead(
             fit_records[-1]["pooled_target_scale_kw"] = normalized_scales
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
+    if settings.get("fleet_head") == "reconcile":
+        fleet, calibration = _reconcile_fleet(config, power, weather, forecasts, online)
+        fit_records[0]["fleet_calibration"] = calibration
     return DayAheadForecast(forecasts, fleet, fit_records)
+
+
+def _reconcile_fleet(config, power, weather, forecast, online):
+    document = config.document
+    model = {key: value for key, value in document["model"].items() if key not in {"fleet_head", "reconcile"}}
+    base = replace(config, document=document | {"model": model})
+    settings = document["model"]["reconcile"]
+    folds = training_oof_schedule(base, settings["block_days"], settings["folds"])
+    oof = fit_day_ahead(base, power, weather, folds, online=online).turbines_kw
+    speed_column = document["data"]["gfs"]["variables"].index(GFS_WIND_VARIABLES[0])
+    context = np.repeat(daily_wind_modes(weather[:, speed_column]), STEPS_PER_DAY, axis=0)
+    actual = power.sum(axis=1)
+    training = slice(folds[0].prediction.start, folds[-1].prediction.stop)
+    capacity = training_capacity_kw(actual[:training.stop])
+    calibrator = FleetResidualModel(settings["ridge_alpha"], capacity)
+    calibrator.fit(np.column_stack((oof[training].sum(axis=1), context[training])), actual[training])
+    corrected = calibrator.predict(np.column_stack((forecast.sum(axis=1), context)))
+    origin = config.windows.train_start
+    return corrected, {
+        "training_points": calibrator.training_points_,
+        "oof_dates": [[(origin + timedelta(days=position // STEPS_PER_DAY)).isoformat()
+                       for position in (fold.training.stop, fold.prediction.start, fold.prediction.stop)] for fold in folds],
+    }
