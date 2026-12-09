@@ -27,6 +27,7 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
     from torch import nn
 
     width = settings["d_model"]
+    quantiles = len(settings.get("quantiles", ()))
 
     class DayTransformer(nn.Module):
         def __init__(self):
@@ -38,7 +39,7 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
             self.norm = nn.LayerNorm(width)
             self.turbine = nn.Embedding(turbines, width)
             self.history = nn.Linear(12, width)
-            self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6))
+            self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6 * max(quantiles, 1)))
             if memory_width:
                 self.memory = nn.Linear(memory_width, width)
                 self.memory_position = nn.Parameter(torch.empty(settings["memory_hours"], width))
@@ -63,8 +64,11 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
                 tokens = tokens + torch.where(unavailable[:, None, None], 0., context)
             target_hours = self.norm(tokens[:, 6:30])[:, :, None, :]
             joint = target_hours + self.turbine.weight + self.history(history)
-            normalized = self.head(joint).sigmoid().transpose(1, 2).flatten(2)
-            return normalized * capacity[None, :, None]
+            normalized = self.head(joint).sigmoid()
+            if quantiles:
+                samples = normalized.unflatten(-1, (6, quantiles)).transpose(1, 2).flatten(2, 3)
+                return samples.sort(dim=-1).values * capacity[None, :, None, None]
+            return normalized.transpose(1, 2).flatten(2) * capacity[None, :, None]
 
     return DayTransformer()
 
@@ -91,6 +95,26 @@ def multitask_loss(predicted, observed, capacity, fleet_capacity, turbine_weight
     return fleet + beta * turbine + gamma * valid_mean(normalized, known)
 
 
+def quantile_pinball(predicted, observed, capacity, weights, levels):
+    """Masked pinball risk averaged over turbine, valid time and quantile."""
+    import torch
+
+    known = torch.isfinite(observed)
+    actual = torch.where(known, observed, 0.)
+    residual = (actual[..., None] - predicted) / capacity[:, None, None]
+    penalty = torch.maximum(levels * residual, (levels - 1.) * residual).mean(dim=-1)
+    return (torch.where(known, penalty, 0.) * weights).sum() / known.sum().clamp_min(1)
+
+
+def gx_bayes_terms(samples, capacity):
+    """Numerator and normalizer for squared GX risk under equally weighted quantiles."""
+    import torch
+
+    scale = capacity[:, None, None]
+    precision = torch.maximum(samples / scale, torch.as_tensor(.2, device=samples.device)).reciprocal().square()
+    return (samples * precision).sum(dim=-1), precision.sum(dim=-1)
+
+
 def train_transformer(arrays, settings):
     started = perf_counter()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -101,6 +125,7 @@ def train_transformer(arrays, settings):
     torch.set_num_threads(1)
     tensors = {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
     use_memory = "predict_memory" in tensors
+    levels = torch.tensor(settings["quantiles"], device=device) if "quantiles" in settings else None
 
     def estimate(network, split, capacity, indices=slice(None)):
         inputs = tuple(tensors[f"{split}_{name}"][indices] for name in ("weather", "padding", "history"))
@@ -108,6 +133,8 @@ def train_transformer(arrays, settings):
         return network(*inputs, capacity, **memory)
 
     def loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight):
+        if levels is not None:
+            return quantile_pinball(estimate, reference, capacity, turbine_weight, levels)
         return multitask_loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight,
                               settings["beta"], settings["gamma"], settings["smooth_beta"])
 
@@ -116,6 +143,7 @@ def train_transformer(arrays, settings):
     devices = [torch.cuda.current_device()] if device == "cuda" else []
     final_capacity = tensors["refit_capacity"]
     mean = torch.zeros((len(tensors["predict_weather"]), len(final_capacity), 144), device=device)
+    mass = torch.zeros_like(mean) if levels is not None else None
 
     def fit(split, seed, epochs, *, select_epoch=False):
         capacity, fleet_capacity = tensors[f"{split}_capacity"], tensors[f"{split}_fleet_capacity"]
@@ -166,10 +194,16 @@ def train_transformer(arrays, settings):
             with torch.no_grad():
                 for start in range(0, len(mean), settings["batch_size"]):
                     batch = slice(start, start + settings["batch_size"])
-                    mean[batch] += estimate(network, "predict", final_capacity, batch) / len(seed_records)
+                    estimate_batch = estimate(network, "predict", final_capacity, batch)
+                    if mass is None:
+                        mean[batch] += estimate_batch / len(seed_records)
+                    else:
+                        numerator, denominator = gx_bayes_terms(estimate_batch, final_capacity)
+                        mean[batch] += numerator
+                        mass[batch] += denominator
     finally:
         torch.use_deterministic_algorithms(old_determinism)
-    predictions = mean.cpu().numpy()
+    predictions = (mean if mass is None else mean / mass).cpu().numpy()
     return predictions, {
         "torch": str(torch.__version__), "python": platform.python_version(),
         "requested_device": requested, "device": device,

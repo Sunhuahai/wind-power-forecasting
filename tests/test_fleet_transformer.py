@@ -227,3 +227,32 @@ prediction.mean().backward()
 assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_quantile_head_pinball_mask_and_closed_form_gx(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+module = runpy.run_path(sys.argv[1])
+torch.set_num_threads(1)
+cap = torch.tensor([100.])
+samples = torch.tensor([[[[0., 20., 100.]]]])
+numerator, denominator = module["gx_bayes_terms"](samples, cap)
+torch.testing.assert_close(numerator / denominator, torch.full((1, 1, 1), 600. / 51.))
+scored = torch.tensor([[[[25., 75.], [30., 70.]]]], requires_grad=True)
+labels = torch.tensor([[[50., float("nan")]]])
+loss = module["quantile_pinball"](scored, labels, cap, torch.ones_like(labels), torch.tensor([.25,.75]))
+torch.testing.assert_close(loss, torch.tensor(.0625))
+loss.backward()
+assert (scored.grad[0,0,1] == 0).all()
+settings = dict(d_model=16, nhead=4, num_layers=1, dim_feedforward=32, dropout=0., quantiles=[.25,.5,.75])
+net = module["build_transformer"](8, 2, settings)
+predicted = net(torch.zeros(2, 36, 8), torch.zeros(2, 36, dtype=torch.bool),
+                torch.zeros(2, 24, 2, 12), torch.tensor([100., 120.]))
+assert predicted.shape == (2, 2, 144, 3)
+assert (predicted.diff(dim=-1) >= 0).all()
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

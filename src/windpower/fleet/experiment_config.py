@@ -160,6 +160,9 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     transformer = model_type == "day_transformer"
     if transformer:
         params = model["params"]
+        levels = params.get("quantiles", ())
+        if any(right <= left for left, right in zip(levels, levels[1:])):
+            raise ValueError("Transformer quantiles must be strictly increasing")
         if "memory_hours" in params and (type(params["memory_hours"]) is not int
                                          or not 48 <= params["memory_hours"] <= 72):
             raise ValueError("Transformer memory needs 48–72 whole hours before the SCADA cutoff")

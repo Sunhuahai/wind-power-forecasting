@@ -278,7 +278,9 @@
         "beta": {"type": "number", "minimum": 0},
         "gamma": {"type": "number", "minimum": 0},
         "smooth_beta": {"type": "number", "exclusiveMinimum": 0},
-        "memory_hours": {"type": "integer", "minimum": 48, "maximum": 72}
+        "memory_hours": {"type": "integer", "minimum": 48, "maximum": 72},
+        "quantiles": {"type": "array", "minItems": 2, "uniqueItems": true,
+                      "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}}
       }
     },
     "date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
