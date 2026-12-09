@@ -309,7 +309,7 @@ def _transformer_training(period, available, power, speed, cleaning):
     return TransformerTraining(days, capacity, fleet_capacity, turbine_weights, fleet_weights)
 
 
-def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online):
+def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online, spatial_weather):
     if sequence_weather is None:
         raise ValueError("Day Transformer requires issued GFS context")
     windows = config.windows
@@ -319,6 +319,8 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     padding = day_context_padding(sequence_weather)
     weather_days = feature_rows(weather).reshape(-1, 24).all(axis=1) & ~padding[:, 6:30].any(axis=1)
     weather_inputs = day_transformer_weather(sequence_weather, windows.train_start)
+    if spatial_weather is not None:
+        weather_inputs = np.concatenate((weather_inputs, spatial_weather), axis=-1)
     history = day_transformer_history(power, lag_steps=(issue_days_before + 1) * STEPS_PER_DAY,
                                       issue_days_before=issue_days_before)
     memory = None
@@ -373,15 +375,16 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
 
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
-    *, online=None, issue_days_before=1, sequence_weather=None,
+    *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None,
 ) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
     if settings.get("ensemble"):
-        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather)
+        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather)
     if settings["type"] == "day_transformer":
-        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online)
+        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online,
+                                    spatial_weather)
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}
@@ -475,7 +478,7 @@ def _reconcile_fleet(config, power, weather, forecast, online):
     }
 
 
-def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather):
+def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
@@ -495,7 +498,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
             folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
                                           issue_days_before=issue_days_before)
             result = fit_day_ahead(member, power, weather, folds, online=online, sequence_weather=sequence_weather,
-                                   issue_days_before=issue_days_before)
+                                   issue_days_before=issue_days_before, spatial_weather=spatial_weather)
             aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
             oof_estimates.append(aggregate[oof_period])
             metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
@@ -510,7 +513,8 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         }
     active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online,
-                                    issue_days_before=issue_days_before, sequence_weather=sequence_weather)
+                                    issue_days_before=issue_days_before, sequence_weather=sequence_weather,
+                                    spatial_weather=spatial_weather)
                 for index in active}
     blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
     fleet = None

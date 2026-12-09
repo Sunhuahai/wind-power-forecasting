@@ -1,0 +1,134 @@
+{
+  "$schema": "./experiment.schema.json",
+  "experiment_id": "v2_d1_02_spatial_3x3_gfs",
+  "task": "day_ahead",
+  "data": {
+    "turbines": [
+      "F01",
+      "F02",
+      "F05",
+      "F06",
+      "F08",
+      "F11",
+      "F12",
+      "F13",
+      "F14",
+      "F15"
+    ],
+    "scada": {
+      "source": "postgres_fleet_scada_10m",
+      "archive_sha256": "8cd0b6f5736aefddf9b9fb5a2759bffa61f32c922cb9075a1dcc78c2badcd2e2",
+      "partition": null
+    },
+    "gfs": {
+      "source": "postgres_gfs_d1",
+      "snapshot": "1FHQ2G46NVB9HG3TYFJ0",
+      "cycle_utc": 18,
+      "variables": [
+        "wind_speed_100m",
+        "wind_direction_100m"
+      ],
+      "allow_missing": true,
+      "dual_cycle": true,
+      "spatial_context_leads": [
+        1
+      ]
+    },
+    "windows": {
+      "train_start": "2023-12-11",
+      "train_end_exclusive": "2025-10-19",
+      "validation_start": "2025-10-20",
+      "validation_end_exclusive": "2026-04-20",
+      "test_start": "2026-04-20",
+      "test_end_exclusive": "2026-10-20",
+      "gap_days": 1
+    }
+  },
+  "retrain_mode": "expanding",
+  "features": {
+    "groups": {
+      "wind_speed": true,
+      "wind_direction_components": true,
+      "power_lag_48h": true,
+      "time_of_day": true
+    },
+    "missing_policy": "allow_feature_nan"
+  },
+  "model": {
+    "type": "lightgbm",
+    "scope": "per_turbine",
+    "params": {
+      "n_estimators": 180,
+      "learning_rate": 0.05,
+      "num_leaves": 15,
+      "min_child_samples": 144,
+      "reg_lambda": 10,
+      "random_state": 20261203,
+      "n_jobs": 1,
+      "verbosity": -1
+    },
+    "weight_mode": "guangxi_inverse_denominator_squared",
+    "training_cleaning": {
+      "minimum_wind_ms": 8,
+      "maximum_power_fraction": 0.02,
+      "weight_factor": 0.25
+    },
+    "ensemble": {
+      "members": [
+        {
+          "type": "day_transformer",
+          "scope": "joint_fleet",
+          "params": {
+            "d_model": 64,
+            "nhead": 4,
+            "num_layers": 2,
+            "dim_feedforward": 256,
+            "dropout": 0.2,
+            "device": "cuda",
+            "epochs": 48,
+            "batch_size": 64,
+            "patience": 8,
+            "seeds": [
+              20261203,
+              20261204,
+              20261205,
+              20261206,
+              20261207
+            ],
+            "inner_fraction": 0.15,
+            "learning_rate": 0.001,
+            "weight_decay": 0.01,
+            "max_grad_norm": 1.0,
+            "beta": 0.5,
+            "gamma": 0.15,
+            "smooth_beta": 0.1
+          },
+          "weight_mode": "guangxi_inverse_denominator_squared",
+          "training_cleaning": {
+            "minimum_wind_ms": 8,
+            "maximum_power_fraction": 0.02,
+            "weight_factor": 0.25
+          }
+        }
+      ],
+      "frozen_weights": [
+        0.3112263190982149,
+        0.6887736809017851
+      ],
+      "weight_source": "w4_07_lgbm_transformer_12z18z_ensemble"
+    }
+  },
+  "evaluation": {
+    "primary_metric": "gx_day_ahead_proxy_accuracy",
+    "require_complete_days": true,
+    "compare_15m": false,
+    "bootstrap": {
+      "calendar_block_days": 7,
+      "replicates": 2000,
+      "seed": 20261203
+    }
+  },
+  "retrain_schedule": {
+    "step_days": 30
+  }
+}

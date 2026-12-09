@@ -79,6 +79,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     for weights in frozen_vectors:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
+    if spatial := document["data"].get("gfs", {}).get("spatial_context_leads"):
+        estimators = (document["model"], *ensemble.get("members", ()))
+        if (task == "ultra_short" or (task == "day_ahead" and spatial != [1])
+                or document["data"]["gfs"]["cycle_utc"] != 18
+                or not any(model["type"] == "day_transformer" for model in estimators)):
+            raise ValueError("Spatial context requires a day transformer, 18Z, and a registered business lead")
     if task == "ultra_short":
         _validate_ultra_config(document, windows)
     else:
