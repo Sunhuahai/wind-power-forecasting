@@ -35,8 +35,9 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width):
     return JointRollingNetwork()
 
 
-def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity):
-    """Optimize daily fleet GX RMSE by target day and lead on observed points."""
+def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, *,
+                    individual_l1_weight=.15, fleet_l1_weight=0.):
+    """Optimize daily fleet GX RMSE with optional unweighted power anchors."""
     import torch
     from torch.nn import functional as F
 
@@ -44,8 +45,9 @@ def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity):
     actual = torch.where(known, labels, 0.)
     fleet_known = known.all(dim=1)
     fleet_actual = actual.sum(dim=1)
+    fleet_prediction = predicted.sum(dim=1)
     denominator = fleet_actual.clamp_min(.2 * fleet_capacity)
-    squared = ((predicted.sum(dim=1) - fleet_actual) / denominator).square()
+    squared = ((fleet_prediction - fleet_actual) / denominator).square()
     _, groups = torch.unique(target_days, return_inverse=True)
     columns = torch.arange(squared.shape[-1], device=squared.device)
     bins = (groups * squared.shape[-1] + columns).flatten()
@@ -57,7 +59,12 @@ def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity):
     fleet = torch.where(counts > 0, rmse, 0.).sum() / (counts > 0).sum().clamp_min(1)
     individual = F.smooth_l1_loss(predicted / capacities[:, None], actual / capacities[:, None],
                                   reduction="none", beta=.1)
-    return fleet + .15 * torch.where(known, individual, 0.).sum() / known.sum().clamp_min(1)
+    loss = fleet + individual_l1_weight * torch.where(known, individual, 0.).sum() / known.sum().clamp_min(1)
+    if fleet_l1_weight:
+        fleet_l1 = F.smooth_l1_loss(fleet_prediction / fleet_capacity, fleet_actual / fleet_capacity,
+                                   reduction="none", beta=.1)
+        loss = loss + fleet_l1_weight * torch.where(fleet_known, fleet_l1, 0.).sum() / fleet_known.sum().clamp_min(1)
+    return loss
 
 
 def train_joint_rolling(arrays, settings):
@@ -71,6 +78,10 @@ def train_joint_rolling(arrays, settings):
     daily_indices = np.split(np.arange(len(cpu_days)), np.flatnonzero(np.diff(cpu_days)) + 1)
     tensors = {name: torch.as_tensor(value, device=device) for name, value in arrays.items() if name != "issue_days"}
     capacity = tensors["capacity"]
+    fleet_capacity = float(arrays["fleet_capacity"])
+    loss_weights = {"individual_l1_weight": settings.get("individual_l1_weight", .15),
+                    "fleet_l1_weight": settings.get("fleet_l1_weight", 0.)}
+    patience = settings.get("early_stopping_rounds")
     original = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
     devices = [torch.cuda.current_device()] if device == "cuda" else []
@@ -85,25 +96,48 @@ def train_joint_rolling(arrays, settings):
                 inputs = [tensors[f"{part}_{name}"][indices] for name in ("history", "clock", "wind", "latest")]
                 return net(*inputs, capacity)
 
-            for _ in range(settings["epochs"]):
+            def predict_batches(part):
+                return (predict(part, slice(row, row + 512))
+                        for row in range(0, len(tensors[f"{part}_history"]), 512))
+
+            best_state, best_score, best_epoch = None, float("inf"), 0
+            for epoch in range(1, settings["epochs"] + 1):
+                net.train()
                 for day_indices in torch.randperm(len(daily_indices)).split(settings["batch_days"]):
                     indices = torch.as_tensor(np.concatenate([daily_indices[j] for j in day_indices.tolist()]), device=device)
                     optimizer.zero_grad(set_to_none=True)
                     estimate = predict("train", indices)
                     loss = rolling_gx_loss(estimate, tensors["labels"][indices], tensors["target_days"][indices],
-                                           capacity, float(arrays["fleet_capacity"]))
+                                           capacity, fleet_capacity, **loss_weights)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
                     optimizer.step()
+                if patience is not None:
+                    net.eval()
+                    with torch.no_grad():
+                        score = float(rolling_gx_loss(torch.cat(tuple(predict_batches("inner"))), tensors["inner_labels"],
+                                                     tensors["inner_target_days"], capacity, fleet_capacity,
+                                                     **loss_weights))
+                    if score < best_score:
+                        best_score, best_epoch = score, epoch
+                        best_state = {name: value.detach().clone() for name, value in net.state_dict().items()}
+                    if epoch - best_epoch >= patience:
+                        break
+            if patience is not None:
+                if best_state is None:
+                    raise ValueError("Joint rolling early stopping did not find a finite inner-fold loss")
+                net.load_state_dict(best_state)
             net.eval()
             with torch.no_grad():
-                predictions = np.concatenate([predict("future", slice(row, row + 512)).cpu().numpy()
-                                              for row in range(0, len(tensors["future_history"]), 512)])
+                predictions = np.concatenate([batch.cpu().numpy() for batch in predict_batches("future")])
     finally:
         torch.use_deterministic_algorithms(original)
-    return predictions, {"torch": str(torch.__version__), "device": device,
-                         "elapsed_seconds": perf_counter() - started,
-                         "parameters": sum(x.numel() for x in net.parameters())}
+    runtime = {"torch": str(torch.__version__), "device": device,
+               "elapsed_seconds": perf_counter() - started,
+               "parameters": sum(x.numel() for x in net.parameters())}
+    if patience is not None:
+        runtime.update(epochs_run=epoch, best_epoch=best_epoch, inner_loss=best_score)
+    return predictions, runtime
 
 
 if __name__ == "__main__":

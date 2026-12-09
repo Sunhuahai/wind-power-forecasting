@@ -36,15 +36,19 @@ def rolling_soft_blend(persistence, modeled, alpha):
     return np.where(keep_persistence, persistence, np.where(alpha == 1., modeled, blend))
 
 
+def _joint_examples(power, period, horizons, lags, stride):
+    issues = np.arange(max(max(lags), period.start), period.stop - horizons[-1], stride)
+    target_rows = issues[:, None] + horizons
+    labels = power[target_rows].transpose(0, 2, 1)
+    usable = np.isfinite(labels).any(axis=(1, 2)) & np.isfinite(power[issues - 1]).any(axis=1)
+    return issues[usable], labels[usable], target_rows[usable] // STEPS_PER_DAY
+
+
 def _joint_window(config, power, weather, window, horizons):
     product = config.document["product"]
     lags = product["lags"]
-    first = max(max(lags), window.training.start)
-    train = np.arange(first, window.training.stop - horizons[-1], product["training_issue_stride"])
-    target_rows = train[:, None] + horizons
-    labels = power[target_rows].transpose(0, 2, 1)
-    usable = np.isfinite(labels).any(axis=(1, 2)) & np.isfinite(power[train - 1]).any(axis=1)
-    train, target_rows, labels = train[usable], target_rows[usable], labels[usable]
+    stride = product["training_issue_stride"]
+    train, labels, target_days = _joint_examples(power, window.training, horizons, lags, stride)
     if not len(train):
         raise ValueError("No eligible labels in the registered joint rolling training window")
     infer = np.arange(max(max(lags), window.prediction.start - horizons[-1]), window.prediction.stop)
@@ -55,16 +59,28 @@ def _joint_window(config, power, weather, window, horizons):
         "fleet_capacity": np.float32(training_capacity_kw(scada_train.sum(axis=1))),
         "labels": labels.astype(np.float32),
         "issue_days": train // STEPS_PER_DAY,
-        "target_days": target_rows // STEPS_PER_DAY,
+        "target_days": target_days,
     }
     standardize_wind = _masked_standardizer(weather[train], (0, 1))
-    for name, indices in (("train", train), ("future", infer)):
+    parts = [("train", train), ("future", infer)]
+    model = config.document["model"]
+    settings = model["params"]
+    inner = window.inner_validation
+    if inner is not None:
+        if inner.start - window.training.stop < STEPS_PER_DAY or inner.stop > infer[0]:
+            raise ValueError("Joint rolling early stopping requires a full training gap before the inner fold")
+        issues, inner_labels, inner_days = _joint_examples(power, inner, horizons, lags, stride)
+        if not len(issues):
+            raise ValueError("No eligible labels in the joint rolling inner fold")
+        arrays.update(inner_labels=inner_labels.astype(np.float32), inner_target_days=inner_days)
+        parts.append(("inner", issues))
+        settings = settings | {"early_stopping_rounds": model["early_stopping"]["rounds"]}
+    for name, indices in parts:
         history, clock, latest = joint_issue_inputs(power, indices, lags, capacity)
         arrays[f"{name}_history"] = history.astype(np.float32)
         arrays[f"{name}_clock"] = clock.astype(np.float32)
         arrays[f"{name}_latest"] = np.where(np.isfinite(latest), latest, 0.).astype(np.float32)
         arrays[f"{name}_wind"] = standardize_wind(weather[indices])
-    settings = config.document["model"]["params"]
     if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
         result = _run_sequence_worker(python, "joint_rolling_network.py", settings, arrays)
         predictions, runtime = result["predictions"], json.loads(result["runtime"].item())
@@ -72,13 +88,16 @@ def _joint_window(config, power, weather, window, horizons):
         predictions, runtime = train_joint_rolling(arrays, settings)
     latest = power[infer - 1]
     predictions = np.where(np.isfinite(latest[..., None]), predictions, np.nan)
-    return infer, latest, predictions, {
+    record = {
         "last_training_target_index_exclusive": window.training.stop,
         "last_training_issue_index": int(train[-1]),
         "first_prediction_issue_index": int(infer[0]),
         "training_issues": len(train),
         "network_runtime": runtime,
     }
+    if inner is not None:
+        record.update(inner_validation_start_index=inner.start, inner_validation_stop_exclusive=inner.stop)
+    return infer, latest, predictions, record
 
 
 def _forecast_maps(config, power, weather, schedule, horizons):

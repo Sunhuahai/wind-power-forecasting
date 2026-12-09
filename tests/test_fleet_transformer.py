@@ -294,11 +294,62 @@ labels[2,0,1] = float("nan")
 target_days = torch.tensor([[0,0], [0,1], [1,1]])
 score = m["rolling_gx_loss"](prediction, labels, target_days, cap, 200.)
 torch.testing.assert_close(score, torch.tensor(.5075))
+explicit = m["rolling_gx_loss"](prediction, labels, target_days, cap, 200.,
+                                individual_l1_weight=.15, fleet_l1_weight=0.)
+assert torch.equal(score, explicit)
+anchored = m["rolling_gx_loss"](prediction, labels, target_days, cap, 200.,
+                                individual_l1_weight=0., fleet_l1_weight=.5)
+torch.testing.assert_close(anchored, torch.tensor(.525))
+anchor_grad, = torch.autograd.grad(anchored, prediction)
+assert (anchor_grad[2,:,1] == 0).all()
+assert (anchor_grad[0] > 0).all()
 score.backward()
 assert torch.isfinite(prediction.grad).all() and prediction.grad[2,0,1] == 0
 network = m["build_joint_network"](6, 6, 10, 24, 16)
 shape = network(torch.zeros(2,10,6), torch.zeros(2,2), torch.zeros(2,24,6),
                 torch.zeros(2,10), torch.ones(10))
 assert shape.shape == (2,10,24) and ((shape>=0) & (shape<=1)).all()
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_joint_rolling_early_stopping_restores_the_best_epoch_on_cpu(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import numpy as np
+import torch
+
+m = runpy.run_path(sys.argv[1])
+train = m["train_joint_rolling"]
+arrays = {
+    "issue_days": np.array([0, 1, 2]),
+    "target_days": np.array([[0,0], [1,1], [2,2]]),
+    "labels": np.full((3, 2, 2), 40., dtype=np.float32),
+    "capacity": np.full(2, 100., dtype=np.float32),
+    "fleet_capacity": np.float32(200.),
+    "inner_target_days": np.array([[4,4], [5,5]]),
+    "inner_labels": np.full((2, 2, 2), 45., dtype=np.float32),
+}
+for part, length in (("train", 3), ("inner", 2), ("future", 2)):
+    arrays.update({
+        f"{part}_history": np.zeros((length, 2, 4), dtype=np.float32),
+        f"{part}_clock": np.zeros((length, 2), dtype=np.float32),
+        f"{part}_wind": np.zeros((length, 2, 3), dtype=np.float32),
+        f"{part}_latest": np.full((length, 2), 20., dtype=np.float32),
+    })
+scores = iter([.3, .1, .2, .4])
+def loss(estimate, labels, *args, **kwargs):
+    if torch.is_grad_enabled():
+        return (estimate - labels).square().mean()
+    return torch.tensor(next(scores))
+
+train.__globals__["rolling_gx_loss"] = loss
+settings = dict(device="cpu", hidden_size=8, random_state=321, learning_rate=.003, batch_days=2)
+stopped, record = train(arrays, settings | {"epochs": 8, "early_stopping_rounds": 2})
+reference, _ = train(arrays, settings | {"epochs": 2})
+assert record["best_epoch"] == 2 and record["epochs_run"] == 4
+np.testing.assert_array_equal(stopped, reference)
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr

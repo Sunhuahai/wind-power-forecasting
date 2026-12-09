@@ -124,8 +124,17 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
                 or set(gfs["variables"]) != set(GFS_WIND_VARIABLES) or gfs.get("dual_cycle")
                 or not gfs["allow_missing"]):
             raise ValueError("Rolling GFS requires the issued 100 m speed/direction archive and missing-weather support")
-    if model.get("early_stopping") or model.get("training_cleaning") or model.get("fleet_head"):
-        raise ValueError("Ultra-short models use causal SCADA history and a fixed training objective")
+    if model.get("training_cleaning") or model.get("fleet_head"):
+        raise ValueError("Ultra-short models use causal SCADA history and native turbine forecasts")
+    if early := model.get("early_stopping"):
+        if not joint:
+            raise ValueError("Ultra-short early stopping requires the joint rolling GX model")
+        training_days = (windows.train_end_exclusive - windows.train_start).days
+        blend = settings["lead_blend"]
+        if "block_days" in blend:
+            training_days -= blend["block_days"] * blend["folds"] + windows.gap_days
+        if training_days <= early["inner_validation_days"] + windows.gap_days:
+            raise ValueError("Joint rolling early stopping needs a fit period before the gapped inner fold")
     if ensemble := model.get("ensemble"):
         if (model["type"] != "lightgbm" or len(ensemble["members"]) != 1
                 or ensemble["members"][0]["type"] not in {"day_torch", "rolling_transformer"}):

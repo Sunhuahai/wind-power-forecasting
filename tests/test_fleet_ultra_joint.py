@@ -76,3 +76,39 @@ def test_expanding_joint_config_freezes_weights_and_keeps_labels_pre_issue():
     assert len(windows) == 7
     for window in windows:
         assert window.training.stop <= window.prediction.start - 24
+
+
+def test_joint_early_stopping_keeps_one_day_gap_and_fit_only_scaling(monkeypatch):
+    from windpower.fleet.experiment_training import _static_schedule
+
+    doc = json.loads(Path("configs/experiments/v3_us_01a_joint_gx_hard_route.json").read_text())
+    doc["data"]["windows"].update(train_start="2025-01-01", train_end_exclusive="2025-01-07",
+                                  validation_start="2025-01-08", validation_end_exclusive="2025-01-10",
+                                  test_start="2025-01-10", test_end_exclusive="2025-01-11")
+    doc["model"]["early_stopping"] = {"rounds": 2, "inner_validation_days": 2}
+    doc["model"]["params"]["fleet_l1_weight"] = .5
+    config = parse_experiment_config(json.dumps(doc).encode())
+    window, = _static_schedule(config, config.windows.validation_end_exclusive)
+    assert window.inner_validation.start - window.training.stop == STEPS_PER_DAY
+    power = np.full((9 * STEPS_PER_DAY, 2), 100.)
+    weather = np.zeros((len(power), 2, 1))
+    power[window.training.stop:] = 300.
+    weather[window.training.stop:] = 20.
+    monkeypatch.delenv("WINDPOWER_TORCH_PYTHON", raising=False)
+
+    def worker(arrays, settings):
+        assert settings["early_stopping_rounds"] == 2 and settings["fleet_l1_weight"] == .5
+        np.testing.assert_array_equal(arrays["capacity"], [100., 100.])
+        assert arrays["fleet_capacity"] == 200.
+        assert arrays["target_days"].max() == 2
+        np.testing.assert_array_equal(np.unique(arrays["inner_target_days"]), [4, 5])
+        assert (arrays["inner_wind"][..., 0] == 20).all()
+        assert (arrays["train_wind"][..., 0] == 0).all()
+        return np.zeros((len(arrays["future_wind"]), 2, 2)), {}
+
+    monkeypatch.setattr(ultra_joint, "train_joint_rolling", worker)
+    _, _, _, record = ultra_joint._joint_window(config, power, weather, window, np.array([1, 2]))
+    assert record["inner_validation_stop_exclusive"] <= record["first_prediction_issue_index"]
+    doc["model"]["early_stopping"]["inner_validation_days"] = 6
+    with pytest.raises(ValueError, match="fit period"):
+        parse_experiment_config(json.dumps(doc).encode())

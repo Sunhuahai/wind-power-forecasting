@@ -258,6 +258,8 @@
         "epochs": {"type": "integer", "minimum": 1},
         "batch_days": {"type": "integer", "minimum": 1},
         "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "individual_l1_weight": {"type": "number", "minimum": 0, "default": 0.15},
+        "fleet_l1_weight": {"type": "number", "minimum": 0, "default": 0.0},
         "random_state": {"type": "integer", "minimum": 0},
         "device": {"enum": ["auto", "cpu", "cuda"]}
       }
