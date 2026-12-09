@@ -63,3 +63,16 @@ def test_soft_blend_ablation_keeps_the_joint_training_config():
     assert hard["product"].pop("lead_blend")["frozen_alpha"] == [0.] * 3 + [1.] * 21
     assert soft["product"].pop("lead_blend") == {"block_days": 42, "folds": 2}
     assert hard == soft
+
+
+def test_expanding_joint_config_freezes_weights_and_keeps_labels_pre_issue():
+    from windpower.fleet.experiment_training import _expanding_schedule
+
+    path = Path("configs/experiments/v3_us_02_joint_expanding.json")
+    config = parse_experiment_config(path.read_bytes())
+    windows = _expanding_schedule(config, config.windows.validation_end_exclusive)
+    assert config.document["product"]["lead_blend"]["weight_source"] == "v3_us_01_joint_gx_soft_blend"
+    assert len(config.document["product"]["lead_blend"]["frozen_alpha"]) == 24
+    assert len(windows) == 7
+    for window in windows:
+        assert window.training.stop <= window.prediction.start - 24
