@@ -7,7 +7,7 @@ import os
 import numpy as np
 
 from windpower.data.scada_grid import STEPS_PER_DAY
-from windpower.fleet.curtailment import TURBINE_NOMINAL_KW, curtailment_weights, fit_healthy_power_curve
+from windpower.fleet.curtailment import TURBINE_NOMINAL_KW, WIND_CENTERS, curtailment_weights, fit_healthy_power_curve
 from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, training_oof_schedule
 from windpower.fleet.joint_rolling_network import train_joint_rolling
@@ -29,7 +29,7 @@ def issue_physical_history(physical, issues):
     return np.concatenate(channels, axis=-1)
 
 
-def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standardize_physical=None):
+def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standardize_physical=None, power_curves=None):
     """Build turbine histories from completed, strictly pre-issue SCADA samples."""
     lags = np.asarray(lags)
     if np.any(lags <= 0) or np.any(issues < lags.max()):
@@ -43,6 +43,14 @@ def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standard
     phase = 2 * np.pi * (issues % STEPS_PER_DAY) / STEPS_PER_DAY
     clock = np.column_stack((np.sin(phase), np.cos(phase)))
     latest = raw[..., 0]
+    if power_curves is not None:
+        completed_power = power[issues - 1]
+        completed_wind = physical["nacelle"][issues - 1]
+        healthy = np.column_stack([np.interp(wind, WIND_CENTERS, curve)
+                                   for wind, curve in zip(completed_wind.T, power_curves, strict=True)])
+        known = np.isfinite(completed_power) & np.isfinite(completed_wind)
+        availability = np.clip(completed_power / np.maximum(healthy, .1 * capacity), 0., 1.2)
+        history = np.concatenate((history, np.stack((np.where(known, availability, 0.), known), axis=-1)), axis=-1)
     return history, clock, latest
 
 
@@ -100,6 +108,8 @@ def _training_health(config, power, training_nacelle, training, targets, labels)
 
 def _joint_window(config, power, weather, window, horizons, *, training_nacelle=None, physical=None):
     product = config.document["product"]
+    model = config.document["model"]
+    settings = model["params"]
     lags = product["lags"]
     required_lags = lags if physical is None else (*lags, *(PHYSICAL_LAGS[name][-1] for name in physical
                                                           if name != "gfs_reference"))
@@ -128,9 +138,28 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
     if physical is not None:
         training_history = issue_physical_history(physical, train)
         physical_options = {"physical": physical, "standardize_physical": _masked_standardizer(training_history, (0, 1))}
+    if settings.get("wind_aux_weight", 0.):
+        nacelle = physical["nacelle"]
+        turbines = config.document["data"]["turbines"]
+        curves = [fit_healthy_power_curve(wind, actual, limit)
+                  for wind, actual, limit in zip(nacelle[window.training].T, scada_train.T, capacity, strict=True)]
+        for turbine, curve in zip(turbines, curves, strict=True):
+            if not len(curve):
+                raise ValueError(f"No populated training power-curve bins for {turbine}")
+        physical_options["power_curves"] = curves
+        wind_labels = nacelle[train[:, None] + horizons].transpose(0, 2, 1)
+        if not np.isfinite(wind_labels).any(axis=(0, 2)).all():
+            raise ValueError("Each turbine needs valid training wind labels")
+        wind_mean = np.nanmean(wind_labels, axis=(0, 2))
+        wind_scale = np.nanstd(wind_labels, axis=(0, 2))
+        if np.any(wind_scale == 0.):
+            raise ValueError("Training wind labels need nonzero variance for every turbine")
+        arrays["wind_labels"] = ((wind_labels - wind_mean[:, None]) / wind_scale[:, None]).astype(np.float32)
+        if settings.get("physics_power_synthesis", False):
+            arrays.update(power_curves=np.asarray(curves, dtype=np.float32), wind_mean=wind_mean.astype(np.float32),
+                          wind_scale=wind_scale.astype(np.float32), curve_start=np.float32(WIND_CENTERS[0]),
+                          curve_inv_step=np.float32(1. / (WIND_CENTERS[1] - WIND_CENTERS[0])))
     parts = [("train", train), ("future", infer)]
-    model = config.document["model"]
-    settings = model["params"]
     inner = window.inner_validation
     if inner is not None:
         if inner.start - window.training.stop < STEPS_PER_DAY or inner.stop > infer[0]:

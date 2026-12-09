@@ -119,7 +119,7 @@ class FeaturePanel:
 
 
 def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None, *,
-                     issue_days_before=1, evolution=None) -> FeaturePanel:
+                     issue_days_before=1, evolution=None, ifs_core=None) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
@@ -133,6 +133,8 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
         base = np.column_stack((base, np.repeat(hourly_extra, STEPS_PER_HOUR, axis=0)))
     if evolution is not None:
         base = np.column_stack((base, evolution))
+    if ifs_core is not None:
+        base = np.column_stack((base, ifs_core))
     if groups.get("daily_weather_context"):
         context = daily_weather_context(*(weather[:, columns[name]] for name in (*GFS_WIND_VARIABLES,
                                                                                     *GFS_D1_EXTRA_FIELDS)))
@@ -375,14 +377,18 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
 
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
-    *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None,
+    *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None, ifs_weather=None,
 ) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
     if settings.get("ensemble"):
-        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather)
+        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                             spatial_weather, ifs_weather)
     if settings["type"] == "day_transformer":
+        if ifs_weather is not None:
+            spatial_weather = (ifs_weather if spatial_weather is None
+                               else np.concatenate((spatial_weather, ifs_weather), axis=-1))
         return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online,
                                     spatial_weather)
     forecasts = np.full_like(power, np.nan)
@@ -393,7 +399,12 @@ def fit_day_ahead(
     if settings.get("cycle_evolution"):
         hourly = cycle_evolution(sequence_weather)[:, 6:30]
         evolution = np.repeat(hourly.reshape(-1, hourly.shape[-1]), STEPS_PER_HOUR, axis=0)
-    panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before, evolution=evolution)
+    ifs_core = None
+    if ifs_weather is not None:
+        hourly = ifs_weather[:, 6:30]
+        ifs_core = np.repeat(hourly.reshape(-1, hourly.shape[-1]), STEPS_PER_HOUR, axis=0)
+    panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before,
+                              evolution=evolution, ifs_core=ifs_core)
               for values, flags in zip(power.T, online_by_turbine, strict=True)]
     fleet = fleet_panel = None
     if settings.get("fleet_head") == "direct":
@@ -478,7 +489,7 @@ def _reconcile_fleet(config, power, weather, forecast, online):
     }
 
 
-def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather):
+def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather, ifs_weather):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
@@ -498,7 +509,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
             folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
                                           issue_days_before=issue_days_before)
             result = fit_day_ahead(member, power, weather, folds, online=online, sequence_weather=sequence_weather,
-                                   issue_days_before=issue_days_before, spatial_weather=spatial_weather)
+                                   issue_days_before=issue_days_before, spatial_weather=spatial_weather, ifs_weather=ifs_weather)
             aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
             oof_estimates.append(aggregate[oof_period])
             metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
@@ -514,7 +525,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
     active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online,
                                     issue_days_before=issue_days_before, sequence_weather=sequence_weather,
-                                    spatial_weather=spatial_weather)
+                                    spatial_weather=spatial_weather, ifs_weather=ifs_weather)
                 for index in active}
     blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
     fleet = None

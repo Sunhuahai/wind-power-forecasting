@@ -352,6 +352,40 @@ with torch.no_grad():
     assert result.returncode == 0, result.stderr
 
 
+def test_joint_physical_curve_interpolation_and_masked_wind_gradients(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+m = runpy.run_path(sys.argv[1])
+physics = dict(power_curves=torch.tensor([[20., 40., 80.]]), wind_mean=torch.tensor([.5]),
+               wind_scale=torch.ones(1), curve_start=torch.tensor(.25), curve_inv_step=torch.tensor(2.))
+net = m['build_joint_network'](4, 1, 1, 2, 8, wind_auxiliary=True, physics=physics, bounded_residual_head=True)
+with torch.no_grad():
+    for head in (net.head, net.wind_head, net.availability_head):
+        for param in head.parameters():
+            param.zero_()
+inputs = (torch.tensor([[[0., 0., .5, 1.]]]), torch.zeros(1, 2), torch.zeros(1, 2, 1),
+          torch.zeros(1, 1), torch.tensor([100.]))
+power, wind = net(*inputs)
+torch.testing.assert_close(power, torch.full((1, 1, 2), 15.))
+power.sum().backward(retain_graph=True)
+torch.testing.assert_close(net.wind_head.bias.grad, torch.tensor([40.]))
+assert net.availability_head.bias.grad.item() > 0.
+assert dict(net.named_buffers())['power_curves'].grad is None
+labels = torch.tensor([[[.05, float('nan')]]])
+loss = m['future_wind_loss'](wind, labels)
+torch.testing.assert_close(loss, torch.tensor(.0125))
+gradient, = torch.autograd.grad(loss, wind)
+torch.testing.assert_close(gradient, torch.tensor([[[-.5, 0.]]]))
+net.eval()
+torch.testing.assert_close(net(*inputs), power)
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_joint_rolling_early_stopping_restores_the_best_epoch_on_cpu(torch_python):
     module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
     result = run([torch_python, "-c", """

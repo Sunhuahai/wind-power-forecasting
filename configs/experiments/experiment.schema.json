@@ -46,6 +46,16 @@
             "allow_missing": {"type": "boolean"}
           }
         },
+        "ifs_ens": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["snapshot", "context_leads"],
+          "properties": {
+            "snapshot": {"type": "string", "minLength": 1},
+            "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,
+                              "items": {"enum": [1, 4]}}
+          }
+        },
         "windows": {
           "type": "object",
           "additionalProperties": false,
@@ -260,6 +270,8 @@
         "learning_rate": {"type": "number", "exclusiveMinimum": 0},
         "individual_l1_weight": {"type": "number", "minimum": 0, "default": 0.15},
         "fleet_l1_weight": {"type": "number", "minimum": 0, "default": 0.0},
+        "wind_aux_weight": {"type": "number", "minimum": 0, "default": 0.0},
+        "physics_power_synthesis": {"type": "boolean", "default": false},
         "nacelle_gfs_assimilation": {"type": "boolean", "default": false},
         "scada_pitch_rotor": {"type": "boolean", "default": false},
         "weather_temporal_conv": {"type": "boolean", "default": false},

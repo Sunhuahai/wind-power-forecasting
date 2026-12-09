@@ -8,6 +8,7 @@ import pytest
 
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import ultra_joint
+from windpower.fleet.curtailment import WIND_CENTERS
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.features import rolling_scada_physics
 from windpower.fleet.scada_mechanical import mechanical_rows
@@ -53,6 +54,53 @@ def test_joint_history_excludes_the_issue_and_future_slots():
         np.testing.assert_equal(observed[0], history)
     with pytest.raises(ValueError, match="before issue"):
         ultra_joint.joint_issue_inputs(power, np.array([5]), [1, 6], capacity)
+
+
+def test_joint_realtime_availability_uses_only_completed_power_and_wind():
+    power = np.full((20, 2), 20.)
+    wind = np.full_like(power, 5.)
+    wind[8, 1] = np.nan
+    capacity = np.array([100., 120.])
+    curves = [np.full(len(WIND_CENTERS), 40.), np.zeros(len(WIND_CENTERS))]
+
+    def inputs():
+        return ultra_joint.joint_issue_inputs(power, np.array([8, 9]), [1, 2], capacity,
+                                              physical={"nacelle": wind}, standardize_physical=lambda x: x,
+                                              power_curves=curves)[0][..., -2:]
+
+    expected = [[[.5, 1.], [1.2, 1.]], [[.5, 1.], [0., 0.]]]
+    np.testing.assert_equal(inputs(), expected)
+    power[9:], wind[9:] = 10000., 24.
+    np.testing.assert_equal(inputs(), expected)
+
+
+def test_joint_wind_training_scales_and_fits_only_current_window(monkeypatch):
+    from windpower.fleet.experiment_training import _expanding_schedule
+
+    doc = json.loads(Path("configs/experiments/v5_us_01b_physics_power_synth.json").read_text())
+    config = parse_experiment_config(json.dumps(doc).encode())
+    window = _expanding_schedule(config, config.windows.validation_end_exclusive)[1]
+    length = window.prediction.stop
+    wind = np.broadcast_to((np.arange(length) % 17 + 1.)[:, None], (length, 10)).copy()
+    power = wind * 100.
+    wind[153] = np.nan
+    wind[window.training.stop:] = 60.
+    weather = np.zeros((length, 24, 1))
+    horizons = np.arange(1, 25)
+    monkeypatch.delenv("WINDPOWER_TORCH_PYTHON", raising=False)
+
+    def worker(arrays, settings):
+        assert settings["wind_aux_weight"] == .25
+        assert arrays["power_curves"].shape == (10, len(WIND_CENTERS))
+        assert arrays["power_curves"].max() == 1700.
+        assert (arrays["wind_mean"] < 18.).all()
+        assert np.isnan(arrays["wind_labels"]).any()
+        np.testing.assert_allclose(np.nanmean(arrays["wind_labels"], axis=(0, 2)), 0., atol=1e-5)
+        np.testing.assert_allclose(np.nanstd(arrays["wind_labels"], axis=(0, 2), dtype=np.float64), 1., atol=1e-6)
+        return np.zeros((len(arrays["future_wind"]), 10, 24)), {}
+
+    monkeypatch.setattr(ultra_joint, "train_joint_rolling", worker)
+    ultra_joint._joint_window(config, power, weather, window, horizons, physical={"nacelle": wind})
 
 
 def test_soft_weights_are_per_lead_and_train_only(monkeypatch):

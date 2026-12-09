@@ -88,6 +88,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or document["data"]["gfs"]["cycle_utc"] != 18
                 or not any(model["type"] == "day_transformer" for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
+    if ifs := document["data"].get("ifs_ens"):
+        expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)
+        if (ifs["context_leads"] != expected_lead or document["model"]["type"] != "lightgbm"
+                or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))
+                or document["features"]["missing_policy"] != "allow_feature_nan"):
+            raise ValueError("IFS ENS requires missing-aware LightGBM/Transformer fusion for D+1 or medium D+4")
     if task == "ultra_short":
         _validate_ultra_config(document, windows)
     else:
@@ -122,6 +128,12 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
             raise ValueError("Curtailment gating requires registered turbine model capacities")
         if model["params"].get("fleet_attention", False) and model["params"]["hidden_size"] % 4:
             raise ValueError("Joint fleet attention requires hidden_size divisible by four")
+        params = model["params"]
+        wind_aux = params.get("wind_aux_weight", 0.)
+        if wind_aux and not params.get("nacelle_gfs_assimilation", False):
+            raise ValueError("Wind and availability training requires registered nacelle SCADA assimilation")
+        if params.get("physics_power_synthesis", False) and not (wind_aux and params.get("bounded_residual_head", False)):
+            raise ValueError("Physics power synthesis requires the wind auxiliary and bounded residual heads")
     elif (model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine"
           or "lead_blend" in settings):
         raise ValueError("Standard ultra-short experiments require per-turbine persistence or LightGBM")

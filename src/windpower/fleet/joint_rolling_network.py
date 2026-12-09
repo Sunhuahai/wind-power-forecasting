@@ -10,7 +10,8 @@ import numpy as np
 
 
 def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
-                        weather_temporal_conv=False, fleet_attention=False, bounded_residual_head=False):
+                        weather_temporal_conv=False, fleet_attention=False, bounded_residual_head=False,
+                        wind_auxiliary=False, physics=None):
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -33,6 +34,12 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
             if fleet_attention:
                 self.fleet_attention = nn.MultiheadAttention(width, 4, batch_first=True)
                 self.fleet_norm = nn.LayerNorm(width)
+            if wind_auxiliary:
+                self.wind_head = nn.Linear(width, 1)
+            if physics is not None:
+                self.availability_head = nn.Linear(width, 1)
+                for name, values in physics.items():
+                    self.register_buffer(name, values)
 
         def weather_encoding(self, wind):
             encoded = self.weather(wind)
@@ -42,6 +49,17 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
                     sequence = sequence + F.gelu(layer(sequence))
                 encoded = self.weather_norm(encoded + self.weather_up(sequence.transpose(1, 2)))
             return encoded
+
+        def physical_anchor(self, state, history, wind, capacity):
+            wind_ms = wind * self.wind_scale[:, None] + self.wind_mean[:, None]
+            position = ((wind_ms - self.curve_start) * self.curve_inv_step).clamp(0., self.power_curves.shape[1] - 1)
+            lower = position.long().clamp_max(self.power_curves.shape[1] - 2)
+            curve = self.power_curves.expand(wind.shape[0], -1, -1)
+            healthy = torch.lerp(curve.gather(-1, lower), curve.gather(-1, lower + 1), position - lower)
+            observed, known = history[..., -2:].unbind(-1)
+            baseline_logit = torch.logit((observed / 1.1).clamp(.01, .99)) * known
+            availability = 1.1 * (baseline_logit[..., None] + self.availability_head(state).squeeze(-1)).sigmoid()
+            return (availability * healthy / capacity[:, None]).clamp(0., 1.)
 
         def forward(self, history, clock, wind, latest, capacity):
             phase = clock[:, None, :].expand(-1, history.shape[1], -1)
@@ -54,15 +72,31 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
             else:
                 state = local + self.fleet(local.mean(dim=1, keepdim=True))
             future = weather + self.lead.weight
-            adjustment = self.head(state[:, :, None, :] + future[:, None, :, :]).squeeze(-1)
+            state = state[:, :, None, :] + future[:, None, :, :]
+            adjustment = self.head(state).squeeze(-1)
+            wind_prediction = self.wind_head(state).squeeze(-1) if wind_auxiliary and (self.training or physics is not None) else None
             if bounded_residual_head:
-                anchor = (latest / capacity).clamp(0., 1.)[..., None]
+                anchor = ((latest / capacity).clamp(0., 1.)[..., None] if physics is None
+                          else self.physical_anchor(state, history, wind_prediction, capacity))
                 delta = adjustment.tanh()
-                return (anchor + delta * torch.where(delta >= 0, 1. - anchor, anchor)) * capacity[:, None]
-            anchor = torch.logit((latest / capacity).clamp(.02, .98))
-            return (adjustment + anchor[..., None]).sigmoid() * capacity[:, None]
+                power = (anchor + delta * torch.where(delta >= 0, 1. - anchor, anchor)) * capacity[:, None]
+            else:
+                anchor = torch.logit((latest / capacity).clamp(.02, .98))
+                power = (adjustment + anchor[..., None]).sigmoid() * capacity[:, None]
+            return (power, wind_prediction) if wind_auxiliary and self.training else power
 
     return JointRollingNetwork()
+
+
+def future_wind_loss(predicted, labels):
+    """Smooth L1 in training-normalized wind units, over observed SCADA only."""
+    import torch
+    from torch.nn import functional as F
+
+    known = torch.isfinite(labels)
+    actual = torch.where(known, labels, 0.)
+    error = F.smooth_l1_loss(predicted, actual, reduction="none", beta=.1)
+    return torch.where(known, error, 0.).sum() / known.sum().clamp_min(1)
 
 
 def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, *,
@@ -120,6 +154,10 @@ def train_joint_rolling(arrays, settings):
     loss_weights = {"individual_l1_weight": settings.get("individual_l1_weight", .15),
                     "fleet_l1_weight": settings.get("fleet_l1_weight", 0.)}
     use_health = settings.get("curtailment_gating_enabled", False) and "train_health" in tensors
+    wind_weight = settings.get("wind_aux_weight", 0.)
+    physics = None
+    if settings.get("physics_power_synthesis", False):
+        physics = {name: tensors[name] for name in ("power_curves", "wind_mean", "wind_scale", "curve_start", "curve_inv_step")}
     patience = settings.get("early_stopping_rounds")
     original = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
@@ -132,7 +170,8 @@ def train_joint_rolling(arrays, settings):
                                       len(capacity), tensors["labels"].shape[-1], settings["hidden_size"],
                                       weather_temporal_conv=settings.get("weather_temporal_conv", False),
                                       fleet_attention=settings.get("fleet_attention", False),
-                                      bounded_residual_head=settings.get("bounded_residual_head", False)).to(device)
+                                      bounded_residual_head=settings.get("bounded_residual_head", False),
+                                      wind_auxiliary=bool(wind_weight), physics=physics).to(device)
             optimizer = torch.optim.AdamW(net.parameters(), lr=settings["learning_rate"])
             cosine = settings.get("cosine_lr", False)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=settings["epochs"]) if cosine else None
@@ -155,10 +194,14 @@ def train_joint_rolling(arrays, settings):
                     indices = torch.as_tensor(np.concatenate([daily_indices[j] for j in day_indices.tolist()]), device=device)
                     optimizer.zero_grad(set_to_none=True)
                     estimate = predict("train", indices)
+                    if wind_weight:
+                        estimate, future_wind = estimate
                     health = {"health_weights": tensors["train_health"][indices],
                               "fleet_health_weights": tensors["train_fleet_health"][indices]} if use_health else {}
                     loss = rolling_gx_loss(estimate, tensors["labels"][indices], tensors["target_days"][indices],
                                            capacity, fleet_capacity, **loss_weights, **health)
+                    if wind_weight:
+                        loss = loss + wind_weight * future_wind_loss(future_wind, tensors["wind_labels"][indices])
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
                     optimizer.step()

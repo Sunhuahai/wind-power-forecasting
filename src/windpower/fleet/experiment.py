@@ -30,6 +30,7 @@ from windpower.fleet.features import rolling_scada_physics
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
+from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context
 from windpower.fleet.rolling_weather import load_rolling_weather
 from windpower.fleet.runners import source_commit
 
@@ -57,6 +58,14 @@ def _transformer_context(gfs, grid, first, stop, lead, digest):
     return (np.concatenate(channels, axis=-1) if channels else None), digest
 
 
+def _ifs_context(data, grid, first, stop, lead, digest):
+    settings = data.get("ifs_ens")
+    if settings is None or lead not in settings["context_leads"]:
+        return None, digest
+    features, source_hash = load_ifs_context(settings["snapshot"], grid, first, stop, lead)
+    return features, hashlib.sha256((digest + source_hash).encode()).hexdigest()
+
+
 def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     gfs = data["gfs"]
@@ -68,7 +77,8 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                                                     cycle=gfs["cycle_utc"], dual_cycle=gfs.get("dual_cycle", False))
         weather_hash = hashlib.sha256((weather_hash + context_hash).encode()).hexdigest()
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
-    return power, weather, weather_hash, online, context, spatial
+    ifs, weather_hash = _ifs_context(data, grid, start.date(), stop.date(), 1, weather_hash)
+    return power, weather, weather_hash, online, context, spatial, ifs
 
 
 def _available_output(path: Path) -> None:
@@ -136,7 +146,7 @@ def _product_forecasts(cfg, read_end, directory):
     use_context = any(estimator["type"] == "day_transformer" or estimator.get("cycle_evolution")
                       for estimator in estimators)
     if task == "day_ahead":
-        power, weather, weather_hash, online, context, spatial = _load_day_ahead(
+        power, weather, weather_hash, online, context, spatial, ifs = _load_day_ahead(
             data, left, right, use_online=use_online, use_context=use_context,
         )
         _shape_guard(power, weather, cfg, read_days)
@@ -144,7 +154,9 @@ def _product_forecasts(cfg, read_end, directory):
             forecast, replay = _replay_forecast(cfg, directory / source, power, _numeric_digest(power), weather_hash)
         else:
             forecast = fit_day_ahead(cfg, power, weather, make_schedule(cfg, read_end), online=online,
-                                     sequence_weather=context, spatial_weather=spatial)
+                                     sequence_weather=context, spatial_weather=spatial, ifs_weather=ifs)
+        if ifs is not None:
+            forecast.fits[0]["ifs_ens_coverage"] = context_coverage(ifs)
         forecasts = {0: forecast}
     else:
         power, grid, online = _load_power(data, left, right, use_online)
@@ -201,9 +213,12 @@ def _product_forecasts(cfg, read_end, directory):
                 spatial, weather_digests[lead] = _transformer_context(
                     gfs, grid, start, read_end, lead, weather_digests[lead],
                 )
+                ifs, weather_digests[lead] = _ifs_context(data, grid, start, read_end, lead, weather_digests[lead])
                 schedule = make_schedule(cfg, read_end, additional_gap_days=lead - 1)
                 forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead,
-                                                sequence_weather=context, spatial_weather=spatial)
+                                                sequence_weather=context, spatial_weather=spatial, ifs_weather=ifs)
+                if ifs is not None:
+                    forecasts[lead].fits[0]["ifs_ens_coverage"] = context_coverage(ifs)
             weather_hash = hashlib.sha256(json.dumps(weather_digests).encode()).hexdigest()
     return power, forecasts, weather_hash, online, _numeric_digest(power), replay
 
