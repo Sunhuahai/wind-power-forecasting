@@ -63,20 +63,29 @@ def context_coverage(features):
             "covered_hours": int(known.sum()), "covered_target_hours": int(known[:, 6:30].sum())}
 
 
-def import_archive(snapshot, gfs_snapshot, *, workers=12, rolling_and_spatial=False):
-    if rolling_and_spatial:
+def import_archive(snapshot, gfs_snapshot, *, workers=12, rolling_and_spatial=False, rolling_spatial=False):
+    if rolling_spatial:
+        point_hours = ROLLING_NATIVE_LEADS[:0]
+        point_issues = []
+        spatial_hours = ROLLING_NATIVE_LEADS
+        spatial_issues = issue_times(ROLLING_FIRST_ISSUE, ROLLING_STOP_ISSUE)
+    elif rolling_and_spatial:
         point_hours = ROLLING_NATIVE_LEADS
         point_issues = issue_times(ROLLING_FIRST_ISSUE, ROLLING_STOP_ISSUE)
+        spatial_hours = NATIVE_LEADS
         spatial_issues = issue_times(FIRST_ISSUE, STOP_ISSUE)
     else:
         point_hours = NATIVE_LEADS
         point_issues = issue_times(FIRST_ISSUE, STOP_ISSUE)
+        spatial_hours = NATIVE_LEADS
         spatial_issues = []
     db = local_database()
     with db.begin() as handle, handle.connection.cursor() as cursor:
         grid = registered_grid(cursor, gfs_snapshot)
         create_point_table(cursor, TABLE, MEMBERS)
-        point_pending = set(point_issues) - complete_issues(cursor, TABLE, snapshot, grid, point_hours)
+        point_pending = set(point_issues)
+        if point_pending:
+            point_pending -= complete_issues(cursor, TABLE, snapshot, grid, point_hours)
         spatial_pending = set()
         if spatial_issues:
             cursor.execute(f"""
@@ -86,15 +95,15 @@ def import_archive(snapshot, gfs_snapshot, *, workers=12, rolling_and_spatial=Fa
                     wind double precision[] NOT NULL CHECK (cardinality(wind) = 18), PRIMARY KEY ({KEY})
                 )
             """)
-            spatial_pending = set(spatial_issues) - complete_issues(cursor, SPATIAL_TABLE, snapshot, grid, NATIVE_LEADS)
+            spatial_pending = set(spatial_issues) - complete_issues(cursor, SPATIAL_TABLE, snapshot, grid, spatial_hours)
 
     arrays, inits, leads, (lat, lon), (latitude, longitude) = open_wind_archive(STORE, snapshot, grid, MEMBERS)
     if spatial_issues and (not np.array_equal(latitude[lat - 1:lat + 2], grid[0] + np.array([.25, 0., -.25]))
                            or not np.array_equal(longitude[lon - 1:lon + 2], grid[1] + np.array([-.25, 0., .25]))):
         raise ValueError("Unexpected IFS ENS 3×3 coordinate order")
-    point_indices = np.array([leads[int(hour)] for hour in point_hours])
+    point_indices = np.array([leads[int(hour)] for hour in point_hours], dtype=int)
     spatial_indices, tile_lat, tile_lon = (axis.ravel() for axis in np.meshgrid(
-        [leads[int(hour)] for hour in NATIVE_LEADS], np.arange(lat - 1, lat + 2),
+        [leads[int(hour)] for hour in spatial_hours], np.arange(lat - 1, lat + 2),
         np.arange(lon - 1, lon + 2), indexing="ij",
     ))
     requested = sorted(set(point_issues) | set(spatial_issues))
@@ -121,7 +130,7 @@ def import_archive(snapshot, gfs_snapshot, *, workers=12, rolling_and_spatial=Fa
             wind = np.stack((u[point_count:].mean(axis=-1, dtype=np.float64),
                              v[point_count:].mean(axis=-1, dtype=np.float64)), axis=-1).reshape(-1, 18)
             spatial = [(snapshot, *grid, issued, int(lead), fields.tolist())
-                       for lead, fields in zip(NATIVE_LEADS, wind, strict=True) if np.isfinite(fields).all()]
+                       for lead, fields in zip(spatial_hours, wind, strict=True) if np.isfinite(fields).all()]
         return point, spatial
 
     def write(batch):
@@ -144,7 +153,10 @@ if __name__ == "__main__":
     parser.add_argument("snapshot")
     parser.add_argument("--gfs-snapshot", required=True)
     parser.add_argument("--workers", type=int, default=12)
-    parser.add_argument("--rolling-and-spatial", action="store_true",
-                        help="Import early single-point statistics and the 3×3 context in one archive pass")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rolling-and-spatial", action="store_true",
+                      help="Import early single-point statistics and the 3×3 context in one archive pass")
+    mode.add_argument("--rolling-spatial", action="store_true", help="Import the f009–f030 3×3 tiles")
     args = parser.parse_args()
-    import_archive(args.snapshot, args.gfs_snapshot, workers=args.workers, rolling_and_spatial=args.rolling_and_spatial)
+    import_archive(args.snapshot, args.gfs_snapshot, workers=args.workers,
+                   rolling_and_spatial=args.rolling_and_spatial, rolling_spatial=args.rolling_spatial)

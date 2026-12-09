@@ -16,7 +16,7 @@ import polars as pl
 
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import (
-    SCADA_MECHANICAL_COLUMNS, SITE_TZ, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix,
+    SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix,
     training_capacity_kw,
 )
 from windpower.fleet.evaluation import GX_RULE
@@ -25,15 +25,17 @@ from windpower.fleet.experiment_evaluation import (
     ARTIFACT_VERSION, FLEET_KEY, SCORE_SCOPE, prediction_grid, score_experiment_split,
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
-from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead
-from windpower.fleet.features import rolling_scada_physics
+from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead, training_oof_schedule
+from windpower.fleet.features import cross_source_wind, rolling_scada_physics
 from windpower.fleet.gefs_ens_archive import load_gefs_context
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_spatial_context
-from windpower.fleet.rolling_weather import load_rolling_ifs, load_rolling_weather
+from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
+from windpower.fleet.rolling_weather import load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
 from windpower.fleet.runners import source_commit
+from windpower.fleet.ultra_joint import turbine_displacements_km
 
 def _load_power(data, start, stop, use_online):
     scada = data["scada"]
@@ -59,7 +61,7 @@ def _transformer_context(gfs, grid, first, stop, lead, digest):
     return (np.concatenate(channels, axis=-1) if channels else None), digest
 
 
-def _ensemble_context(data, grid, first, stop, lead, digest):
+def _ensemble_context(data, grid, first, stop, lead, digest, *, gfs_context=None):
     channels, audit = [], {}
     sources = (("ifs_ens", load_ifs_context, "ifs_ens_coverage"),
                ("ifs_ens", load_ifs_spatial_context, "ifs_ens_spatial_coverage"),
@@ -74,6 +76,13 @@ def _ensemble_context(data, grid, first, stop, lead, digest):
         digest = hashlib.sha256((digest + source_hash).encode()).hexdigest()
         channels.append(features)
         audit[coverage_key] = context_coverage(features)
+    if ifs := data.get("ifs_ens"):
+        if ifs.get("cross_source_physics", False) and lead in ifs["context_leads"]:
+            if gfs_context is None:
+                raise ValueError("Cross-source wind requires aligned GFS 18Z context")
+            physics = cross_source_wind(gfs_context, channels[0], channels[-1] if "gefs_ens" in data else None)
+            channels.append(physics)
+            audit["cross_source_wind_coverage"] = context_coverage(physics)
     return (np.concatenate(channels, axis=-1) if channels else None), digest, audit
 
 
@@ -88,7 +97,8 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                                                     cycle=gfs["cycle_utc"], dual_cycle=gfs.get("dual_cycle", False))
         weather_hash = hashlib.sha256((weather_hash + context_hash).encode()).hexdigest()
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
-    ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash)
+    ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash,
+                                                               gfs_context=context)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit
 
 
@@ -141,6 +151,147 @@ def _numeric_digest(values):
     return hashlib.sha256(np.asarray(values, dtype="<f8", order="C").tobytes()).hexdigest()
 
 
+def _load_ultra_inputs(cfg, grid, left, right):
+    data, model = cfg.document["data"], cfg.document["model"]
+    weather, weather_hash = None, None
+    params = model["params"]
+    assimilate = params.get("nacelle_gfs_assimilation", False)
+    mechanics = params.get("scada_pitch_rotor", False)
+    graph = params.get("advection_graph_attn", False)
+    ifs_rolling = data.get("ifs_ens_rolling_snapshot")
+    options, audit = {}, {}
+    if gfs := data.get("gfs"):
+        horizons = np.asarray(ULTRA_LEADS) // STEP_MINUTES
+        if assimilate:
+            weather, weather_hash, gfs_reference = load_rolling_weather(
+                gfs["snapshot"], grid, left, right, horizons, assimilation=True,
+            )
+        else:
+            weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right, horizons)
+    if assimilate or mechanics:
+        scada = data["scada"]
+        fields = (("nacelle_wind_speed_ms",) if assimilate else ()) + (SCADA_MECHANICAL_COLUMNS if mechanics else ())
+        observations, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, left, right, fields,
+                                           all_partitions=scada["partition"] is None)
+        physical = rolling_scada_physics(nacelle=observations[..., 0] if assimilate else None,
+                                        mechanics=observations[..., -4:] if mechanics else None)
+        if assimilate:
+            physical["gfs_reference"] = gfs_reference
+        if ifs_rolling is not None:
+            extra, reference, source_hash, *direction = load_rolling_ifs(
+                ifs_rolling, grid, left, right, horizons, weather, include_direction=graph,
+            )
+            physical["ifs_reference"] = reference
+            weather = np.concatenate((weather, extra), axis=-1)
+            weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
+            known = np.isfinite(extra[..., :4]).all(axis=-1)
+            audit["ifs_ens_rolling_coverage"] = {
+                "covered_targets": int(known.sum()), "expected_targets": known.size,
+                "covered_references": int(np.isfinite(reference).sum()), "expected_references": len(known),
+            }
+            if data.get("ifs_ens_rolling_spatial", False):
+                spatial, source_hash = load_rolling_ifs_spatial(ifs_rolling, grid, left, right, horizons)
+                weather = np.concatenate((weather, spatial), axis=-1)
+                weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
+                present = np.isfinite(spatial).all(axis=-1)
+                audit["ifs_ens_rolling_spatial_coverage"] = {
+                    "covered_targets": int(present.sum()), "expected_targets": present.size,
+                }
+            if graph:
+                wind, = direction
+                delivery = os.environ.get("WINDPOWER_FLEET_DELIVERY")
+                if not delivery:
+                    raise ValueError("Set WINDPOWER_FLEET_DELIVERY to the verified fleet delivery for advection geometry")
+                if not np.isfinite(wind).all():
+                    raise ValueError("Advection graph requires IFS wind direction at every rolling issue")
+                coordinates = confirmed_coordinates(Path(delivery), scada | {"turbines": data["turbines"]})
+                relative = turbine_displacements_km(coordinates, data["turbines"])
+                options["advection"] = (wind, relative)
+                audit["advection_geometry_sha256"] = _numeric_digest(relative)
+        options["physical"] = physical
+    if params.get("curtailment_gating_enabled", False):
+        scada = data["scada"]
+        train_end = datetime.combine(cfg.windows.train_end_exclusive, time.min)
+        observations, _ = read_scada_matrix(
+            scada | {"turbines": data["turbines"]}, left, train_end, ("nacelle_wind_speed_ms",),
+            all_partitions=scada["partition"] is None,
+        )
+        options["training_nacelle"] = observations[..., 0]
+    return weather, weather_hash, options, audit
+
+
+def calibrate_ultra_residual(config_path, receipt, *, half_life_hours=36.):
+    """Fit damping from new forward-fold predictions made wholly inside training."""
+    started = perf_counter()
+    cfg = parse_experiment_config(config_path.read_bytes())
+    config = cfg.document
+    if config["task"] != "ultra_short" or config["product"].get("online_residual_ema") or half_life_hours <= 0.:
+        raise ValueError("Residual calibration needs an uncorrected ultra-short config and a positive half life")
+    windows = cfg.windows
+    left, right = (datetime.combine(day, time.min) for day in (windows.train_start, windows.train_end_exclusive))
+    power, grid, _ = _load_power(config["data"], left, right, False)
+    _shape_guard(power, None, cfg, (right - left).days)
+    weather, weather_hash, options, _ = _load_ultra_inputs(cfg, grid, left, right)
+    folds = training_oof_schedule(cfg, 42, 2)
+    forecasts = fit_ultra_short(cfg, power, folds, weather=weather, **options)
+    period = slice(folds[0].prediction.start, folds[-1].prediction.stop)
+    capacity = training_capacity_kw(power[folds[0].training].sum(axis=1))
+    estimates = np.stack([forecasts[lead].turbines_kw[period] for lead in ULTRA_LEADS])
+    damping, diagnostics = fit_residual_damping(power[period], estimates, np.asarray(ULTRA_LEADS) // STEP_MINUTES,
+                                                capacity, half_life_hours)
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(receipt, {
+        "source_config_sha256": cfg.sha256, "forecast_sha256": _numeric_digest(estimates),
+        "scada_sha256": _numeric_digest(power), "weather_sha256": weather_hash,
+        "half_life_hours": half_life_hours, "damping": damping, "fleet_capacity_kw": capacity,
+        "elapsed_seconds": perf_counter() - started,
+        "train_end_exclusive": windows.train_end_exclusive.isoformat(),
+        "folds": [{"fit_end_exclusive": (left + timedelta(minutes=STEP_MINUTES * fold.training.stop)).isoformat(),
+                   "forecast_start": (left + timedelta(minutes=STEP_MINUTES * fold.prediction.start)).isoformat(),
+                   "forecast_end_exclusive": (left + timedelta(minutes=STEP_MINUTES * fold.prediction.stop)).isoformat()}
+                  for fold in folds],
+        **diagnostics,
+    })
+    return receipt
+
+
+def _replay_ultra_residual(cfg, source, power, data_hash):
+    from windpower.fleet.experiment_comparison import _align, _load_manifest
+
+    manifest, registered = _load_manifest(source)
+    config = cfg.document
+    if (manifest["scored_splits"] != ["validation"] or manifest["test_unlocked"]
+            or manifest["data_sha256"] != data_hash or manifest.get("fleet_prediction_source")):
+        raise ValueError("Residual replay needs a validation-only turbine panel on the same SCADA archive")
+    options = config["product"]["online_residual_ema"]
+    base = {key: value for key, value in config.items() if key not in {"experiment_id", "product"}}
+    reference = {key: value for key, value in registered.document.items() if key not in {"experiment_id", "product"}}
+    product = {key: value for key, value in config["product"].items() if key != "online_residual_ema"}
+    if base != reference or product != registered.document["product"]:
+        raise ValueError("Residual replay must preserve the source experiment settings")
+    first, stop = cfg.windows.splits(False)["validation"]
+    turbines = config["data"]["turbines"]
+    begin = (first - cfg.windows.train_start).days * STEPS_PER_DAY
+    period = slice(begin, begin + (stop - first).days * STEPS_PER_DAY)
+    raw = []
+    for lead in ULTRA_LEADS:
+        grid = prediction_grid(turbines, first, stop, task="ultra_short", lead=lead)
+        actual, predicted = _align(source, "validation", grid, first, stop, len(turbines), lead=lead)
+        if not np.array_equal(actual, power[period], equal_nan=True):
+            raise ValueError("Frozen rolling forecasts use different observations")
+        raw.append(predicted)
+    corrected = apply_residual_ema(power[period], np.stack(raw), np.asarray(ULTRA_LEADS) // STEP_MINUTES,
+                                   manifest["training_capacity_kw"]["fleet_sum_kw"], options["half_life_hours"],
+                                   options["damping"])
+    records = [{"online_residual_ema": options, "network_fits": 0, "initial_state": "zero"}]
+    forecasts = {}
+    for lead, predicted in zip(ULTRA_LEADS, corrected, strict=True):
+        panel = np.full_like(power, np.nan)
+        panel[period] = predicted
+        forecasts[lead] = DayAheadForecast(panel, None, records)
+    return forecasts, manifest
+
+
 def _product_forecasts(cfg, read_end, directory):
     config = cfg.document
     task, data = config["task"], config["data"]
@@ -173,50 +324,14 @@ def _product_forecasts(cfg, read_end, directory):
         power, grid, online = _load_power(data, left, right, use_online)
         _shape_guard(power, None, cfg, read_days)
         if task == "ultra_short":
-            weather, weather_hash = None, None
-            params = model["params"]
-            assimilate = params.get("nacelle_gfs_assimilation", False)
-            mechanics = params.get("scada_pitch_rotor", False)
-            ifs_rolling = data.get("ifs_ens_rolling_snapshot")
-            options = {}
-            if gfs := data.get("gfs"):
-                horizons = np.asarray(ULTRA_LEADS) // STEP_MINUTES
-                if assimilate:
-                    weather, weather_hash, gfs_reference = load_rolling_weather(
-                        gfs["snapshot"], grid, left, right, horizons, assimilation=True,
-                    )
-                else:
-                    weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right, horizons)
-            if assimilate or mechanics:
-                scada = data["scada"]
-                fields = (("nacelle_wind_speed_ms",) if assimilate else ()) + (SCADA_MECHANICAL_COLUMNS if mechanics else ())
-                observations, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, left, right, fields,
-                                                   all_partitions=scada["partition"] is None)
-                physical = rolling_scada_physics(nacelle=observations[..., 0] if assimilate else None,
-                                                mechanics=observations[..., -4:] if mechanics else None)
-                if assimilate:
-                    physical["gfs_reference"] = gfs_reference
-                if ifs_rolling is not None:
-                    extra, physical["ifs_reference"], source_hash = load_rolling_ifs(ifs_rolling, grid, left, right, horizons, weather)
-                    weather = np.concatenate((weather, extra), axis=-1)
-                    weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
-                options["physical"] = physical
-            if params.get("curtailment_gating_enabled", False):
-                scada = data["scada"]
-                train_end = datetime.combine(cfg.windows.train_end_exclusive, time.min)
-                observations, _ = read_scada_matrix(
-                    scada | {"turbines": data["turbines"]}, left, train_end, ("nacelle_wind_speed_ms",),
-                    all_partitions=scada["partition"] is None,
-                )
-                options["training_nacelle"] = observations[..., 0]
-            forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end), weather=weather, **options)
-            if ifs_rolling is not None:
-                known = np.isfinite(extra[..., :4]).all(axis=-1)
-                next(iter(forecasts.values())).fits[0]["ifs_ens_rolling_coverage"] = {
-                    "covered_targets": int(known.sum()), "expected_targets": known.size,
-                    "covered_references": int(np.isfinite(physical["ifs_reference"]).sum()),
-                    "expected_references": len(known),
-                }
+            if ema := config["product"].get("online_residual_ema"):
+                forecasts, replay = _replay_ultra_residual(cfg, directory / ema["source_run"], power, _numeric_digest(power))
+                weather_hash = replay["weather_sha256"]
+            else:
+                weather, weather_hash, options, audit = _load_ultra_inputs(cfg, grid, left, right)
+                forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end), weather=weather, **options)
+                if audit:
+                    next(iter(forecasts.values())).fits[0].update(audit)
         else:
             forecasts, weather_digests = {}, {}
             gfs = data["gfs"]
@@ -237,7 +352,7 @@ def _product_forecasts(cfg, read_end, directory):
                     gfs, grid, start, read_end, lead, weather_digests[lead],
                 )
                 ensemble_weather, weather_digests[lead], audit = _ensemble_context(
-                    data, grid, start, read_end, lead, weather_digests[lead],
+                    data, grid, start, read_end, lead, weather_digests[lead], gfs_context=context,
                 )
                 schedule = make_schedule(cfg, read_end, additional_gap_days=lead - 1)
                 forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead,
@@ -270,7 +385,8 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
     out_dir = out_dir if out_dir is not None else Path("runs") / config["experiment_id"]
     _available_output(out_dir)
     commit = source_commit()
-    replay_from = config["evaluation"].get("replay_from")
+    replay_from = (config["evaluation"].get("replay_from")
+                   or config.get("product", {}).get("online_residual_ema", {}).get("source_run"))
     if replay_from and (unlock_test or replay_from == config["experiment_id"]):
         raise ValueError("Evaluation replay requires a different validation-only experiment")
 

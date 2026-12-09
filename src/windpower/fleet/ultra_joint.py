@@ -19,6 +19,14 @@ PHYSICAL_LAGS = {"nacelle": np.array([1, 2, 3, 6]), "pitch_mean": np.array([1, 2
 WEATHER_REFERENCES = ("gfs_reference", "ifs_reference")
 
 
+def turbine_displacements_km(coordinates, turbines):
+    """Query-minus-key offsets in the local east/north tangent plane."""
+    lat, lon = np.deg2rad([coordinates[name] for name in turbines]).T
+    east, north = lon * np.cos(lat.mean()), lat
+    xy = 6371.0088 * np.column_stack((east, north))
+    return (xy[:, None] - xy[None, :]).astype(np.float32)
+
+
 def issue_physical_history(physical, issues):
     if np.any(issues < max(PHYSICAL_LAGS[name][-1] for name in physical if name not in WEATHER_REFERENCES)):
         raise ValueError("Joint physical SCADA inputs require pre-issue history")
@@ -108,7 +116,7 @@ def _training_health(config, power, training_nacelle, training, targets, labels)
     }
 
 
-def _joint_window(config, power, weather, window, horizons, *, training_nacelle=None, physical=None):
+def _joint_window(config, power, weather, window, horizons, *, training_nacelle=None, physical=None, advection=None):
     product = config.document["product"]
     model = config.document["model"]
     settings = model["params"]
@@ -178,6 +186,10 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
         arrays[f"{name}_clock"] = clock.astype(np.float32)
         arrays[f"{name}_latest"] = np.where(np.isfinite(latest), latest, 0.).astype(np.float32)
         arrays[f"{name}_wind"] = standardize_wind(weather[indices])
+        if advection is not None:
+            arrays[f"{name}_direction"] = advection[0][indices].astype(np.float32)
+    if advection is not None:
+        arrays["relative_km"] = advection[1]
     if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
         result = _run_sequence_worker(python, "joint_rolling_network.py", settings, arrays)
         predictions, runtime = result["predictions"], json.loads(result["runtime"].item())
@@ -199,14 +211,14 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
     return infer, latest, predictions, record
 
 
-def _forecast_maps(config, power, weather, schedule, horizons, *, training_nacelle=None, physical=None):
+def _forecast_maps(config, power, weather, schedule, horizons, *, training_nacelle=None, physical=None, advection=None):
     first, stop = schedule[0].prediction.start, schedule[-1].prediction.stop
     modeled = np.full((len(horizons), stop - first, power.shape[1]), np.nan)
     persistence = np.full_like(modeled, np.nan)
     records = []
     for window in schedule:
         issues, latest, curves, fit = _joint_window(config, power, weather, window, horizons,
-                                                    training_nacelle=training_nacelle, physical=physical)
+                                                    training_nacelle=training_nacelle, physical=physical, advection=advection)
         for index, horizon in enumerate(horizons):
             targets = issues + horizon
             inside = (targets >= window.prediction.start) & (targets < window.prediction.stop)
@@ -234,7 +246,7 @@ def calibrate_joint_weights(config, power, weather, horizons, *, physical=None):
                                "forward_fits": records}
 
 
-def fit_ultra_joint(config, power, schedule, weather, leads, horizons, *, training_nacelle=None, physical=None):
+def fit_ultra_joint(config, power, schedule, weather, leads, horizons, *, training_nacelle=None, physical=None, advection=None):
     settings = config.document["product"]["lead_blend"]
     if "frozen_alpha" in settings:
         alpha = np.asarray(settings["frozen_alpha"])
@@ -248,7 +260,7 @@ def fit_ultra_joint(config, power, schedule, weather, leads, horizons, *, traini
     else:
         training_nacelle = None
     baseline, modeled, records = _forecast_maps(config, power, weather, schedule, horizons,
-                                                training_nacelle=training_nacelle, physical=physical)
+                                                training_nacelle=training_nacelle, physical=physical, advection=advection)
     forecasts = rolling_soft_blend(baseline, modeled, alpha)
     records[0]["lead_blend_calibration"] = calibration
     first, stop = schedule[0].prediction.start, schedule[-1].prediction.stop

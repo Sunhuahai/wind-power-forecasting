@@ -70,6 +70,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         raise ValueError("The registered training gap must precede the validation window")
 
     task = document["task"]
+    if ema := document.get("product", {}).get("online_residual_ema"):
+        if (task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
+                or ema["source_run"] == document["experiment_id"]):
+            raise ValueError("Online residual EMA needs a different frozen joint rolling run")
     ensemble = document["model"].get("ensemble", {})
     weights_by_lead = ensemble.get("frozen_weights_by_lead", {})
     if weights_by_lead and task != "medium_term":
@@ -86,6 +90,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         or not document["model"]["params"].get("nacelle_gfs_assimilation", False)
     ):
         raise ValueError("Rolling IFS ENS requires the joint ultra-short model with nacelle/GFS assimilation")
+    if document["data"].get("ifs_ens_rolling_spatial", False) and "ifs_ens_rolling_snapshot" not in document["data"]:
+        raise ValueError("Rolling IFS 3×3 requires a pinned rolling IFS snapshot")
     context_keys = ("spatial_context_leads", "laf_context_leads", "density_context_leads")
     for leads in (gfs[key] for key in context_keys if key in gfs):
         estimators = (document["model"], *ensemble.get("members", ()))
@@ -99,6 +105,9 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))
                 or document["features"]["missing_policy"] != "allow_feature_nan"):
             raise ValueError("IFS ENS requires missing-aware LightGBM/Transformer fusion for D+1 or medium D+4")
+        if ifs.get("cross_source_physics", False) and (gfs.get("cycle_utc") != 18
+                or ("gefs_ens" in document["data"]) != (task == "medium_term")):
+            raise ValueError("Cross-source physics requires GFS 18Z and GEFS only for medium D+4")
     if gefs := document["data"].get("gefs_ens"):
         if ifs is None or gefs["context_leads"] != ifs["context_leads"]:
             raise ValueError("GEFS ENS requires IFS ENS on the same D+1 or D+4 context")
@@ -137,6 +146,11 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
         if model["params"].get("fleet_attention", False) and model["params"]["hidden_size"] % 4:
             raise ValueError("Joint fleet attention requires hidden_size divisible by four")
         params = model["params"]
+        if params.get("advection_graph_attn", False) and (
+            "ifs_ens_rolling_snapshot" not in document["data"] or params.get("fleet_attention", False)
+            or params["hidden_size"] % 4 or "frozen_alpha" not in settings["lead_blend"]
+        ):
+            raise ValueError("Advection graph needs rolling IFS, four attention heads, and a frozen lead blend")
         wind_aux = params.get("wind_aux_weight", 0.)
         if wind_aux and not params.get("nacelle_gfs_assimilation", False):
             raise ValueError("Wind and availability training requires registered nacelle SCADA assimilation")

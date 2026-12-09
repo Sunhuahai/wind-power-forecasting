@@ -386,6 +386,33 @@ torch.testing.assert_close(net(*inputs), power)
     assert result.returncode == 0, result.stderr
 
 
+def test_joint_advection_projects_offsets_and_starts_with_zero_attention_output(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+m = runpy.run_path(sys.argv[1])
+relative = torch.tensor([[[0., 0.], [-2., 0.]], [[2., 0.], [0., 0.]]])
+wind = torch.tensor([[1., 0.], [0., 1.]])
+edges = m['project_advection'](wind, relative)
+torch.testing.assert_close(edges[:, 1, 0], torch.tensor([[2., 0., 2.], [0., -2., 2.]]))
+net = m['build_joint_network'](4, 1, 2, 3, 8, advection_graph=True)
+history = torch.arange(16.).reshape(1, 2, 8)[:, :, :4].expand(2, -1, -1)
+args = history, torch.zeros(2, 2), torch.zeros(2, 3, 1), torch.ones(2, 2) / 2, torch.ones(2)
+estimate = net(*args, edges)
+assert torch.count_nonzero(net.fleet_attention.out_proj.weight) == 0
+torch.testing.assert_close(estimate[0], estimate[1], rtol=0, atol=0)
+estimate[0].sum().backward()
+assert net.fleet_attention.out_proj.weight.grad.abs().sum() > 0
+with torch.no_grad():
+    net.fleet_attention.out_proj.weight.copy_(torch.eye(8))
+assert not torch.equal(*net(*args, edges))
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_joint_rolling_early_stopping_restores_the_best_epoch_on_cpu(torch_python):
     module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
     result = run([torch_python, "-c", """

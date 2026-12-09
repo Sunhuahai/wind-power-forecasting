@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 
 from windpower.fleet.data import SITE_TZ
-from windpower.fleet.rolling_weather import rolling_assimilation, rolling_ifs_inputs, rolling_weather_features
+from windpower.fleet.rolling_weather import (
+    rolling_assimilation, rolling_ifs_inputs, rolling_ifs_spatial_inputs, rolling_weather_features,
+)
 
 
 def test_rolling_wind_selects_newest_public_forecast_at_issue():
@@ -69,3 +71,17 @@ def test_rolling_ifs_switches_at_09z_and_keeps_one_issue_for_every_target():
     masked = rolling_ifs_inputs(missing, first, first + timedelta(days=1), np.array([1, 24]))
     np.testing.assert_array_equal(masked[:first_new], forecast[:first_new])
     assert masked[first_new, 0, 2] == 109. and np.isnan(masked[first_new, 1:]).all()
+
+
+def test_rolling_ifs_spatial_uses_same_publication_cut_and_does_not_backfill_missing_tiles():
+    first = datetime(2025, 1, 10)
+    previous = datetime(2025, 1, 9, tzinfo=UTC)
+    current = datetime(2025, 1, 10, tzinfo=UTC)
+    tile = np.zeros((3, 3, 2))
+    tile[..., 0] = [1., 2., 3.]
+    rows = [(issued, hour, (factor * tile).ravel()) for issued, factor in ((previous, 1.), (current, 2.))
+            for hour in range(9, 40, 3) if (issued, hour) != (current, 12)]
+    result = rolling_ifs_spatial_inputs(rows, first, first + timedelta(days=1), np.array([1, 24]))
+    assert result[101, 1, 0] == 2.
+    assert np.isnan(result[102]).all()
+    assert result[137, 0, 0] == 4.

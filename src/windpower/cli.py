@@ -284,4 +284,14 @@ def compare_exp(
     typer.echo(comparison_markdown(comparison))
 
 
+@app.command('calibrate-ultra-residual')
+def calibrate_ultra_residual_cmd(config: Path, receipt: Path, half_life_hours: float = 36.):
+    """用训练期前向折拟合超短期在线残差观测器的阻尼系数。"""
+    from windpower.fleet.experiment import calibrate_ultra_residual
+
+    with _data_errors():
+        result = calibrate_ultra_residual(config, receipt, half_life_hours=half_life_hours)
+    typer.echo(str(result))
+
+
 if __name__=='__main__':app()

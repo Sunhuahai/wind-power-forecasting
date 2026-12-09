@@ -9,9 +9,18 @@ from time import perf_counter
 import numpy as np
 
 
+def project_advection(direction, relative_km):
+    import torch
+
+    u, v = direction[:, :, None, None].unbind(1)
+    dx, dy = relative_km.unbind(-1)
+    r = torch.hypot(dx, dy).expand(len(direction), -1, -1)
+    return torch.stack((u * dx + v * dy, -v * dx + u * dy, r), dim=-1)
+
+
 def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
                         weather_temporal_conv=False, fleet_attention=False, bounded_residual_head=False,
-                        wind_auxiliary=False, physics=None):
+                        wind_auxiliary=False, physics=None, advection_graph=False):
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -23,7 +32,8 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
             self.turbine = nn.Embedding(turbines, width)
             self.lead = nn.Embedding(horizons, width)
             self.weather = nn.Linear(weather_width, width)
-            self.fleet = nn.Linear(width, width)
+            if not advection_graph:
+                self.fleet = nn.Linear(width, width)
             self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.GELU(), nn.Linear(width, 1))
             if weather_temporal_conv:
                 bottleneck = min(width, 16)
@@ -31,9 +41,13 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
                 self.weather_conv = nn.ModuleList(nn.Conv1d(bottleneck, bottleneck, k, padding=k // 2) for k in (3, 5))
                 self.weather_up = nn.Linear(bottleneck, width)
                 self.weather_norm = nn.LayerNorm(width)
-            if fleet_attention:
+            if fleet_attention or advection_graph:
                 self.fleet_attention = nn.MultiheadAttention(width, 4, batch_first=True)
                 self.fleet_norm = nn.LayerNorm(width)
+            if advection_graph:
+                self.advection_bias = nn.Sequential(nn.Linear(3, 8), nn.GELU(), nn.Linear(8, 4))
+                nn.init.zeros_(self.fleet_attention.out_proj.weight)
+                nn.init.zeros_(self.fleet_attention.out_proj.bias)
             if wind_auxiliary:
                 self.wind_head = nn.Linear(width, 1)
             if physics is not None:
@@ -61,11 +75,15 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
             availability = 1.1 * (baseline_logit[..., None] + self.availability_head(state).squeeze(-1)).sigmoid()
             return (availability * healthy / capacity[:, None]).clamp(0., 1.)
 
-        def forward(self, history, clock, wind, latest, capacity):
+        def forward(self, history, clock, wind, latest, capacity, advection=None):
             phase = clock[:, None, :].expand(-1, history.shape[1], -1)
             local = self.local(torch.cat((history, phase), dim=-1)) + self.turbine.weight
             weather = self.weather_encoding(wind)
-            if fleet_attention:
+            if advection_graph:
+                bias = self.advection_bias(advection).permute(0, 3, 1, 2).flatten(0, 1)
+                shared, _ = self.fleet_attention(local, local, local, attn_mask=bias, need_weights=False)
+                state = self.fleet_norm(local + shared)
+            elif fleet_attention:
                 conditioned = local + weather[:, :1]
                 shared, _ = self.fleet_attention(conditioned, conditioned, local, need_weights=False)
                 state = self.fleet_norm(local + self.fleet(shared))
@@ -158,6 +176,10 @@ def train_joint_rolling(arrays, settings):
     physics = None
     if settings.get("physics_power_synthesis", False):
         physics = {name: tensors[name] for name in ("power_curves", "wind_mean", "wind_scale", "curve_start", "curve_inv_step")}
+    advection_graph = settings.get("advection_graph_attn", False)
+    if advection_graph:
+        advection = {part: project_advection(tensors[f"{part}_direction"], tensors["relative_km"])
+                     for part in ("train", "future", "inner") if f"{part}_history" in tensors}
     patience = settings.get("early_stopping_rounds")
     original = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
@@ -171,7 +193,7 @@ def train_joint_rolling(arrays, settings):
                                       weather_temporal_conv=settings.get("weather_temporal_conv", False),
                                       fleet_attention=settings.get("fleet_attention", False),
                                       bounded_residual_head=settings.get("bounded_residual_head", False),
-                                      wind_auxiliary=bool(wind_weight), physics=physics).to(device)
+                                      wind_auxiliary=bool(wind_weight), physics=physics, advection_graph=advection_graph).to(device)
             optimizer = torch.optim.AdamW(net.parameters(), lr=settings["learning_rate"])
             cosine = settings.get("cosine_lr", False)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=settings["epochs"]) if cosine else None
@@ -179,6 +201,8 @@ def train_joint_rolling(arrays, settings):
 
             def predict(part, indices):
                 inputs = [tensors[f"{part}_{name}"][indices] for name in ("history", "clock", "wind", "latest")]
+                if advection_graph:
+                    return net(*inputs, capacity, advection[part][indices])
                 return net(*inputs, capacity)
 
             def predict_batches(part):

@@ -64,6 +64,14 @@ def test_joint_ifs_bias_uses_previous_nacelle_and_current_asof_ifs():
     np.testing.assert_array_equal(history[0, :, -2:], [[3., 2.], [3., 2.]])
 
 
+def test_turbine_displacements_point_from_key_to_query():
+    coords = {"east": (25., 110.01), "west": (25., 110.), "north": (25.01, 110.)}
+    offsets = ultra_joint.turbine_displacements_km(coords, ("west", "east", "north"))
+    np.testing.assert_allclose(offsets[1, 0], [1.008, 0.], atol=.002)
+    np.testing.assert_allclose(offsets[2, 0], [0., 1.112], atol=.002)
+    np.testing.assert_array_equal(offsets, -offsets.transpose(1, 0, 2))
+
+
 def test_joint_realtime_availability_uses_only_completed_power_and_wind():
     power = np.full((20, 2), 20.)
     wind = np.full_like(power, 5.)

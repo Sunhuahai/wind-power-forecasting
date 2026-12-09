@@ -47,6 +47,7 @@
           }
         },
         "ifs_ens_rolling_snapshot": {"type": "string", "minLength": 1},
+        "ifs_ens_rolling_spatial": {"type": "boolean", "default": false},
         "ifs_ens": {
           "type": "object",
           "additionalProperties": false,
@@ -54,6 +55,7 @@
           "properties": {
             "snapshot": {"type": "string", "minLength": 1},
             "spatial_context": {"type": "boolean", "default": false},
+            "cross_source_physics": {"type": "boolean", "default": false},
             "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,
                               "items": {"enum": [1, 4]}}
           }
@@ -92,6 +94,16 @@
         "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
         "training_issue_stride": {"type": "integer", "minimum": 1},
         "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10},
+        "online_residual_ema": {
+          "type": "object", "additionalProperties": false,
+          "required": ["source_run", "half_life_hours", "damping", "calibration_sha256"],
+          "properties": {
+            "source_run": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
+            "half_life_hours": {"type": "number", "exclusiveMinimum": 0},
+            "damping": {"type": "number", "minimum": 0, "maximum": 0.5},
+            "calibration_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
         "lead_blend": {
           "type": "object", "additionalProperties": false,
           "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_alpha", "weight_source"]}],
@@ -288,6 +300,7 @@
         "scada_pitch_rotor": {"type": "boolean", "default": false},
         "weather_temporal_conv": {"type": "boolean", "default": false},
         "fleet_attention": {"type": "boolean", "default": false},
+        "advection_graph_attn": {"type": "boolean", "default": false},
         "bounded_residual_head": {"type": "boolean", "default": false},
         "cosine_lr": {"type": "boolean", "default": false},
         "seeds": {"type": "array", "minItems": 1, "uniqueItems": true,

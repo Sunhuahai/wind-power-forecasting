@@ -11,7 +11,8 @@ import numpy as np
 from windpower.data.scada_grid import STEP_MINUTES
 from windpower.fleet.data import DAY, GFS_SEVEN_DAY_TABLE, GFS_WIND_TILES_TABLE, HOUR, SITE_TZ, local_database
 from windpower.fleet.ensemble_archive import PUBLICATION_LAG, STATISTICS, issue_times
-from windpower.fleet.ifs_ens_archive import MEMBERS, TABLE
+from windpower.fleet.gfs_spatial import spatial_wind_features
+from windpower.fleet.ifs_ens_archive import MEMBERS, SPATIAL_TABLE, TABLE
 
 HOUR_STEPS = 60 // STEP_MINUTES
 IFS_HOURS = np.arange(9, 40, 3)
@@ -85,40 +86,56 @@ def load_rolling_weather(snapshot, grid, first, stop, horizons, *, assimilation=
     return weather, digest
 
 
-def rolling_ifs_inputs(rows, first, stop, horizons):
-    """Select the as-of 00Z once per issue and interpolate all targets on that run."""
+def _rolling_ifs_cycles(first, stop):
     left, right = (stamp.replace(tzinfo=SITE_TZ).astimezone(UTC) for stamp in (first, stop))
     tick = timedelta(minutes=STEP_MINUTES)
-    first_cycle = (left - PUBLICATION_LAG).date()
-    stop_cycle = (right - tick - PUBLICATION_LAG).date() + DAY
+    return left, right, tick, (left - PUBLICATION_LAG).date(), (right - tick - PUBLICATION_LAG).date() + DAY
+
+
+def _interpolate_rolling_ifs(rows, first, stop, horizons, width):
+    left, right, tick, first_cycle, stop_cycle = _rolling_ifs_cycles(first, stop)
     inits = issue_times(first_cycle, stop_cycle)
-    native = np.full((len(inits), len(IFS_HOURS), 4), np.nan)
-    for issued, hour, u, v, speed, spread, count in rows:
+    native = np.full((len(inits), len(IFS_HOURS), width), np.nan)
+    for issued, hour, values in rows:
         utc = issued.astimezone(UTC)
-        if (utc.time() != time.min or not first_cycle <= utc.date() < stop_cycle or hour not in IFS_HOURS
-                or not np.isfinite((u, v, speed, spread)).all() or not 1 <= count <= MEMBERS):
-            raise ValueError("Invalid rolling IFS ENS issue, lead or statistics")
-        native[(utc.date() - first_cycle).days, (hour - IFS_HOURS[0]) // 3] = u, v, speed, spread
+        if utc.time() != time.min or not first_cycle <= utc.date() < stop_cycle or hour not in IFS_HOURS:
+            raise ValueError("Invalid rolling IFS ENS issue or lead")
+        native[(utc.date() - first_cycle).days, (hour - IFS_HOURS[0]) // 3] = values
     slot = (left - inits[0]) // tick + np.arange((right - left) // tick)
     cycle = (slot - PUBLICATION_LAG // tick) // (DAY // tick)
     lead = slot - cycle * (DAY // tick)
-    lower, offset = np.divmod(lead[:, None] + np.r_[0, horizons] - IFS_HOURS[0] * HOUR_STEPS, 3 * HOUR_STEPS)
+    lower, offset = np.divmod(lead[:, None] + horizons - IFS_HOURS[0] * HOUR_STEPS, 3 * HOUR_STEPS)
     lo, hi = native[cycle[:, None], lower], native[cycle[:, None], lower + (offset > 0)]
     return lo + (hi - lo) * (offset[..., None] / (3 * HOUR_STEPS))
 
 
-def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs):
-    left, right = (stamp.replace(tzinfo=SITE_TZ).astimezone(UTC) for stamp in (first, stop))
-    first_cycle = (left - PUBLICATION_LAG).date()
-    stop_cycle = (right - timedelta(minutes=STEP_MINUTES) - PUBLICATION_LAG).date() + DAY
+def rolling_ifs_inputs(rows, first, stop, horizons):
+    """Select the as-of 00Z once per issue and interpolate all targets on that run."""
+    def values():
+        for issued, hour, u, v, speed, spread, count in rows:
+            if not np.isfinite((u, v, speed, spread)).all() or not 1 <= count <= MEMBERS:
+                raise ValueError("Invalid rolling IFS ENS statistics")
+            yield issued, hour, (u, v, speed, spread)
+    return _interpolate_rolling_ifs(values(), first, stop, np.r_[0, horizons], 4)
+
+
+def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop):
+    *_, first_cycle, stop_cycle = _rolling_ifs_cycles(first, stop)
     with local_database().connect() as db, db.connection.cursor() as cursor:
         rows = cursor.execute(f"""
-            SELECT issued_at, lead_hour, {', '.join(STATISTICS[:4])}, member_count FROM {TABLE}
+            SELECT issued_at, lead_hour, {fields} FROM {table}
             WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND issued_at >= %s AND issued_at < %s
               AND lead_hour = ANY(%s)
             ORDER BY issued_at, lead_hour
         """, (snapshot, *grid, datetime.combine(first_cycle, time.min, UTC), datetime.combine(stop_cycle, time.min, UTC),
               IFS_HOURS.tolist())).fetchall()
+    digest = hashlib.sha256(json.dumps([snapshot, grid, rows], default=str, separators=(",", ":")).encode()).hexdigest()
+    return rows, digest
+
+
+def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs, *, include_direction=False):
+    fields = f"{', '.join(STATISTICS[:4])}, member_count"
+    rows, digest = _rolling_ifs_rows(TABLE, fields, snapshot, grid, first, stop)
     raw = rolling_ifs_inputs(rows, first, stop, horizons)
     if not np.isfinite(raw).any():
         raise ValueError("No IFS ENS weather is visible at the rolling issues in this window")
@@ -128,5 +145,26 @@ def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs):
     reference = raw[:, 0, 2]
     channels = np.concatenate((speed[..., None], direction, spread[..., None],
                                (speed - gfs[..., 0])[..., None], (speed - reference[:, None])[..., None]), axis=-1)
-    digest = hashlib.sha256(json.dumps([snapshot, grid, rows], default=str, separators=(",", ":")).encode()).hexdigest()
+    if include_direction:
+        current_uv = raw[:, 0, :2]
+        current_speed = np.hypot(current_uv[:, 0], current_uv[:, 1])[:, None]
+        propagation = np.divide(current_uv, current_speed, out=np.zeros_like(current_uv), where=current_speed != 0.)
+        return channels, reference, digest, propagation
     return channels, reference, digest
+
+
+def rolling_ifs_spatial_inputs(rows, first, stop, horizons):
+    tiles = np.asarray([wind for _, _, wind in rows], dtype=float).reshape(-1, 3, 3, 2)
+    values = spatial_wind_features(tiles)
+    native = ((issued, hour, channels) for (issued, hour, _), channels in zip(rows, values, strict=True))
+    return _interpolate_rolling_ifs(native, first, stop, horizons, 6)
+
+
+def load_rolling_ifs_spatial(snapshot, grid, first, stop, horizons):
+    rows, digest = _rolling_ifs_rows(SPATIAL_TABLE, "wind", snapshot, grid, first, stop)
+    if not rows:
+        raise ValueError("No IFS ENS 3×3 tiles for the rolling issues")
+    values = rolling_ifs_spatial_inputs(rows, first, stop, horizons)
+    if not np.isfinite(values).any():
+        raise ValueError("No IFS ENS 3×3 weather is visible at the rolling issues")
+    return values, digest

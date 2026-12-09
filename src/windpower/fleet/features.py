@@ -50,6 +50,31 @@ def day_context_padding(raw: np.ndarray) -> np.ndarray:
     return missing
 
 
+def cross_source_wind(gfs, ifs, gefs=None):
+    """Physical interactions of aligned 100 m winds on the same target hours."""
+    def direction(u, v):
+        uv = np.stack((u, v), axis=-1)
+        speed = np.hypot(u, v)[..., None]
+        return np.divide(uv, speed, out=np.full_like(uv, np.nan), where=speed > 0.)
+
+    def cubic_mean(speed, spread):
+        return speed**3 + 3. * speed * spread**2
+
+    gfs_speed = np.hypot(gfs[..., 0], gfs[..., 1])
+    iu, iv, ispeed, ispread = np.moveaxis(ifs[..., :4], -1, 0)
+    ifs_direction = direction(iu, iv)
+    ifs_cubic = cubic_mean(ispeed, ispread)
+    if gefs is None:
+        delta = ispeed - gfs_speed
+        agreement = (direction(gfs[..., 0], gfs[..., 1]) * ifs_direction).sum(axis=-1)
+        return np.stack(((gfs_speed + ispeed) / 2., delta, np.abs(delta), agreement, ifs_cubic), axis=-1)
+    gu, gv, gspeed, gspread = np.moveaxis(gefs[..., :4], -1, 0)
+    speeds = np.stack((gfs_speed, ispeed, gspeed), axis=-1)
+    agreement = (ifs_direction * direction(gu, gv)).sum(axis=-1)
+    return np.stack((speeds.mean(axis=-1), speeds.std(axis=-1), agreement, ifs_cubic,
+                     cubic_mean(gspeed, gspread)), axis=-1)
+
+
 def cycle_evolution(raw: np.ndarray) -> np.ndarray:
     """Aligned 12Z weather and true 18Z minus 12Z evolution; absent pairs stay missing."""
     if raw.shape[-1] != 10:
