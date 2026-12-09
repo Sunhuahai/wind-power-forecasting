@@ -42,6 +42,15 @@ def _wind_channels(raw):
     return np.stack((u100, v100, speed100, u80, v80, speed80, gust, speed100 - speed80), axis=-1)
 
 
+def boundary_layer_shear_gust(speed100, u100, v100, u80, v80, gust):
+    """Return 80 m speed, speed shear, veer cosine, gust, and gust excess."""
+    speed80 = np.hypot(u80, v80)
+    denominator = speed100 * speed80
+    veer = np.divide(u100 * u80 + v100 * v80, denominator,
+                     out=np.full(speed80.shape, np.nan), where=denominator > 0.)
+    return np.stack((speed80, speed100 - speed80, veer, gust, gust - speed100), axis=-1)
+
+
 def day_context_padding(raw: np.ndarray) -> np.ndarray:
     """Core-hour availability follows 18Z, with a causal older run usable for the prefix."""
     missing = ~np.isfinite(raw[..., :2]).all(axis=-1)
@@ -84,7 +93,7 @@ def cycle_evolution(raw: np.ndarray) -> np.ndarray:
     return np.concatenate((older, newer - older), axis=-1)
 
 
-def day_transformer_weather(raw: np.ndarray, first) -> np.ndarray:
+def day_transformer_weather(raw: np.ndarray, first, *, pbl=False) -> np.ndarray:
     """Build issued weather channels and local-clock features on the context grid."""
     primary = _wind_channels(raw[..., :5])
     evolution = None
@@ -92,6 +101,10 @@ def day_transformer_weather(raw: np.ndarray, first) -> np.ndarray:
         evolution = cycle_evolution(raw)
         older_prefix = evolution[:, :6, :primary.shape[-1]]
         primary[:, :6] = np.where(np.isfinite(primary[:, :6]), primary[:, :6], older_prefix)
+    if pbl:
+        u100, v100, u80, v80, gust = raw[..., :5].transpose(2, 0, 1)
+        shear_gust = boundary_layer_shear_gust(np.hypot(u100, v100), u100, v100, u80, v80, gust)
+        primary = np.concatenate((primary, shear_gust[..., [4, 2]]), axis=-1)
     hours = np.arange(len(raw))[:, None] * 24 + np.asarray(GFS_CONTEXT_HOURS)
     dates = (np.datetime64(first, "h") + hours.astype("timedelta64[h]")).astype("datetime64[D]")
     year = dates.astype("datetime64[Y]")

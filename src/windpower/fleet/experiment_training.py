@@ -11,9 +11,9 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet.data import GFS_D1_EXTRA_FIELDS, GFS_WIND_VARIABLES, training_capacity_kw
 from windpower.fleet.experiment_config import ExperimentConfig
 from windpower.fleet.features import (
-    D1_CURVE_GROUPS, STEPS_PER_HOUR, curve_inputs, daily_power_history, daily_weather_context, daily_wind_modes,
-    cycle_evolution, day_context_padding, day_transformer_history, day_transformer_weather, design, feature_rows,
-    scada_state_features,
+    D1_CURVE_GROUPS, STEPS_PER_HOUR, boundary_layer_shear_gust, curve_inputs, cycle_evolution, daily_power_history,
+    daily_weather_context, daily_wind_modes, day_context_padding, day_transformer_history, day_transformer_weather, design,
+    feature_rows, scada_state_features,
 )
 from windpower.fleet.models import (
     DaySequenceModel, DayTransformerModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel,
@@ -123,6 +123,7 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
+    pbl = groups.get("boundary_layer_shear_gust", False)
     base = curve_inputs(
         power, weather, wind_columns=tuple(columns.get(name, 0) for name in GFS_WIND_VARIABLES),
         groups=tuple(name for name in D1_CURVE_GROUPS if groups[name]),
@@ -145,12 +146,18 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
         state = scada_state_features(power, online, weather[:, columns[GFS_WIND_VARIABLES[0]]],
                                      issue_days_before=issue_days_before)
         base = np.column_stack((base, state))
+    if pbl:
+        speed, direction = (weather[:, columns[name]] for name in GFS_WIND_VARIABLES)
+        radians = np.deg2rad(direction)
+        extra = boundary_layer_shear_gust(speed, -speed * np.sin(radians), -speed * np.cos(radians),
+                                          *(weather[:, columns[name]] for name in GFS_D1_EXTRA_FIELDS))
+        base = np.column_stack((base, np.repeat(extra, STEPS_PER_HOUR, axis=0)))
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
     eligible = feature_rows(base, allow_nan=allow_nan)
     if allow_nan:
         # Missing SCADA is admissible only when the issued weather is present.
-        eligible &= np.repeat(feature_rows(weather), STEPS_PER_HOUR)
+        eligible &= np.repeat(_issued_weather_rows(weather, fields, pbl), STEPS_PER_HOUR)
         if groups.get("daily_weather_context"):
             eligible &= feature_rows(context)
     days = 0
@@ -161,6 +168,12 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
                                                 issue_days_before=issue_days_before)
         eligible &= np.repeat(covered & feature_rows(history, allow_nan=allow_nan), STEPS_PER_DAY)
     return FeaturePanel(base, history, days, eligible, power)
+
+
+def _issued_weather_rows(weather, fields, pbl):
+    if pbl:
+        weather = weather[:, [fields.index(name) for name in GFS_WIND_VARIABLES]]
+    return feature_rows(weather)
 
 
 def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None, *, profile=None):
@@ -319,8 +332,10 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     raw_power = power.reshape(-1, STEPS_PER_DAY, power.shape[1]).transpose(0, 2, 1)
     actual_days = np.isfinite(raw_power).any(axis=(1, 2))
     padding = day_context_padding(sequence_weather)
-    weather_days = feature_rows(weather).reshape(-1, 24).all(axis=1) & ~padding[:, 6:30].any(axis=1)
-    weather_inputs = day_transformer_weather(sequence_weather, windows.train_start)
+    pbl = config.document["features"]["groups"].get("boundary_layer_shear_gust", False)
+    fields = config.document["data"]["gfs"]["variables"]
+    weather_days = _issued_weather_rows(weather, fields, pbl).reshape(-1, 24).all(axis=1) & ~padding[:, 6:30].any(axis=1)
+    weather_inputs = day_transformer_weather(sequence_weather, windows.train_start, pbl=pbl)
     if spatial_weather is not None:
         weather_inputs = np.concatenate((weather_inputs, spatial_weather), axis=-1)
     history = day_transformer_history(power, lag_steps=(issue_days_before + 1) * STEPS_PER_DAY,

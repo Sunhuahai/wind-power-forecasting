@@ -18,30 +18,69 @@ HOUR_STEPS = 60 // STEP_MINUTES
 IFS_HOURS = np.arange(9, 40, 3)
 
 
-def rolling_weather_features(rows, first, days, horizons):
-    """Use the newest fully public 100 m wind for each floor-hour target and issue."""
+def _rolling_public_features(rows, first, days, horizons, width):
+    """Choose the latest cycle that was public at each issue for the floor-hour target."""
     first = first.replace(tzinfo=SITE_TZ)
     max_steps = int(max(horizons))
     hours = days * 24
     # Each hour is shared by six targets and their overlapping issue times.
-    output = np.full((hours + 1, max_steps + HOUR_STEPS - min(horizons), 2), np.nan)
+    output = np.full((hours + 1, max_steps + HOUR_STEPS - min(horizons), width), np.nan)
     issue_step = timedelta(minutes=STEP_MINUTES)
-    for valid, issued, public, _, _, u, v in sorted(rows, key=lambda row: (row[0], row[1])):
+    for valid, issued, public, features in sorted(rows, key=lambda row: (row[0], row[1])):
         hour, remainder = divmod(valid - first, HOUR)
         if remainder or issued > valid or public < issued or not 0 <= hour < hours:
             raise ValueError("Invalid GFS rolling forecast issue, publication or valid hour")
-        if u is None or v is None or not np.isfinite((u, v)).all():
+        if features is None:
             continue
         offset = max(0, max_steps + math.ceil((public - valid) / issue_step))
-        output[hour, offset:] = (u, v)
+        output[hour, offset:] = features
 
     targets = np.arange(hours * HOUR_STEPS)[:, None] + horizons
     valid_hour = np.minimum(targets // HOUR_STEPS, hours)
     issue_slot = targets % HOUR_STEPS + max_steps - horizons
-    uv = output[valid_hour, issue_slot]
+    return output[valid_hour, issue_slot]
+
+
+def rolling_weather_features(rows, first, days, horizons):
+    """Use the newest fully public 100 m wind for each floor-hour target and issue."""
+    values = ((valid, issued, public, (u, v) if u is not None and v is not None and np.isfinite((u, v)).all() else None)
+              for valid, issued, public, _, _, u, v in rows)
+    uv = _rolling_public_features(values, first, days, horizons, 2)
     speed = np.hypot(uv[..., 0], uv[..., 1])
     direction = np.divide(-uv, speed[..., None], out=np.zeros_like(uv), where=speed[..., None] != 0)
     return np.concatenate((speed[..., None], direction), axis=-1)
+
+
+def rolling_gfs_spatial_features(rows, first, days, horizons):
+    """Compute native 3×3 features without filling any unavailable issue/target pair."""
+    tiles = np.asarray([row[5] for row in rows], dtype=float).reshape(-1, 3, 3, 2)
+    channels = spatial_wind_features(tiles)
+    complete = np.isfinite(tiles).all(axis=(1, 2, 3))
+    values = ((*row[:3], features if known else None)
+              for row, features, known in zip(rows, channels, complete, strict=True))
+    return _rolling_public_features(values, first, days, horizons, 6)
+
+
+def load_rolling_gfs_spatial(snapshot, grid, first, stop, horizons):
+    left, right = (day.replace(tzinfo=SITE_TZ) for day in (first, stop))
+    with local_database().connect() as db, db.connection.cursor() as cursor:
+        rows = cursor.execute(f"""
+            SELECT issued_at + lead_hour * interval '1 hour' AS valid_at, issued_at, public_at,
+                   grib_key, grib_etag, wind
+            FROM {GFS_WIND_TILES_TABLE}
+            WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND radius=1
+                AND issued_at >= %s AND issued_at < %s
+                AND (lead_hour BETWEEN 0 AND 15 OR (lead_hour BETWEEN 16 AND 51
+                     AND EXTRACT(HOUR FROM issued_at AT TIME ZONE 'UTC') = 18))
+                AND issued_at + lead_hour * interval '1 hour' >= %s
+                AND issued_at + lead_hour * interval '1 hour' < %s
+            ORDER BY valid_at, issued_at
+        """, (snapshot, *grid, left - 51 * HOUR, right, left, right)).fetchall()
+    features = rolling_gfs_spatial_features(rows, first, (stop - first).days, horizons)
+    if not np.isfinite(features).any():
+        raise ValueError("No GFS 3×3 weather is visible at the rolling issues in this window")
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    return features, digest
 
 
 def rolling_assimilation(weather):

@@ -18,7 +18,7 @@ def native_lead_hours(first, last):
     return tuple(lead for lead in range(first, last + 1) if lead <= 120 or lead % 3 == 0)
 
 
-def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
+def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=64):
     """Import exchangeable time slabs, checking each NOAA object's release metadata."""
     import zarr
 
@@ -42,6 +42,14 @@ def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
                 AND issued_at >= %s AND issued_at < %s AND lead_hour >= %s AND lead_hour <= %s
             GROUP BY issued_at HAVING count(*) = %s
         """, (SNAPSHOT, *grid, radius, first, stop, hours[0], hours[-1], len(hours)))}
+        center_releases = {}
+        if radius == 1:
+            for issue, lead, public, key, etag in cursor.execute(f"""
+                SELECT issued_at, lead_hour, public_at, grib_key, grib_etag FROM {GFS_WIND_TILES_TABLE}
+                WHERE snapshot=%s AND grid_lat=%s AND grid_lon=%s AND radius=0
+                  AND issued_at >= %s AND issued_at < %s AND lead_hour = ANY(%s)
+            """, (SNAPSHOT, *grid, first, stop, list(hours))):
+                center_releases.setdefault(issue, {})[lead] = (public, key, etag)
         db.connection.commit()
 
         issued = [first + index * HOUR for index in range(0, int((stop-first)/HOUR), 6)
@@ -58,6 +66,10 @@ def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
         hslice = slice(lead_ids[0], lead_ids[-1] + 1)
 
         def releases(issue):
+            # Both radii come from the same archived GRIB object at each issue and lead.
+            known = center_releases.get(issue, {})
+            if all(lead in known for lead in hours):
+                return [known[lead] for lead in hours]
             try:
                 return public_objects(issue, hours)
             except OSError:
@@ -72,7 +84,7 @@ def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
                         raise
                     sleep(2**retry)
 
-        with zarr.config.set({"async.concurrency": 16}), ThreadPoolExecutor(max_workers=12) as pool:
+        with zarr.config.set({"async.concurrency": batch_size}), ThreadPoolExecutor(max_workers=12) as pool:
             for start in range(0, len(issued), batch_size):
                 stamps = issued[start:start + batch_size]
                 metadata = [pool.submit(releases, issue) for issue in stamps]

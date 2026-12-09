@@ -85,6 +85,15 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
     gfs = document["data"].get("gfs", {})
+    if gfs.get("rolling_spatial", False) and (task != "ultra_short" or gfs["source"] != "postgres_gfs_rolling"):
+        raise ValueError("Rolling GFS 3×3 is only supported for ultra-short rolling weather")
+    features = document["features"]
+    if features["groups"].get("boundary_layer_shear_gust", False) and (
+        task != "day_ahead" or gfs.get("cycle_utc") != 18 or not gfs["allow_missing"]
+        or features["missing_policy"] != "allow_feature_nan" or features["groups"].get("daily_weather_context", False)
+        or not set((*GFS_WIND_VARIABLES, *GFS_D1_EXTRA_FIELDS)) <= set(gfs["variables"])
+    ):
+        raise ValueError("Boundary-layer shear/gust requires D+1 GFS 18Z core and supplemental fields with missing-value support")
     if "ifs_ens_rolling_snapshot" in document["data"] and (
         task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
         or not document["model"]["params"].get("nacelle_gfs_assimilation", False)

@@ -33,7 +33,7 @@ from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_spatial_context
 from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
-from windpower.fleet.rolling_weather import load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
+from windpower.fleet.rolling_weather import load_rolling_gfs_spatial, load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
 from windpower.fleet.runners import source_commit
 from windpower.fleet.ultra_joint import turbine_displacements_km
 
@@ -209,6 +209,14 @@ def _load_ultra_inputs(cfg, grid, left, right):
                 options["advection"] = (wind, relative)
                 audit["advection_geometry_sha256"] = _numeric_digest(relative)
         options["physical"] = physical
+    if gfs and gfs.get("rolling_spatial", False):
+        spatial, source_hash = load_rolling_gfs_spatial(gfs["snapshot"], grid, left, right, horizons)
+        weather = np.concatenate((weather, spatial), axis=-1)
+        weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
+        known = np.isfinite(spatial).all(axis=-1)
+        audit["gfs_rolling_spatial_coverage"] = {
+            "covered_targets": int(known.sum()), "expected_targets": known.size,
+        }
     if params.get("curtailment_gating_enabled", False):
         scada = data["scada"]
         train_end = datetime.combine(cfg.windows.train_end_exclusive, time.min)

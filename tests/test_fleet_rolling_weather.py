@@ -1,11 +1,16 @@
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from windpower.fleet import experiment
 from windpower.fleet.data import SITE_TZ
+from windpower.fleet.gfs_spatial import spatial_wind_features
 from windpower.fleet.rolling_weather import (
-    rolling_assimilation, rolling_ifs_inputs, rolling_ifs_spatial_inputs, rolling_weather_features,
+    rolling_assimilation, rolling_gfs_spatial_features, rolling_ifs_inputs, rolling_ifs_spatial_inputs,
+    rolling_weather_features,
 )
 
 
@@ -33,6 +38,54 @@ def test_rolling_wind_rejects_inconsistent_publication_timestamp():
     invalid = [(issued + timedelta(hours=1), issued, issued - timedelta(seconds=1), "file", "etag", 1., 0.)]
     with pytest.raises(ValueError, match="publication"):
         rolling_weather_features(invalid, first, 1, np.arange(1, 25))
+
+
+def test_rolling_gfs_spatial_uses_public_floor_hour_and_native_features():
+    first = datetime(2025, 1, 1)
+    start = first.replace(tzinfo=SITE_TZ)
+    valid = start + timedelta(hours=1)
+    switch = start + timedelta(minutes=20)
+    yesterday = start - timedelta(hours=18)
+    tile = np.arange(1., 19.).reshape(3, 3, 2)
+    rows = [
+        (valid, start, switch, "new", "etag", (2 * tile).ravel()),
+        (valid, yesterday, yesterday, "18Z", "etag", tile.ravel()),
+        (valid, start + timedelta(minutes=10), switch + timedelta(seconds=1), "late", "etag", (3 * tile).ravel()),
+    ]
+    features = rolling_gfs_spatial_features(rows, first, 1, np.arange(1, 25))
+    np.testing.assert_array_equal(features[1, 4], spatial_wind_features(tile))
+    np.testing.assert_array_equal(features[2, 3:8], np.broadcast_to(spatial_wind_features(2 * tile), (5, 6)))
+    np.testing.assert_array_equal(features[3, 2], spatial_wind_features(3 * tile))
+    assert np.isnan(features[1, 3]).all()
+    assert np.isnan(features[2, 9]).all()
+
+
+def test_rolling_gfs_spatial_default_off_leaves_weather_and_hash_unchanged(monkeypatch):
+    weather = np.ones((144, 24, 3))
+    monkeypatch.setattr(experiment, "load_rolling_weather", lambda *args: (weather, "gfs"))
+
+    def unavailable(*args):
+        pytest.fail("Disabled GFS spatial extension must not read the archive")
+
+    monkeypatch.setattr(experiment, "load_rolling_gfs_spatial", unavailable)
+    first = datetime(2025, 1, 1)
+    gfs = {"snapshot": "fixed"}
+    cfg = SimpleNamespace(document={"data": {"gfs": gfs}, "model": {"params": {}}})
+    for settings in ({}, {"rolling_spatial": False}):
+        gfs.update(settings)
+        output, digest, options, audit = experiment._load_ultra_inputs(cfg, (25., 110.), first, first + timedelta(days=1))
+        assert output is weather
+        assert (digest, options, audit) == ("gfs", {}, {})
+
+    spatial = np.full((144, 24, 6), np.nan)
+    spatial[0, 0] = np.arange(6)
+    monkeypatch.setattr(experiment, "load_rolling_gfs_spatial", lambda *args: (spatial, "spatial"))
+    gfs["rolling_spatial"] = True
+    output, digest, options, audit = experiment._load_ultra_inputs(cfg, (25., 110.), first, first + timedelta(days=1))
+    np.testing.assert_array_equal(output[..., :3], weather)
+    np.testing.assert_array_equal(output[..., 3:], spatial)
+    assert digest == sha256(b"gfsspatial").hexdigest()
+    assert audit == {"gfs_rolling_spatial_coverage": {"covered_targets": 1, "expected_targets": 144 * 24}}
 
 
 def test_assimilation_uses_floor_hour_and_publication_time_for_both_ends():
