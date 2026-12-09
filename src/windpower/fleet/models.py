@@ -358,16 +358,20 @@ class DayTransformerModel:
     def __init__(self, settings):
         self.settings = settings
 
-    def fit_predict(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None):
+    def fit_predict(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None, memory=None):
         arrays = {}
 
         def pack(stage, training, forecast_name, forecast_days):
             to_weather = _masked_standardizer(weather[training.days], (0, 1))
             to_history = _masked_standardizer(history[training.days], (0, 1, 3))
+            to_memory = _masked_standardizer(memory[training.days], (0, 1)) if memory is not None else None
             for split, indices in ((stage, training.days), (forecast_name, forecast_days)):
                 arrays[f"{split}_weather"] = to_weather(weather[indices])
                 arrays[f"{split}_padding"] = padding[indices]
                 arrays[f"{split}_history"] = to_history(history[indices])
+                if to_memory is not None:
+                    arrays[f"{split}_memory"] = to_memory(memory[indices])
+                    arrays[f"{split}_memory_padding"] = ~np.isfinite(memory[indices]).any(axis=-1)
             arrays[f"{stage}_power"] = power[training.days].astype(np.float32)
             arrays[f"{stage}_capacity"] = training.capacity.astype(np.float32)
             arrays[f"{stage}_fleet_capacity"] = np.asarray(training.fleet_capacity, dtype=np.float32)

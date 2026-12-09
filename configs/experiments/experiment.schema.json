@@ -271,7 +271,8 @@
         "max_grad_norm": {"type": "number", "exclusiveMinimum": 0},
         "beta": {"type": "number", "minimum": 0},
         "gamma": {"type": "number", "minimum": 0},
-        "smooth_beta": {"type": "number", "exclusiveMinimum": 0}
+        "smooth_beta": {"type": "number", "exclusiveMinimum": 0},
+        "memory_hours": {"type": "integer", "minimum": 48, "maximum": 72}
       }
     },
     "date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}

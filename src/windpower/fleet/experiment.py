@@ -106,12 +106,15 @@ def _product_forecasts(cfg, read_end, directory):
     start = cfg.windows.train_start
     left, right = datetime.combine(start, time.min), datetime.combine(read_end, time.min)
     make_schedule = RETRAIN_SCHEDULES[config["retrain_mode"]]
-    use_online = config["features"]["groups"].get("scada_lowdim_state", False)
     read_days = (read_end - start).days
     replay = None
     model = config["model"]
+    estimators = (model, *model.get("ensemble", {}).get("members", ()))
+    use_online = config["features"]["groups"].get("scada_lowdim_state", False) or any(
+        estimator["type"] == "day_transformer" and "memory_hours" in estimator["params"] for estimator in estimators
+    )
     use_context = any(estimator["type"] == "day_transformer" or estimator.get("cycle_evolution")
-                      for estimator in (model, *model.get("ensemble", {}).get("members", ())))
+                      for estimator in estimators)
     if task == "day_ahead":
         power, weather, weather_hash, online, context = _load_day_ahead(
             data, left, right, use_online=use_online, use_context=use_context,

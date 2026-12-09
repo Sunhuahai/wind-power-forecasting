@@ -544,7 +544,7 @@ def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_earl
         assert dual_cycle and end == date(2025, 1, 28)
         return np.full(((end - start).days, 36, 10), 3.), str(lead_day)
 
-    def fit(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None):
+    def fit(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None, memory=None):
         assert weather.shape[-1] == 28 and not padding.any()
         return np.full((len(prediction), 2, STEPS_PER_DAY), 90.), {"seeds": [1]}
 

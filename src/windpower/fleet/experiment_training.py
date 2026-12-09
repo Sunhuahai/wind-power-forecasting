@@ -22,6 +22,8 @@ from windpower.fleet.models import (
     suspect_operation_weights,
 )
 
+from windpower.fleet.scada_memory import scada_memory
+
 
 @dataclass(frozen=True)
 class FitWindow:
@@ -307,7 +309,7 @@ def _transformer_training(period, available, power, speed, cleaning):
     return TransformerTraining(days, capacity, fleet_capacity, turbine_weights, fleet_weights)
 
 
-def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before):
+def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online):
     if sequence_weather is None:
         raise ValueError("Day Transformer requires issued GFS context")
     windows = config.windows
@@ -319,6 +321,12 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     weather_inputs = day_transformer_weather(sequence_weather, windows.train_start)
     history = day_transformer_history(power, lag_steps=(issue_days_before + 1) * STEPS_PER_DAY,
                                       issue_days_before=issue_days_before)
+    memory = None
+    if hours := settings["params"].get("memory_hours"):
+        if online is None:
+            raise ValueError("Transformer memory requires generating_h observations")
+        wind_index = config.document["data"]["gfs"]["variables"].index(GFS_WIND_VARIABLES[0])
+        memory = scada_memory(power, online, weather[:, wind_index], hours=hours, issue_days_before=issue_days_before)
     speed = np.repeat(weather_inputs[:, 6:30, 2], STEPS_PER_HOUR, axis=1)
     forecast = np.full_like(raw_power, np.nan)
     fits = []
@@ -346,7 +354,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
         model = DayTransformerModel(settings["params"])
         estimates, runtime = model.fit_predict(
             weather_inputs, padding, history, raw_power, refit, predict_days,
-            selection=selection, inner=inner_days, early_stop=early_stop,
+            selection=selection, inner=inner_days, early_stop=early_stop, memory=memory,
         )
         stop_profiles[profile_key] = runtime["seeds"]
         forecast[predict_days] = estimates
@@ -373,7 +381,7 @@ def fit_day_ahead(
     if settings.get("ensemble"):
         return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather)
     if settings["type"] == "day_transformer":
-        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before)
+        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online)
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}

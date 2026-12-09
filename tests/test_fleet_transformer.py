@@ -200,3 +200,30 @@ def test_rolling_transformer_cpu_worker_predicts_all_24_leads(torch_python, monk
     result, runtime = fit_rolling_transformer(settings, history, labels, history[:2], 300.)
     assert runtime["device"] == "cpu"
     assert result.shape == (2, 24) and np.isfinite(result).all()
+
+def test_cpu_cross_attention_excludes_missing_memory_tokens(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+torch.set_num_threads(1)
+module = runpy.run_path(sys.argv[1])
+settings = dict(d_model=16, nhead=4, num_layers=1, dim_feedforward=32, dropout=0., memory_hours=72)
+model = module["build_transformer"](12, 10, settings, memory_width=60).eval()
+weather = torch.zeros(2, 36, 12)
+padding = torch.zeros(2, 36, dtype=torch.bool)
+history = torch.zeros(2, 24, 10, 12)
+capacity = torch.full((10,), 100.)
+memory = torch.randn(2, 72, 60)
+mask = torch.ones(2, 72, dtype=torch.bool)
+mask[1, -6:] = False
+prediction = model(weather, padding, history, capacity, memory, mask)
+replaced = model(weather, padding, history, capacity, memory.masked_fill(mask[..., None], 1.e6), mask)
+assert prediction.shape == (2, 10, 144)
+torch.testing.assert_close(prediction, replaced)
+prediction.mean().backward()
+assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

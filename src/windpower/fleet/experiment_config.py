@@ -152,6 +152,9 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     transformer = model_type == "day_transformer"
     if transformer:
         params = model["params"]
+        if "memory_hours" in params and (type(params["memory_hours"]) is not int
+                                         or not 48 <= params["memory_hours"] <= 72):
+            raise ValueError("Transformer memory needs 48–72 whole hours before the SCADA cutoff")
         if (document["data"]["gfs"]["cycle_utc"] != 18
                 or features["missing_policy"] != "allow_feature_nan"
                 or not all(groups[name] for name in ("wind_speed", "power_lag_48h", "time_of_day"))

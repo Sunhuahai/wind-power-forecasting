@@ -22,7 +22,7 @@ def transformer_layers(settings):
     )
 
 
-def build_transformer(weather_width, turbines, settings):
+def build_transformer(weather_width, turbines, settings, *, memory_width=0):
     import torch
     from torch import nn
 
@@ -39,13 +39,28 @@ def build_transformer(weather_width, turbines, settings):
             self.turbine = nn.Embedding(turbines, width)
             self.history = nn.Linear(12, width)
             self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6))
+            if memory_width:
+                self.memory = nn.Linear(memory_width, width)
+                self.memory_position = nn.Parameter(torch.empty(settings["memory_hours"], width))
+                nn.init.normal_(self.memory_position, std=.02)
+                self.memory_norm = nn.LayerNorm(width)
+                self.query_norm = nn.LayerNorm(width)
+                self.cross = nn.MultiheadAttention(width, settings["nhead"], dropout=settings["dropout"],
+                                                   batch_first=True)
 
-        def forward(self, weather, padding, history, capacity):
+        def forward(self, weather, padding, history, capacity, memory=None, memory_padding=None):
             # Give an entirely masked sequence a finite attention key.
             padding = torch.cat((padding[:, :1] & ~padding.all(dim=1, keepdim=True), padding[:, 1:]), dim=1)
             tokens = self.weather(weather) + self.position
             for layer in self.encoder:
                 tokens = layer(tokens, src_key_padding_mask=padding)
+            if memory is not None:
+                unavailable = memory_padding.all(dim=1)
+                keys = torch.cat((memory_padding[:, :1] & ~unavailable[:, None], memory_padding[:, 1:]), dim=1)
+                values = self.memory_norm(self.memory(memory) + self.memory_position)
+                context, _ = self.cross(self.query_norm(tokens), values, values, key_padding_mask=keys,
+                                        need_weights=False)
+                tokens = tokens + torch.where(unavailable[:, None, None], 0., context)
             target_hours = self.norm(tokens[:, 6:30])[:, :, None, :]
             joint = target_hours + self.turbine.weight + self.history(history)
             normalized = self.head(joint).sigmoid().transpose(1, 2).flatten(2)
@@ -85,8 +100,12 @@ def train_transformer(arrays, settings):
     device = "cuda" if requested != "cpu" and torch.cuda.is_available() else "cpu"
     torch.set_num_threads(1)
     tensors = {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
-    def inputs(split, indices=slice(None)):
-        return tuple(tensors[f"{split}_{name}"][indices] for name in ("weather", "padding", "history"))
+    use_memory = "predict_memory" in tensors
+
+    def estimate(network, split, capacity, indices=slice(None)):
+        inputs = tuple(tensors[f"{split}_{name}"][indices] for name in ("weather", "padding", "history"))
+        memory = {name: tensors[f"{split}_{name}"][indices] for name in ("memory", "memory_padding")} if use_memory else {}
+        return network(*inputs, capacity, **memory)
 
     def loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight):
         return multitask_loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight,
@@ -102,7 +121,9 @@ def train_transformer(arrays, settings):
         capacity, fleet_capacity = tensors[f"{split}_capacity"], tensors[f"{split}_fleet_capacity"]
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(seed)
-            network = build_transformer(tensors[f"{split}_weather"].shape[-1], len(capacity), settings).to(device)
+            memory_width = tensors[f"{split}_memory"].shape[-1] if use_memory else 0
+            network = build_transformer(tensors[f"{split}_weather"].shape[-1], len(capacity), settings,
+                                        memory_width=memory_width).to(device)
             optimizer = torch.optim.AdamW(network.parameters(), lr=settings["learning_rate"],
                                           weight_decay=settings["weight_decay"])
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, settings["epochs"])
@@ -114,8 +135,8 @@ def train_transformer(arrays, settings):
                 network.train()
                 for batch in torch.randperm(len(tensors[f"{split}_power"]), device=device).split(settings["batch_size"]):
                     optimizer.zero_grad(set_to_none=True)
-                    estimate = network(*inputs(split, batch), capacity)
-                    objective = loss(estimate, tensors[f"{split}_power"][batch], capacity, fleet_capacity,
+                    predicted = estimate(network, split, capacity, batch)
+                    objective = loss(predicted, tensors[f"{split}_power"][batch], capacity, fleet_capacity,
                                      tensors[f"{split}_turbine_weight"][batch], tensors[f"{split}_fleet_weight"][batch])
                     objective.backward()
                     torch.nn.utils.clip_grad_norm_(network.parameters(), settings["max_grad_norm"])
@@ -124,8 +145,8 @@ def train_transformer(arrays, settings):
                 if select_epoch:
                     network.eval()
                     with torch.no_grad():
-                        estimate = network(*inputs("inner"), capacity)
-                        score = float(loss(estimate, inner, capacity, fleet_capacity, inner_turbine_weight,
+                        predicted = estimate(network, "inner", capacity)
+                        score = float(loss(predicted, inner, capacity, fleet_capacity, inner_turbine_weight,
                                            inner_fleet_weight))
                     if score < best - 1e-5:
                         best, best_epoch = score, epoch
@@ -145,7 +166,7 @@ def train_transformer(arrays, settings):
             with torch.no_grad():
                 for start in range(0, len(mean), settings["batch_size"]):
                     batch = slice(start, start + settings["batch_size"])
-                    mean[batch] += network(*inputs("predict", batch), final_capacity) / len(seed_records)
+                    mean[batch] += estimate(network, "predict", final_capacity, batch) / len(seed_records)
     finally:
         torch.use_deterministic_algorithms(old_determinism)
     predictions = mean.cpu().numpy()
