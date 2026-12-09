@@ -562,3 +562,27 @@ def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_earl
             earliest_issue = date.fromisoformat(member_fit["forecast_start"]) - timedelta(days=lead)
             assert date.fromisoformat(member_fit["train_end_exclusive"]) <= earliest_issue
             assert member_fit["inner_end_exclusive"] <= "2025-01-23"
+
+def test_ultra_expanding_refits_keep_all_labels_before_first_issue(synthetic_experiment, monkeypatch):
+    config, _, _ = synthetic_experiment
+    config.update(task="ultra_short", retrain_mode="expanding", retrain_schedule={"step_days": 2},
+                  product={"lags": [1, 2], "training_issue_stride": 6, "persistence_through_minutes": 30})
+    config["data"].pop("gfs")
+    parsed = parse_experiment_config(json.dumps(config).encode())
+    windows = _expanding_schedule(parsed, VALIDATION_END)
+    power = (1. + np.arange(10 * STEPS_PER_DAY))[:, None].repeat(2, axis=1)
+    train_limits = []
+
+    def members(model, inputs, targets, future, horizons, capacity):
+        train_limits.append((int(targets.max()) - 1, int(future[0, 0])))
+        return (future[:, :1] + horizons + 1,), {}
+
+    monkeypatch.setattr(experiment_products, "_rolling_members", members)
+    forecasts = experiment_products.fit_ultra_short(parsed, power, windows)
+    assert len(windows) == 2 and windows[1].training.stop > windows[0].training.stop
+    for window, (last_label_index, first_issue) in zip(windows, train_limits[::2], strict=True):
+        assert last_label_index < window.training.stop <= first_issue
+        assert first_issue == window.prediction.start - 24
+    first_score = windows[0].prediction.start
+    assert np.isnan(forecasts[10].turbines_kw[:first_score]).all()
+    np.testing.assert_array_equal(forecasts[10].turbines_kw[first_score:], power[first_score - 2:-2])
