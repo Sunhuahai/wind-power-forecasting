@@ -52,3 +52,14 @@ def test_soft_weights_are_per_lead_and_train_only(monkeypatch):
     joint = np.array([[[3., 4.]], [[0., 4.]]])
     np.testing.assert_equal(ultra_joint.rolling_soft_blend(plain, joint, np.array([.5, 1.])),
                             [[[2., 3.]], [[0., 4.]]])
+
+
+def test_soft_blend_ablation_keeps_the_joint_training_config():
+    folder = Path("configs/experiments")
+    hard, soft = (parse_experiment_config((folder / f"{key}.json").read_bytes()).document for key in
+                  ("v3_us_01a_joint_gx_hard_route", "v3_us_01_joint_gx_soft_blend"))
+    for cfg in (hard, soft):
+        cfg.pop("experiment_id")
+    assert hard["product"].pop("lead_blend")["frozen_alpha"] == [0.] * 3 + [1.] * 21
+    assert soft["product"].pop("lead_blend") == {"block_days": 42, "folds": 2}
+    assert hard == soft
