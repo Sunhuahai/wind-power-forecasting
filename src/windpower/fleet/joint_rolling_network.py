@@ -9,9 +9,11 @@ from time import perf_counter
 import numpy as np
 
 
-def build_joint_network(lag_width, weather_width, turbines, horizons, width):
+def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
+                        weather_temporal_conv=False, fleet_attention=False, bounded_residual_head=False):
     import torch
     from torch import nn
+    from torch.nn import functional as F
 
     class JointRollingNetwork(nn.Module):
         def __init__(self):
@@ -22,13 +24,41 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width):
             self.weather = nn.Linear(weather_width, width)
             self.fleet = nn.Linear(width, width)
             self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.GELU(), nn.Linear(width, 1))
+            if weather_temporal_conv:
+                bottleneck = min(width, 16)
+                self.weather_down = nn.Linear(width, bottleneck)
+                self.weather_conv = nn.ModuleList(nn.Conv1d(bottleneck, bottleneck, k, padding=k // 2) for k in (3, 5))
+                self.weather_up = nn.Linear(bottleneck, width)
+                self.weather_norm = nn.LayerNorm(width)
+            if fleet_attention:
+                self.fleet_attention = nn.MultiheadAttention(width, 4, batch_first=True)
+                self.fleet_norm = nn.LayerNorm(width)
+
+        def weather_encoding(self, wind):
+            encoded = self.weather(wind)
+            if weather_temporal_conv:
+                sequence = self.weather_down(encoded).transpose(1, 2)
+                for layer in self.weather_conv:
+                    sequence = sequence + F.gelu(layer(sequence))
+                encoded = self.weather_norm(encoded + self.weather_up(sequence.transpose(1, 2)))
+            return encoded
 
         def forward(self, history, clock, wind, latest, capacity):
             phase = clock[:, None, :].expand(-1, history.shape[1], -1)
             local = self.local(torch.cat((history, phase), dim=-1)) + self.turbine.weight
-            state = local + self.fleet(local.mean(dim=1, keepdim=True))
-            future = self.weather(wind) + self.lead.weight
+            weather = self.weather_encoding(wind)
+            if fleet_attention:
+                conditioned = local + weather[:, :1]
+                shared, _ = self.fleet_attention(conditioned, conditioned, local, need_weights=False)
+                state = self.fleet_norm(local + self.fleet(shared))
+            else:
+                state = local + self.fleet(local.mean(dim=1, keepdim=True))
+            future = weather + self.lead.weight
             adjustment = self.head(state[:, :, None, :] + future[:, None, :, :]).squeeze(-1)
+            if bounded_residual_head:
+                anchor = (latest / capacity).clamp(0., 1.)[..., None]
+                delta = adjustment.tanh()
+                return (anchor + delta * torch.where(delta >= 0, 1. - anchor, anchor)) * capacity[:, None]
             anchor = torch.logit((latest / capacity).clamp(.02, .98))
             return (adjustment + anchor[..., None]).sigmoid() * capacity[:, None]
 
@@ -94,12 +124,19 @@ def train_joint_rolling(arrays, settings):
     original = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
     devices = [torch.cuda.current_device()] if device == "cuda" else []
-    try:
+
+    def fit_seed(seed):
         with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(settings["random_state"])
+            torch.manual_seed(seed)
             net = build_joint_network(tensors["train_history"].shape[-1], tensors["train_wind"].shape[-1],
-                                      len(capacity), tensors["labels"].shape[-1], settings["hidden_size"]).to(device)
+                                      len(capacity), tensors["labels"].shape[-1], settings["hidden_size"],
+                                      weather_temporal_conv=settings.get("weather_temporal_conv", False),
+                                      fleet_attention=settings.get("fleet_attention", False),
+                                      bounded_residual_head=settings.get("bounded_residual_head", False)).to(device)
             optimizer = torch.optim.AdamW(net.parameters(), lr=settings["learning_rate"])
+            cosine = settings.get("cosine_lr", False)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=settings["epochs"]) if cosine else None
+            learning_rates = []
 
             def predict(part, indices):
                 inputs = [tensors[f"{part}_{name}"][indices] for name in ("history", "clock", "wind", "latest")]
@@ -111,6 +148,8 @@ def train_joint_rolling(arrays, settings):
 
             best_state, best_score, best_epoch = None, float("inf"), 0
             for epoch in range(1, settings["epochs"] + 1):
+                if scheduler is not None:
+                    learning_rates.append(scheduler.get_last_lr()[0])
                 net.train()
                 for day_indices in torch.randperm(len(daily_indices)).split(settings["batch_days"]):
                     indices = torch.as_tensor(np.concatenate([daily_indices[j] for j in day_indices.tolist()]), device=device)
@@ -123,6 +162,8 @@ def train_joint_rolling(arrays, settings):
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
                     optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
                 if patience is not None:
                     net.eval()
                     with torch.no_grad():
@@ -141,13 +182,26 @@ def train_joint_rolling(arrays, settings):
             net.eval()
             with torch.no_grad():
                 predictions = np.concatenate([batch.cpu().numpy() for batch in predict_batches("future")])
+            metadata = {"seed": seed}
+            if patience is not None:
+                metadata.update(epochs_run=epoch, best_epoch=best_epoch, inner_loss=best_score)
+            if scheduler is not None:
+                metadata["epoch_learning_rates"] = learning_rates
+            return predictions, sum(x.numel() for x in net.parameters()), metadata
+
+    seeds = settings.get("seeds", [settings["random_state"]])
+    try:
+        fits = [fit_seed(seed) for seed in seeds]
     finally:
         torch.use_deterministic_algorithms(original)
+    first, parameters, first_fit = fits[0]
+    predictions = first if len(fits) == 1 else np.mean([fit[0] for fit in fits], axis=0, dtype=np.float64).astype(first.dtype)
     runtime = {"torch": str(torch.__version__), "device": device,
-               "elapsed_seconds": perf_counter() - started,
-               "parameters": sum(x.numel() for x in net.parameters())}
-    if patience is not None:
-        runtime.update(epochs_run=epoch, best_epoch=best_epoch, inner_loss=best_score)
+               "elapsed_seconds": perf_counter() - started, "parameters": parameters}
+    if "seeds" in settings:
+        runtime["seed_fits"] = [fit[2] for fit in fits]
+    else:
+        runtime.update({key: value for key, value in first_fit.items() if key != "seed"})
     return predictions, runtime
 
 

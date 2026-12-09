@@ -15,7 +15,10 @@ import numpy as np
 import polars as pl
 
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
-from windpower.fleet.data import SITE_TZ, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix, training_capacity_kw
+from windpower.fleet.data import (
+    SCADA_MECHANICAL_COLUMNS, SITE_TZ, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix,
+    training_capacity_kw,
+)
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_evaluation import (
@@ -23,6 +26,7 @@ from windpower.fleet.experiment_evaluation import (
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
 from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead
+from windpower.fleet.features import rolling_scada_physics
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
@@ -147,11 +151,29 @@ def _product_forecasts(cfg, read_end, directory):
         _shape_guard(power, None, cfg, read_days)
         if task == "ultra_short":
             weather, weather_hash = None, None
-            if gfs := data.get("gfs"):
-                weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right,
-                                                             np.asarray(ULTRA_LEADS) // STEP_MINUTES)
+            params = model["params"]
+            assimilate = params.get("nacelle_gfs_assimilation", False)
+            mechanics = params.get("scada_pitch_rotor", False)
             options = {}
-            if model["params"].get("curtailment_gating_enabled", False):
+            if gfs := data.get("gfs"):
+                horizons = np.asarray(ULTRA_LEADS) // STEP_MINUTES
+                if assimilate:
+                    weather, weather_hash, gfs_reference = load_rolling_weather(
+                        gfs["snapshot"], grid, left, right, horizons, assimilation=True,
+                    )
+                else:
+                    weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right, horizons)
+            if assimilate or mechanics:
+                scada = data["scada"]
+                fields = (("nacelle_wind_speed_ms",) if assimilate else ()) + (SCADA_MECHANICAL_COLUMNS if mechanics else ())
+                observations, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, left, right, fields,
+                                                   all_partitions=scada["partition"] is None)
+                physical = rolling_scada_physics(nacelle=observations[..., 0] if assimilate else None,
+                                                mechanics=observations[..., -4:] if mechanics else None)
+                if assimilate:
+                    physical["gfs_reference"] = gfs_reference
+                options["physical"] = physical
+            if params.get("curtailment_gating_enabled", False):
                 scada = data["scada"]
                 train_end = datetime.combine(cfg.windows.train_end_exclusive, time.min)
                 observations, _ = read_scada_matrix(

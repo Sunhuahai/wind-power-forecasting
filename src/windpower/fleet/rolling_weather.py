@@ -20,7 +20,7 @@ def rolling_weather_features(rows, first, days, horizons):
     max_steps = int(max(horizons))
     hours = days * 24
     # Each hour is shared by six targets and their overlapping issue times.
-    output = np.full((hours + 1, max_steps + HOUR_STEPS - 1, 2), np.nan)
+    output = np.full((hours + 1, max_steps + HOUR_STEPS - min(horizons), 2), np.nan)
     issue_step = timedelta(minutes=STEP_MINUTES)
     for valid, issued, public, _, _, u, v in sorted(rows, key=lambda row: (row[0], row[1])):
         hour, remainder = divmod(valid - first, HOUR)
@@ -40,7 +40,15 @@ def rolling_weather_features(rows, first, days, horizons):
     return np.concatenate((speed[..., None], direction), axis=-1)
 
 
-def load_rolling_weather(snapshot, grid, first, stop, horizons):
+def rolling_assimilation(weather):
+    """Split lead zero and append as-of speed and vector changes to the future leads."""
+    speed = weather[..., 0]
+    uv = -speed[..., None] * weather[..., 1:]
+    return np.concatenate((weather[:, 1:], (speed[:, 1:] - speed[:, :1])[..., None],
+                           uv[:, 1:] - uv[:, :1]), axis=-1), speed[:, 0]
+
+
+def load_rolling_weather(snapshot, grid, first, stop, horizons, *, assimilation=False):
     """Combine the verified early four-cycle tiles and the older local forecast archive."""
     left, right = (day.replace(tzinfo=SITE_TZ) for day in (first, stop))
     with local_database().connect() as db, db.connection.cursor() as cursor:
@@ -60,7 +68,15 @@ def load_rolling_weather(snapshot, grid, first, stop, horizons):
             ORDER BY 1, 2
         """, (snapshot, *grid, left - DAY, right, left, right, snapshot, *grid,
               first.date() - 6 * DAY, stop.date(), left, right)).fetchall()
+    if assimilation:
+        horizons = np.r_[0, horizons]
     weather = rolling_weather_features(rows, first, (stop - first).days, horizons)
     if not np.isfinite(weather).any():
         raise ValueError("No GFS weather is visible at the rolling issues in this window")
-    return weather, hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(rows, default=str, separators=(",", ":")).encode()).hexdigest()
+    if assimilation:
+        weather, current_speed = rolling_assimilation(weather)
+        if not np.isfinite(current_speed).any():
+            raise ValueError("No public floor-hour GFS reference for rolling assimilation")
+        return weather, digest, current_speed
+    return weather, digest

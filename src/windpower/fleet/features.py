@@ -4,10 +4,32 @@ from __future__ import annotations
 from datetime import time
 
 import numpy as np
+
+from windpower.data.quality_scada import RULES
 from numpy.lib.stride_tricks import sliding_window_view
 
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import D1_CUTOFF, GFS_CONTEXT_HOURS
+
+
+def physical_interval(values, bounds):
+    lo, hi = bounds
+    return np.where(np.isfinite(values) & (values >= lo) & (values <= hi), values, np.nan)
+
+
+def rolling_scada_physics(nacelle=None, mechanics=None):
+    features = {}
+    if nacelle is not None:
+        features["nacelle"] = physical_interval(nacelle, RULES["wind_speed_physical_ms"])
+    if mechanics is not None:
+        pitch = physical_interval(mechanics[..., :3], RULES["pitch_canonical_deg"])
+        count = np.isfinite(pitch).sum(axis=-1)
+        features["pitch_mean"] = np.divide(np.nansum(pitch, axis=-1), count,
+                                           out=np.full(count.shape, np.nan), where=count > 0)
+        features["rotor_rpm"] = physical_interval(mechanics[..., 3], (0., np.inf))
+    if any(not np.isfinite(values).any(axis=0).all() for values in features.values()):
+        raise ValueError("Each registered turbine must have valid rolling SCADA for every requested channel")
+    return features
 
 STEPS_PER_HOUR = 60 // STEP_MINUTES
 POWER_LAG = 2 * STEPS_PER_DAY

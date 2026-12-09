@@ -25,6 +25,7 @@ SCADA_PROTOCOL = Path("configs/fleet_scada_validation.json")
 ROW_FIELDS = ("统计时间", "设备名称", "平均网侧有功功率(kW)")
 STATE_FIELDS = ("平均风速(m/s)", "风机故障时间(h)", "风机维护时间(h)", "风机发电时间(h)")
 SCADA_COLUMNS = tuple(FIELD_MAP[field] for field in (ROW_FIELDS[2], *STATE_FIELDS))
+SCADA_MECHANICAL_COLUMNS = ("pitch1_deg", "pitch2_deg", "pitch3_deg", "rotor_rpm")
 SITE_TZ = ZoneInfo("Asia/Shanghai")
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
@@ -189,7 +190,8 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
     archive = cfg["archive_sha256"]
     partition = cfg["partition"]
     turbines = {turbine: i for i, turbine in enumerate(cfg["turbines"])}
-    if not fields or not set(fields) <= set(SCADA_COLUMNS):
+    mechanical = set(fields).intersection(SCADA_MECHANICAL_COLUMNS)
+    if not fields or not set(fields) <= set(SCADA_COLUMNS + SCADA_MECHANICAL_COLUMNS):
         raise ValueError("Expected registered SCADA fields")
     if scada_cutoff is not None and scada_cutoff.tzinfo is not None:
         raise ValueError("SCADA cutoff must use the local time of the observation grid")
@@ -209,10 +211,14 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
         params += (list(turbines), start, min(end, observed_before or end))
         if scada_cutoff is not None:
             params += (scada_cutoff,)
+        columns = ", ".join(f"{'m' if field in mechanical else 's'}.{field}" for field in fields)
+        mechanics_join = ("LEFT JOIN research_scada.fleet_mechanics_10m m USING (file_id, observed_at)"
+                          if mechanical else "")
         cursor.execute(
-            "SELECT DISTINCT f.turbine, s.observed_at, " + ", ".join(fields) + f"""
+            f"""SELECT DISTINCT f.turbine, s.observed_at, {columns}
             FROM research_scada.fleet_files f
             JOIN research_scada.fleet_scada_10m s USING (file_id)
+            {mechanics_join}
             WHERE f.archive_sha256 = %s {partition_clause}
               AND f.turbine = ANY(%s)
               AND s.observed_at >= %s AND s.observed_at < %s {cutoff_clause}

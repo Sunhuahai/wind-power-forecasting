@@ -1,4 +1,6 @@
 import json
+from datetime import datetime
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +9,35 @@ import pytest
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import ultra_joint
 from windpower.fleet.experiment_config import parse_experiment_config
+from windpower.fleet.features import rolling_scada_physics
+from windpower.fleet.scada_mechanical import mechanical_rows
+
+
+def test_physical_scada_masks_and_history_is_strictly_preissue():
+    nacelle = np.full((20, 2), 8.)
+    mechanics = np.broadcast_to([10., np.nan, 150., 5.], (20, 2, 4)).copy()
+    nacelle[5, 0] = 61.
+    mechanics[5, 0, 3] = -1.
+    physical = rolling_scada_physics(nacelle, mechanics)
+    physical["gfs_reference"] = np.full(20, 5.)
+    early = ultra_joint.issue_physical_history(physical, np.array([6]))
+    np.testing.assert_allclose(early[0, 0], [np.nan, 8., 8., 8., 10., 10., 10., np.nan, 5., 5., np.nan])
+    np.testing.assert_allclose(early[0, 1], [8., 8., 8., 8., 10., 10., 10., 5., 5., 5., 3.])
+    for field in ("nacelle", "pitch_mean", "rotor_rpm"):
+        physical[field][6:] = 500.
+    np.testing.assert_array_equal(ultra_joint.issue_physical_history(physical, np.array([6])), early)
+    with pytest.raises(ValueError, match="every requested channel"):
+        rolling_scada_physics(np.full_like(nacelle, np.nan))
+
+
+def test_mechanical_archive_rows_end_before_validation_cutoff():
+    rows = StringIO("统计时间,设备名称,平均1#变桨桨距角(deg),平均2#变桨桨距角(deg),"
+                    "平均3#变桨桨距角(deg),平均叶轮转速瞬时值(rpm)\n"
+                    "2026/04/19 23:50,F01,4,--,6,13\n"
+                    "2026/04/20 00:00,F02,9,9,9,9\n")
+    assert list(mechanical_rows(rows, "F01", datetime(2026, 4, 19), datetime(2026, 4, 20))) == [
+        (datetime(2026, 4, 19, 23, 50), 4., None, 6., 13.),
+    ]
 
 
 def test_joint_history_excludes_the_issue_and_future_slots():

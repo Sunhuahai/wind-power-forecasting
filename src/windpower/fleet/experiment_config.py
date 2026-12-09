@@ -120,6 +120,8 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
         if (model["params"].get("curtailment_gating_enabled", False)
                 and not set(document["data"]["turbines"]) <= TURBINE_NOMINAL_KW.keys()):
             raise ValueError("Curtailment gating requires registered turbine model capacities")
+        if model["params"].get("fleet_attention", False) and model["params"]["hidden_size"] % 4:
+            raise ValueError("Joint fleet attention requires hidden_size divisible by four")
     elif (model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine"
           or "lead_blend" in settings):
         raise ValueError("Standard ultra-short experiments require per-turbine persistence or LightGBM")

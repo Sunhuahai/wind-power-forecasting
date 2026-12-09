@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from windpower.fleet.data import SITE_TZ
-from windpower.fleet.rolling_weather import rolling_weather_features
+from windpower.fleet.rolling_weather import rolling_assimilation, rolling_weather_features
 
 
 def test_rolling_wind_selects_newest_public_forecast_at_issue():
@@ -31,3 +31,25 @@ def test_rolling_wind_rejects_inconsistent_publication_timestamp():
     invalid = [(issued + timedelta(hours=1), issued, issued - timedelta(seconds=1), "file", "etag", 1., 0.)]
     with pytest.raises(ValueError, match="publication"):
         rolling_weather_features(invalid, first, 1, np.arange(1, 25))
+
+
+def test_assimilation_uses_floor_hour_and_publication_time_for_both_ends():
+    first = datetime(2025, 1, 1)
+    start = first.replace(tzinfo=SITE_TZ)
+    hour = timedelta(hours=1)
+    cutoff = start + timedelta(minutes=20)
+    old = start - 6 * hour
+    rows = [
+        (start, old, old, "old", "etag", 2., 0.),
+        (start + hour, old, old, "old", "etag", 0., 5.),
+        (start, start, cutoff, "new", "etag", 3., 4.),
+        (start + hour, start, cutoff + timedelta(seconds=1), "late", "etag", 8., 0.),
+    ]
+    horizons = np.arange(25)
+    all_leads = rolling_weather_features(rows, first, 1, horizons)
+    augmented, reference = rolling_assimilation(all_leads)
+    np.testing.assert_array_equal(augmented[..., :3], rolling_weather_features(rows, first, 1, horizons[1:]))
+    np.testing.assert_array_equal(reference[1:4], [2., 5., 5.])
+    np.testing.assert_allclose(augmented[1, 4, 3:], [3., -2., 5.])
+    np.testing.assert_allclose(augmented[2, 3, 3:], [0., -3., 1.])
+    np.testing.assert_allclose(augmented[3, 2, 3:], [3., 5., -4.])

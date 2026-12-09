@@ -313,6 +313,45 @@ assert shape.shape == (2,10,24) and ((shape>=0) & (shape<=1)).all()
     assert result.returncode == 0, result.stderr
 
 
+def test_joint_temporal_weather_and_bounded_heads_on_cpu(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+build = runpy.run_path(sys.argv[1])["build_joint_network"]
+torch.manual_seed(42)
+history, clock = torch.zeros(2, 10, 4), torch.zeros(2, 2)
+weather = torch.zeros(2, 24, 3)
+changed = weather.clone()
+changed[:, 8] = 5.
+capacity = torch.arange(1.,11.)
+latest = torch.zeros(2, 10)
+plain = build(4,3,10,24,8)
+torch.testing.assert_close(plain(history,clock,weather,latest,capacity)[...,7],
+                           plain(history,clock,changed,latest,capacity)[...,7], rtol=0, atol=0)
+conv = build(4,3,10,24,8, weather_temporal_conv=True)
+assert not torch.equal(conv(history,clock,weather,latest,capacity)[...,7],
+                       conv(history,clock,changed,latest,capacity)[...,7])
+attn = build(4,3,10,24,8, fleet_attention=True, bounded_residual_head=True)
+captured = []
+attn.fleet_attention.register_forward_pre_hook(lambda _, tensors: captured.append(tensors[0].detach()))
+result = attn(history, clock, weather, latest, capacity)
+attn(history, clock, weather + 3, latest, capacity)
+assert captured[0].shape == (2, 10, 8) and not torch.equal(*captured)
+assert result.shape == (2, 10, 24) and ((0 <= result) & (result <= capacity[:, None])).all()
+result.sum().backward()
+assert torch.isfinite(attn.fleet_attention.in_proj_weight.grad).all()
+with torch.no_grad():
+    for param in attn.head.parameters(): param.zero_()
+    latest = capacity.expand(2, 10).clone() / 2
+    torch.testing.assert_close(attn(history, clock, weather, latest, capacity),
+                               latest[...,None].expand_as(result), rtol=0, atol=0)
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_joint_rolling_early_stopping_restores_the_best_epoch_on_cpu(torch_python):
     module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
     result = run([torch_python, "-c", """
@@ -351,6 +390,41 @@ stopped, record = train(arrays, settings | {"epochs": 8, "early_stopping_rounds"
 reference, _ = train(arrays, settings | {"epochs": 2})
 assert record["best_epoch"] == 2 and record["epochs_run"] == 4
 np.testing.assert_array_equal(stopped, reference)
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_joint_rolling_cosine_and_seed_average_on_cpu(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import numpy as np
+
+train = runpy.run_path(sys.argv[1])["train_joint_rolling"]
+arrays = {
+    "issue_days": np.array([0, 1]),
+    "target_days": np.array([[0, 0], [1, 1]]),
+    "labels": np.full((2, 2, 2), 40., dtype=np.float32),
+    "capacity": np.full(2, 100., dtype=np.float32),
+    "fleet_capacity": np.float32(200.),
+}
+for part in ("train","future"):
+    arrays[f"{part}_history"] = np.zeros((2, 2, 4), dtype=np.float32)
+    arrays[f"{part}_clock"] = np.zeros((2, 2), dtype=np.float32)
+    arrays[f"{part}_wind"] = np.zeros((2, 2, 3), dtype=np.float32)
+    arrays[f"{part}_latest"] = np.full((2, 2), 20., dtype=np.float32)
+settings = dict(device="cpu", hidden_size=8, random_state=321, learning_rate=.003, batch_days=2, epochs=3)
+old, _ = train(arrays, settings)
+explicit, _ = train(arrays, settings | {"cosine_lr": False, "seeds": [321]})
+np.testing.assert_array_equal(old, explicit)
+other, _ = train(arrays, settings | {"random_state": 322})
+group, runtime = train(arrays, settings | {"seeds": [321, 322]})
+np.testing.assert_array_equal(group, np.mean([old, other], axis=0, dtype=np.float64).astype(old.dtype))
+assert [m["seed"] for m in runtime["seed_fits"]] == [321, 322]
+adjusted, runtime = train(arrays, settings | {"cosine_lr": True})
+np.testing.assert_allclose(runtime["epoch_learning_rates"], [.003, .00225, .00075])
+assert not np.array_equal(adjusted, old)
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
 

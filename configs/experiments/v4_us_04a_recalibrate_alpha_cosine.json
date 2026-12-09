@@ -1,0 +1,96 @@
+{
+  "$schema": "./experiment.schema.json",
+  "experiment_id": "v4_us_04a_recalibrate_alpha_cosine",
+  "task": "ultra_short",
+  "data": {
+    "turbines": [
+      "F01",
+      "F02",
+      "F05",
+      "F06",
+      "F08",
+      "F11",
+      "F12",
+      "F13",
+      "F14",
+      "F15"
+    ],
+    "scada": {
+      "source": "postgres_fleet_scada_10m",
+      "archive_sha256": "8cd0b6f5736aefddf9b9fb5a2759bffa61f32c922cb9075a1dcc78c2badcd2e2",
+      "partition": null
+    },
+    "windows": {
+      "train_start": "2023-12-11",
+      "train_end_exclusive": "2025-10-19",
+      "validation_start": "2025-10-20",
+      "validation_end_exclusive": "2026-04-20",
+      "test_start": "2026-04-20",
+      "test_end_exclusive": "2026-10-20",
+      "gap_days": 1
+    },
+    "gfs": {
+      "source": "postgres_gfs_rolling",
+      "snapshot": "1FHQ2G46NVB9HG3TYFJ0",
+      "variables": [
+        "wind_speed_100m",
+        "wind_direction_100m"
+      ],
+      "allow_missing": true
+    }
+  },
+  "retrain_mode": "expanding",
+  "features": {
+    "groups": {
+      "wind_speed": false,
+      "wind_direction_components": false,
+      "power_lag_48h": false,
+      "time_of_day": true
+    },
+    "missing_policy": "allow_feature_nan"
+  },
+  "model": {
+    "type": "rolling_joint_gx",
+    "scope": "joint_fleet",
+    "weight_mode": "guangxi_inverse_denominator_squared",
+    "params": {
+      "hidden_size": 64,
+      "epochs": 24,
+      "batch_days": 4,
+      "learning_rate": 0.003,
+      "random_state": 20261203,
+      "device": "cuda",
+      "fleet_l1_weight": 1.0
+    }
+  },
+  "evaluation": {
+    "primary_metric": "gx_ultra_short_proxy_accuracy",
+    "require_complete_days": true,
+    "compare_15m": false,
+    "bootstrap": {
+      "calendar_block_days": 7,
+      "replicates": 2000,
+      "seed": 20261203
+    }
+  },
+  "product": {
+    "lags": [
+      1,
+      2,
+      3,
+      6,
+      12,
+      36,
+      72,
+      144
+    ],
+    "training_issue_stride": 6,
+    "lead_blend": {
+      "block_days": 42,
+      "folds": 2
+    }
+  },
+  "retrain_schedule": {
+    "step_days": 30
+  }
+}
