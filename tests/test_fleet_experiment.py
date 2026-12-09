@@ -597,3 +597,20 @@ def test_ultra_expanding_refits_keep_all_labels_before_first_issue(synthetic_exp
     first_score = windows[0].prediction.start
     assert np.isnan(forecasts[10].turbines_kw[:first_score]).all()
     np.testing.assert_array_equal(forecasts[10].turbines_kw[first_score:], power[first_score - 2:-2])
+
+
+def test_point_quantile_ensemble_calibration_is_registered_training_only():
+    from windpower.fleet.experiment_training import training_oof_schedule
+
+    path = Path("configs/experiments/v3_d1_03b_point_quantile_ensemble.json")
+    config = parse_experiment_config(path.read_bytes())
+    ensemble = config.document["model"]["ensemble"]
+    point, quantiles = (member["params"] for member in ensemble["members"])
+    assert "quantiles" not in point and len(quantiles["quantiles"]) == 19
+    folds = training_oof_schedule(config, ensemble["block_days"], ensemble["folds"])
+    assert len(folds) == 2
+    registered_stop = (config.windows.train_end_exclusive - config.windows.train_start).days * STEPS_PER_DAY
+    assert folds[-1].prediction.stop == registered_stop
+    for fold in folds:
+        assert fold.training.stop + STEPS_PER_DAY <= fold.prediction.start
+        assert fold.prediction.stop - fold.prediction.start == 42 * STEPS_PER_DAY
