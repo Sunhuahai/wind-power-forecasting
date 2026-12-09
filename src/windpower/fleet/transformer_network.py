@@ -115,6 +115,19 @@ def gx_bayes_terms(samples, capacity):
     return (samples * precision).sum(dim=-1), precision.sum(dim=-1)
 
 
+def borderline_pass_loss(predicted, labels, fleet_capacity, steepness):
+    """Smooth 60% pass indicator, evaluated only for complete training days."""
+    import torch
+
+    known = torch.isfinite(labels)
+    complete = known.all(dim=(1, 2))
+    actual = torch.where(known, labels, 0.).sum(dim=1)
+    denominator = torch.maximum(actual, .2 * fleet_capacity)
+    error = ((predicted.sum(dim=1) - actual) / denominator).square().mean(dim=-1)
+    penalty = torch.sigmoid(steepness * ((error + 1e-8).sqrt() - .40))
+    return torch.where(complete, penalty, 0.).sum() / complete.sum().clamp_min(1)
+
+
 def train_transformer(arrays, settings):
     started = perf_counter()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -133,10 +146,18 @@ def train_transformer(arrays, settings):
         return network(*inputs, capacity, **memory)
 
     def loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight):
-        if levels is not None:
-            return quantile_pinball(estimate, reference, capacity, turbine_weight, levels)
-        return multitask_loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight,
-                              settings["beta"], settings["gamma"], settings["smooth_beta"])
+        if levels is None:
+            objective = multitask_loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight,
+                                       settings["beta"], settings["gamma"], settings["smooth_beta"])
+        else:
+            objective = quantile_pinball(estimate, reference, capacity, turbine_weight, levels)
+        if weight := settings.get("pass_weight"):
+            point = estimate
+            if levels is not None:
+                numerator, denominator = gx_bayes_terms(estimate, capacity)
+                point = numerator / denominator
+            objective = objective + weight * borderline_pass_loss(point, reference, fleet_capacity, settings["pass_slope"])
+        return objective
 
     old_determinism = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)

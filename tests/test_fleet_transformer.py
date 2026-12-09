@@ -256,3 +256,24 @@ assert predicted.shape == (2, 2, 144, 3)
 assert (predicted.diff(dim=-1) >= 0).all()
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_pass_surrogate_matches_threshold_and_has_no_partial_day_gradient(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+module = runpy.run_path(sys.argv[1])
+label = torch.tensor([[[20., 20.]], [[20., float("nan")]]])
+forecast = torch.tensor([[[28., 28.]], [[40., 20.]]], requires_grad=True)
+loss = module["borderline_pass_loss"](forecast, label, torch.tensor(100.), 15.)
+torch.testing.assert_close(loss, torch.tensor(.5))
+loss.backward()
+assert forecast.grad[0].min() > 0
+assert (forecast.grad[1] == 0).all()
+all_incomplete = module["borderline_pass_loss"](forecast[1:], label[1:], torch.tensor(100.), 15.)
+assert all_incomplete == 0
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
