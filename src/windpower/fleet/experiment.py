@@ -23,6 +23,7 @@ from windpower.fleet.experiment_evaluation import (
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
 from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead
+from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.rolling_weather import load_rolling_weather
@@ -42,7 +43,9 @@ def _load_power(data, start, stop, use_online):
 
 def _transformer_context(gfs, grid, first, stop, lead, digest):
     channels = []
-    for key, load in (("spatial_context_leads", load_spatial_context), ("laf_context_leads", load_laf_context)):
+    groups = (("spatial_context_leads", load_spatial_context), ("laf_context_leads", load_laf_context),
+              ("density_context_leads", load_density_context))
+    for key, load in groups:
         if lead in gfs.get(key, ()):
             extra, source_hash = load(gfs["snapshot"], grid, first, stop, lead)
             digest = hashlib.sha256((digest + source_hash).encode()).hexdigest()

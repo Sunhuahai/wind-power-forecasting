@@ -80,7 +80,7 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
     gfs = document["data"].get("gfs", {})
-    context_keys = ("spatial_context_leads", "laf_context_leads")
+    context_keys = ("spatial_context_leads", "laf_context_leads", "density_context_leads")
     for leads in (gfs[key] for key in context_keys if key in gfs):
         estimators = (document["model"], *ensemble.get("members", ()))
         if (task == "ultra_short" or (task == "day_ahead" and leads != [1])
