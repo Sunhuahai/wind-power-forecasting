@@ -277,3 +277,28 @@ all_incomplete = module["borderline_pass_loss"](forecast[1:], label[1:], torch.t
 assert all_incomplete == 0
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_joint_rolling_gx_objective_and_missing_labels_on_cpu(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+m = runpy.run_path(sys.argv[1])
+cap = torch.tensor([100.,100.])
+prediction = torch.full((3,2,2), 30., requires_grad=True)
+labels = torch.full_like(prediction, 20.)
+labels[2,0,1] = float("nan")
+target_days = torch.tensor([[0,0], [0,1], [1,1]])
+score = m["rolling_gx_loss"](prediction, labels, target_days, cap, 200.)
+torch.testing.assert_close(score, torch.tensor(.5075))
+score.backward()
+assert torch.isfinite(prediction.grad).all() and prediction.grad[2,0,1] == 0
+network = m["build_joint_network"](6, 6, 10, 24, 16)
+shape = network(torch.zeros(2,10,6), torch.zeros(2,2), torch.zeros(2,24,6),
+                torch.zeros(2,10), torch.ones(10))
+assert shape.shape == (2,10,24) and ((shape>=0) & (shape<=1)).all()
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

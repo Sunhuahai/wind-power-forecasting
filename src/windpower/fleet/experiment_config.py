@@ -110,10 +110,17 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Ultra-short forecasts need a full day of training gap and a last-completed-slot input")
     if document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from"):
         raise ValueError("Ultra-short experiments use the native ten-minute research grid")
-    if model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine":
-        raise ValueError("Ultra-short experiments support per-turbine persistence and LightGBM")
+    joint = model["type"] == "rolling_joint_gx"
+    if joint:
+        if (not document["data"].get("gfs") or "lead_blend" not in settings or model.get("ensemble")
+                or "persistence_through_minutes" in settings
+                or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
+            raise ValueError("Joint rolling GX requires as-of GFS and one registered lead blend")
+    elif (model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine"
+          or "lead_blend" in settings):
+        raise ValueError("Standard ultra-short experiments require per-turbine persistence or LightGBM")
     if gfs := document["data"].get("gfs"):
-        if (model["type"] != "lightgbm" or gfs["source"] != "postgres_gfs_rolling"
+        if (model["type"] not in {"lightgbm", "rolling_joint_gx"} or gfs["source"] != "postgres_gfs_rolling"
                 or set(gfs["variables"]) != set(GFS_WIND_VARIABLES) or gfs.get("dual_cycle")
                 or not gfs["allow_missing"]):
             raise ValueError("Rolling GFS requires the issued 100 m speed/direction archive and missing-weather support")

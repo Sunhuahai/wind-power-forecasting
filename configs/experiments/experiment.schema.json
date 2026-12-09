@@ -69,7 +69,18 @@
       "properties": {
         "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
         "training_issue_stride": {"type": "integer", "minimum": 1},
-        "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10}
+        "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10},
+        "lead_blend": {
+          "type": "object", "additionalProperties": false,
+          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_alpha", "weight_source"]}],
+          "properties": {
+            "block_days": {"type": "integer", "minimum": 1},
+            "folds": {"type": "integer", "minimum": 2},
+            "frozen_alpha": {"type": "array", "minItems": 24, "maxItems": 24,
+                             "items": {"type": "number", "minimum": 0, "maximum": 1}},
+            "weight_source": {"type": "string", "minLength": 1}
+          }
+        }
       }
     },
     "retrain_mode": {"enum": ["static", "rolling", "expanding"]},
@@ -118,7 +129,7 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "persistence"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "rolling_joint_gx", "persistence"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized", "joint_fleet"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
         "cycle_evolution": {"type": "boolean"},
@@ -196,7 +207,9 @@
         {"if": {"properties": {"type": {"const": "day_transformer"}}},
          "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}},
         {"if": {"properties": {"type": {"const": "rolling_transformer"}}},
-         "then": {"properties": {"scope": {"const": "per_turbine"}, "params": {"$ref": "#/$defs/rollingTransformerParams"}}}}
+         "then": {"properties": {"scope": {"const": "per_turbine"}, "params": {"$ref": "#/$defs/rollingTransformerParams"}}}},
+        {"if": {"properties": {"type": {"const": "rolling_joint_gx"}}},
+         "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/jointRollingParams"}}}}
       ]
     },
     "evaluation": {
@@ -236,6 +249,19 @@
     }
   ],
   "$defs": {
+    "jointRollingParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hidden_size", "epochs", "batch_days", "learning_rate", "random_state", "device"],
+      "properties": {
+        "hidden_size": {"type": "integer", "minimum": 1},
+        "epochs": {"type": "integer", "minimum": 1},
+        "batch_days": {"type": "integer", "minimum": 1},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "random_state": {"type": "integer", "minimum": 0},
+        "device": {"enum": ["auto", "cpu", "cuda"]}
+      }
+    },
     "rollingTransformerParams": {
       "type": "object",
       "additionalProperties": false,

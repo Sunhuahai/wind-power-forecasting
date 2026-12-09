@@ -8,6 +8,8 @@ from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, _fit_model, training_oof_schedule
 from windpower.fleet.models import DaySequenceModel, blend_with_incumbent, fit_fleet_blend, fit_rolling_transformer
 
+from windpower.fleet.ultra_joint import fit_ultra_joint
+
 ULTRA_LEADS = tuple(range(STEP_MINUTES, 241, STEP_MINUTES))
 MEDIUM_LEADS = tuple(range(1, 8))
 
@@ -27,6 +29,8 @@ def route_rolling_forecast(curves, latest, persistence_through):
 
 def fit_ultra_short(config, power, schedule, *, weather=None):
     """Train on historical issues and materialize native targets for all 24 leads."""
+    if config.document["model"]["type"] == "rolling_joint_gx":
+        return fit_ultra_joint(config, power, schedule, weather, ULTRA_LEADS, np.asarray(ULTRA_LEADS) // STEP_MINUTES)
     ensemble = config.document["model"].get("ensemble")
     weights, calibration = None, None
     if ensemble:
