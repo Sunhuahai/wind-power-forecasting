@@ -322,3 +322,11 @@ uv run --with icechunk --with zarr python -m windpower.fleet.wind_archive 2023-1
 uv run --with icechunk --with zarr python -m windpower.fleet.wind_archive 2023-12-09 2026-04-19 --radius 1 --first-lead 16 --last-lead 51
 uv run --with icechunk --with zarr python -m windpower.fleet.wind_archive 2023-12-06 2026-04-15 --radius 1 --first-lead 88 --last-lead 123
 ```
+
+## 7. V3 验证集迭代台账
+
+验证窗口为 2025-10-20 至 2026-04-20（不含结束日）。主指标和达标天数取配对共同完整日，点误差取共同有效点。Δ 为候选减对照，95% CI 为 7 天日历块 Bootstrap。各轮原始报告在 `runs/<实验>/comparison.md`，正式场站准确率为 `null`。
+
+| 实验 | 对照 | 十机准确率 | Δ pp［95% CI］ | 达标日、共同覆盖 | MAE / RMSE / Bias（kW） | 对照→候选整轮秒 | 结论 | 归因 |
+|---|---|---:|---:|---|---|---:|---|---|
+| `v3_d1_01_four_cycle_laf` | `v2_d1_02_spatial_3x3_gfs` | 55.984% → 55.832% | -0.152 [-0.572, +0.291] | 68 → 69，162/182（单侧 162 → 162） | 6378.50→6367.50 / 9023.33→8966.23 / -3338.65→-3256.07 | 82.44 → 78.24 | 淘汰 | 00Z/06Z 各补 861 批、每批 42 小时。沿用配对起报 08:45，晚于 08:45 但不晚于 09:00 的 18Z 槽位为零。30,996 个上下文小时中 30,960 小时四批齐全。追加按批次掩码计算的均值、离散度和 18Z 相对旧批次变化。中出力 RMSE 降低，达标多 1 日，但主指标下降。 十机低、中、高出力段 Δ MAE/RMSE/Bias（MW）依次为 14509 点 +0.074/+0.067/+0.063；11243 点 -0.120/-0.119/+0.107；2 点 -0.802/-0.806/+0.802（样本过少，仅作描述性参考）。 |

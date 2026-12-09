@@ -23,6 +23,7 @@ from windpower.fleet.experiment_evaluation import (
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
 from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead
+from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.rolling_weather import load_rolling_weather
 from windpower.fleet.runners import source_commit
@@ -39,6 +40,16 @@ def _load_power(data, start, stop, use_online):
     return observations[:, :, 0], grid, online
 
 
+def _transformer_context(gfs, grid, first, stop, lead, digest):
+    channels = []
+    for key, load in (("spatial_context_leads", load_spatial_context), ("laf_context_leads", load_laf_context)):
+        if lead in gfs.get(key, ()):
+            extra, source_hash = load(gfs["snapshot"], grid, first, stop, lead)
+            digest = hashlib.sha256((digest + source_hash).encode()).hexdigest()
+            channels.append(extra)
+    return (np.concatenate(channels, axis=-1) if channels else None), digest
+
+
 def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     gfs = data["gfs"]
@@ -49,10 +60,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         context, context_hash = load_gfs_day_context(gfs["snapshot"], grid, start.date(), stop.date(),
                                                     cycle=gfs["cycle_utc"], dual_cycle=gfs.get("dual_cycle", False))
         weather_hash = hashlib.sha256((weather_hash + context_hash).encode()).hexdigest()
-    spatial = None
-    if 1 in gfs.get("spatial_context_leads", ()):
-        spatial, spatial_hash = load_spatial_context(gfs["snapshot"], grid, start.date(), stop.date(), 1)
-        weather_hash = hashlib.sha256((weather_hash + spatial_hash).encode()).hexdigest()
+    spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
     return power, weather, weather_hash, online, context, spatial
 
 
@@ -156,10 +164,9 @@ def _product_forecasts(cfg, read_end, directory):
                         dual_cycle=gfs.get("dual_cycle", False), lead_day=lead,
                     )
                     weather_digests[lead] = hashlib.sha256((weather_digests[lead] + context_hash).encode()).hexdigest()
-                spatial = None
-                if lead in gfs.get("spatial_context_leads", ()):
-                    spatial, spatial_hash = load_spatial_context(gfs["snapshot"], grid, start, read_end, lead)
-                    weather_digests[lead] = hashlib.sha256((weather_digests[lead] + spatial_hash).encode()).hexdigest()
+                spatial, weather_digests[lead] = _transformer_context(
+                    gfs, grid, start, read_end, lead, weather_digests[lead],
+                )
                 schedule = make_schedule(cfg, read_end, additional_gap_days=lead - 1)
                 forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead,
                                                 sequence_weather=context, spatial_weather=spatial)

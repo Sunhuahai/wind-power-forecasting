@@ -99,6 +99,7 @@ def main():
     parser.add_argument("first", type=date.fromisoformat, help="inclusive UTC initiation date")
     parser.add_argument("stop", type=date.fromisoformat, help="exclusive UTC initiation date")
     parser.add_argument("--radius", type=int, choices=(0, 1), required=True)
+    parser.add_argument("--cycles", type=int, nargs="+", choices=(0, 6, 12, 18))
     parser.add_argument("--first-lead", type=int, required=True)
     parser.add_argument("--last-lead", type=int, required=True)
     args = parser.parse_args()
@@ -108,7 +109,7 @@ def main():
     if not hours:
         parser.error("No native GFS lead hours in the requested interval")
     first, stop = (datetime.combine(value, time.min, UTC) for value in (args.first, args.stop))
-    cycles = (0, 6, 12, 18) if args.radius == 0 else (18,)
+    cycles = tuple(args.cycles) if args.cycles is not None else ((0, 6, 12, 18) if args.radius == 0 else (18,))
     download_wind_tiles(first, stop, hours, cycles, args.radius)
 
 
