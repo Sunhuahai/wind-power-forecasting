@@ -14,15 +14,16 @@ from time import perf_counter
 import numpy as np
 import polars as pl
 
-from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import SITE_TZ, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix, training_capacity_kw
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_evaluation import (
     ARTIFACT_VERSION, FLEET_KEY, SCORE_SCOPE, prediction_grid, score_experiment_split,
 )
-from windpower.fleet.experiment_products import MEDIUM_LEADS, fit_ultra_short
+from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
 from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead
+from windpower.fleet.rolling_weather import load_rolling_weather
 from windpower.fleet.runners import source_commit
 
 def _load_power(data, start, stop, use_online):
@@ -126,8 +127,11 @@ def _product_forecasts(cfg, read_end, directory):
         power, grid, online = _load_power(data, left, right, use_online)
         _shape_guard(power, None, cfg, read_days)
         if task == "ultra_short":
-            weather_hash = None
-            forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end))
+            weather, weather_hash = None, None
+            if gfs := data.get("gfs"):
+                weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right,
+                                                             np.asarray(ULTRA_LEADS) // STEP_MINUTES)
+            forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end), weather=weather)
         else:
             forecasts, weather_digests = {}, {}
             gfs = data["gfs"]

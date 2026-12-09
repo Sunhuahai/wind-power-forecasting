@@ -104,6 +104,11 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Ultra-short experiments use the native ten-minute research grid")
     if model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine":
         raise ValueError("Ultra-short experiments support per-turbine persistence and LightGBM")
+    if gfs := document["data"].get("gfs"):
+        if (model["type"] != "lightgbm" or gfs["source"] != "postgres_gfs_rolling"
+                or set(gfs["variables"]) != set(GFS_WIND_VARIABLES) or gfs.get("dual_cycle")
+                or not gfs["allow_missing"]):
+            raise ValueError("Rolling GFS requires the issued 100 m speed/direction archive and missing-weather support")
     if model.get("early_stopping") or model.get("training_cleaning") or model.get("fleet_head"):
         raise ValueError("Ultra-short models use causal SCADA history and a fixed training objective")
     if ensemble := model.get("ensemble"):

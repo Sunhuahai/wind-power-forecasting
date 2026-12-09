@@ -25,7 +25,7 @@ def route_rolling_forecast(curves, latest, persistence_through):
     return np.where(use_persistence, latest[:, None], curves)
 
 
-def fit_ultra_short(config, power, schedule):
+def fit_ultra_short(config, power, schedule, *, weather=None):
     """Train on historical issues and materialize native targets for all 24 leads."""
     ensemble = config.document["model"].get("ensemble")
     weights, calibration = None, None
@@ -33,17 +33,17 @@ def fit_ultra_short(config, power, schedule):
         if "frozen_weights" in ensemble:
             weights = np.asarray(ensemble["frozen_weights"])
         else:
-            weights, calibration = _calibrate_ultra_weights(config, power, ensemble)
-    curves, records = _rolling_forecasts(config, power, schedule, weights)
+            weights, calibration = _calibrate_ultra_weights(config, power, ensemble, weather=weather)
+    curves, records = _rolling_forecasts(config, power, schedule, weights, weather=weather)
     if calibration is not None:
         records[0]["ensemble_calibration"] = calibration
     return {lead: DayAheadForecast(curves[0, index], None, records) for index, lead in enumerate(ULTRA_LEADS)}
 
 
-def _calibrate_ultra_weights(config, power, ensemble):
+def _calibrate_ultra_weights(config, power, ensemble, *, weather=None):
     folds = training_oof_schedule(config, ensemble["block_days"], ensemble["folds"])
     first, stop = folds[0].prediction.start, folds[-1].prediction.stop
-    curves, _ = _rolling_forecasts(config, power, folds, None, collect_members=True)
+    curves, _ = _rolling_forecasts(config, power, folds, None, weather=weather, collect_members=True)
     actual = power.sum(axis=1)
     capacity = training_capacity_kw(actual[:stop])
     estimates = curves.mean(axis=1).sum(axis=-1).T
@@ -56,7 +56,7 @@ def _calibrate_ultra_weights(config, power, ensemble):
     }
 
 
-def _rolling_forecasts(config, power, schedule, weights, *, collect_members=False):
+def _rolling_forecasts(config, power, schedule, weights, *, weather=None, collect_members=False):
     model = config.document["model"]
     product = config.document["product"]
     lags = product["lags"]
@@ -71,6 +71,8 @@ def _rolling_forecasts(config, power, schedule, weights, *, collect_members=Fals
         first = max(max(lags), window.training.start)
         train_issues = np.arange(first, window.training.stop - horizons[-1], product["training_issue_stride"])
         predict_issues = np.arange(max(max(lags), window.prediction.start - horizons[-1]), window.prediction.stop)
+        train_weather = weather[train_issues] if weather is not None else None
+        predict_weather = weather[predict_issues] if weather is not None else None
         for index, (turbine, series) in enumerate(zip(config.document["data"]["turbines"], power.T, strict=True)):
             features = rolling_power_inputs(series, predict_issues, lags)
             available = np.isfinite(features[:, 0])
@@ -83,7 +85,13 @@ def _rolling_forecasts(config, power, schedule, weights, *, collect_members=Fals
                 labels = series[train_issues[:, None] + horizons]
                 valid = np.isfinite(x[:, 0]) & np.isfinite(labels).any(axis=1)
                 cap = training_capacity_kw(series[window.training])
-                members, fits[turbine] = _rolling_members(model, x[valid], labels[valid], features, horizons, cap)
+                if weather is None:
+                    members, fits[turbine] = _rolling_members(model, x[valid], labels[valid], features, horizons, cap)
+                else:
+                    members, fits[turbine] = _rolling_members(
+                        model, x[valid], labels[valid], features, horizons, cap,
+                        weather=(train_weather[valid], predict_weather[available]),
+                    )
             if weights is not None:
                 members = (blend_with_incumbent(members, weights),)
             for member_index, curves in enumerate(members):
@@ -98,19 +106,25 @@ def _rolling_forecasts(config, power, schedule, weights, *, collect_members=Fals
     return estimates, records
 
 
-def _rolling_members(model, x, labels, future, horizons, capacity):
-    def point_design(values):
-        return np.column_stack((np.repeat(values, len(horizons), axis=0), np.tile(horizons, len(values))))
+def _rolling_members(model, x, labels, future, horizons, capacity, *, weather=None):
+    def point_design(values, nwp):
+        matrix = np.column_stack((np.repeat(values, len(horizons), axis=0), np.tile(horizons, len(values))))
+        return matrix if nwp is None else np.column_stack((matrix, nwp.reshape(len(matrix), nwp.shape[-1])))
+
+    train_weather, future_weather = weather if weather is not None else (None, None)
 
     finite = np.isfinite(labels.ravel())
     if not finite.any():
         raise ValueError("No eligible ultra-short training labels in the registered window")
-    tree = _fit_model(model, capacity, (point_design(x)[finite], labels.ravel()[finite]), None)
-    forecast = tree.predict(point_design(future)).reshape(len(future), -1)
+    tree = _fit_model(model, capacity, (point_design(x, train_weather)[finite], labels.ravel()[finite]), None)
+    forecast = tree.predict(point_design(future, future_weather)).reshape(len(future), -1)
     description = {"training_points": int(finite.sum())}
     members = (forecast,)
     if blend := model.get("ensemble"):
         settings, = blend["members"]
+        if weather is not None:
+            x = np.column_stack((x, train_weather.reshape(len(x), -1)))
+            future = np.column_stack((future, future_weather.reshape(len(future), -1)))
         if settings["type"] == "rolling_transformer":
             curves, runtime = fit_rolling_transformer(settings["params"], x, labels, future, capacity)
         else:

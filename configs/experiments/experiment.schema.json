@@ -27,9 +27,12 @@
         "gfs": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["source", "snapshot", "cycle_utc", "variables", "allow_missing"],
+          "required": ["source", "snapshot", "variables", "allow_missing"],
+          "if": {"properties": {"source": {"const": "postgres_gfs_rolling"}}},
+          "then": {"not": {"required": ["cycle_utc"]}},
+          "else": {"required": ["cycle_utc"]},
           "properties": {
-            "source": {"enum": ["postgres_gfs_d1", "postgres_gfs_7d"]},
+            "source": {"enum": ["postgres_gfs_d1", "postgres_gfs_7d", "postgres_gfs_rolling"]},
             "snapshot": {"type": "string", "minLength": 1},
             "cycle_utc": {"enum": [12, 18]},
             "dual_cycle": {"type": "boolean"},

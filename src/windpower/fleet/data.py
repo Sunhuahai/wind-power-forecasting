@@ -32,6 +32,7 @@ D1_CUTOFF = clock(8, 45)
 GFS_D1_TABLE = "research_nwp.fleet_gfs_d1"
 GFS_SEVEN_DAY_TABLE = "research_nwp.fleet_gfs_7d"
 GFS_12Z_CONTEXT_TABLE = "research_nwp.fleet_gfs_12z_context"
+GFS_WIND_TILES_TABLE = "research_nwp.fleet_gfs_wind_tiles"
 GFS_D1_COLUMNS = "snapshot, grid_lat, grid_lon, issued_at, valid_at, public_at, grib_key, grib_etag, u100, v100"
 IFS_D1_TABLE = "research_nwp.fleet_ifs_d1"
 FIELD_WEATHER_TABLE = "research_nwp.fleet_field_hourly"
