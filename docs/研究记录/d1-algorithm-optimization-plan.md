@@ -461,3 +461,35 @@ P2 的时序卷积、十机注意力和有界加性残差头分别注册。时�
 所有成绩仅来自验证集，`official_site_accuracy` 保持 `null`。P1b 的失败日志与数据缺口见 `runs/v4_us_02b_scada_pitch_rotor`。
 
 V3 默认配置复跑见 `runs/v4_us_v3_default_replay`。其 `predictions.parquet`、`per_day.csv` 和 `metrics.json` 与原 V3 产物逐字节一致，三份 V1 冻结收据的版本内容一致。最终全量 `uv run pytest -q` 通过 243 项、跳过 7 项，`uv run python scripts/check_repository.py` 通过。
+
+### V4 超短期收官组合与锚定重平衡
+
+各候选统一与初始 V3 Champion 配对，验证期为 2025-10-20 至 2026-04-20（不含）。共同完整日 161/182，共同有效点 25,212，中出力有效点 11,127。
+精度门禁要求准确率严格提高且达标日不少于 125。结构门禁采用本轮指定上限，整体 RMSE 不高于 4757.84 kW，中出力 RMSE 不高于 6.426 MW，中出力 Bias 不低于 −3.791 MW。95% CI 使用 7 天块 Bootstrap。正式场站指标保持 `null`。
+
+| 候选 | 当轮 Champion | 准确率 | Δ pp［95% CI］ | 达标日（共同完整日） | MAE / RMSE / Bias（kW） | 中出力 RMSE / Bias（MW） | 整轮 s | 精度门禁 | 结构门禁 | 结论 |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `v3_us_03b_expanding_fleet_anchor_10` | — | 72.514% | — | 125（161/182） | 3275.46 / 4757.84 / -1088.82 | 6.426 / -3.791 | 106.28 | — | — | 起点 |
+| `v4_us_05a_cosine_anchor_15` | `v3_us_03b_expanding_fleet_anchor_10` | 73.076% | +0.562 [+0.169, +0.992] | 125 → 126（161/182） | 3209.52 / 4668.68 / -1046.04 | 6.287 / -3.675 | 102.49 | 通过 | 通过 | 通过门禁、未选用 |
+| `v4_us_05b_cosine_residual_anchor_15` | `v3_us_03b_expanding_fleet_anchor_10` | 73.369% | +0.855 [+0.406, +1.367] | 125 → 126（161/182） | 3158.28 / 4654.56 / -1038.08 | 6.266 / -3.620 | 103.81 | 通过 | 通过 | 通过门禁、未选用 |
+| `v4_us_05c_cosine_residual_assim_anchor_15` | `v3_us_03b_expanding_fleet_anchor_10` | 73.830% | +1.316 [+0.865, +1.801] | 125 → 132（161/182） | 3087.11 / 4555.04 / -1028.79 | 6.136 / -3.601 | 105.49 | 通过 | 通过 | 晋级 |
+| `v4_us_05d_full_combo_tconv_anchor_125` | `v3_us_03b_expanding_fleet_anchor_10` | 73.881% | +1.367 [+0.930, +1.856] | 125 → 127（161/182） | 3092.27 / 4565.65 / -1021.42 | 6.152 / -3.623 | 129.76 | 通过 | 通过 | 通过门禁、未选用（时序卷积超 125 秒参考线） |
+| `v4_us_05e_best_recalibrate_alpha` | `v3_us_03b_expanding_fleet_anchor_10` | 73.741% | +1.227 [+0.768, +1.733] | 125 → 128（161/182） | 3154.40 / 4652.85 / -1130.83 | 6.313 / -3.865 | 158.11 | 通过 | 失败（中出力负 Bias） | 淘汰（时序卷积超 125 秒参考线） |
+
+`BEST_ARCH` 选为 `v4_us_05d_full_combo_tconv_anchor_125`。其双门禁通过且中出力 Bias 为 -3.623 MW，触发情况 B。两个 42 天训练内前向折的每档共同完整日为 25–26 天。
+优先在双门禁通过者中按准确率选择精调源。缺少通过者时，优先选精度达标且两项 RMSE 达标者。若仍无候选，则以结构违规项最少优先，再按准确率排序。
+
+- `v4_us_05a_cosine_anchor_15` 相对 `v4_us_04a_cosine_lr`，余弦配置下只上调锚定权重，准确率 -0.086 pp，95% CI [-0.167, -0.006] pp，达标日 126 → 126。
+- `v4_us_05b_cosine_residual_anchor_15` 相对 `v4_us_05a_cosine_anchor_15`，加入有界残差头，准确率 +0.293 pp，95% CI [0.093, 0.486] pp，达标日 126 → 126。
+- `v4_us_05c_cosine_residual_assim_anchor_15` 相对 `v4_us_05b_cosine_residual_anchor_15`，加入机舱风速与 GFS 实时同化，准确率 +0.461 pp，95% CI [0.176, 0.772] pp，达标日 126 → 132。
+- `v4_us_05d_full_combo_tconv_anchor_125` 相对 `v4_us_05c_cosine_residual_assim_anchor_15`，加入时序卷积并将锚定权重从 1.5 调至 1.25，准确率 +0.052 pp，95% CI [-0.128, 0.248] pp，达标日 132 → 127。
+- `v4_us_05e_best_recalibrate_alpha` 相对 `v4_us_05d_full_combo_tconv_anchor_125`，自适应精调，准确率 -0.141 pp，95% CI [-0.271, -0.011] pp，达标日 127 → 128。
+
+最终超短期 Champion 为 `v4_us_05c_cosine_residual_assim_anchor_15`。在通过双门禁者中优先考虑耗时不超过 125 秒、95% CI 下限高于零，再按准确率排序。
+最终选型相对 `v4_us_05a_cosine_anchor_15` 的附加配对为 +0.754 pp，95% CI [+0.409, +1.104] pp，达标日 126 → 132。所有组合间配对、门禁明细与运行清单分别保存在各轮的 `comparison*.md`、`decision.json` 和 `manifest.json`。
+
+05d 为 125–135 秒区间内的时序卷积组合。相对 05c，准确率点估计高 0.052 pp，区间跨零，达标少 5 天且多用 24.27 秒。此次同时改动时序卷积与锚定权重，配对差值反映两项改动的组合效应。
+
+05e 将 10、20、30 分钟网络权重从 0.035 / 0.092 / 0.172 调至 0.420 / 0.527 / 0.667。相对 05d，中出力 Bias 更负 0.242 MW，整体 RMSE 增加 87.21 kW，因此保留原冻结融合权重的 05c。
+
+运行使用 RTX 4060 和单线程 BLAS/OpenMP。本轮仅新增实验配置与台账，模型和 Schema 沿用原实现。全量 `uv run pytest -q` 通过 243 项、跳过 7 项，`uv run python scripts/check_repository.py` 通过。
