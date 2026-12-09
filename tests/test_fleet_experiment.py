@@ -517,8 +517,9 @@ def test_medium_term_tracks_issuance_and_training_gap_by_lead(synthetic_experime
         "paired_daily_comparison"]["mean_accuracy_difference"] == 0
 
 
+@pytest.mark.parametrize("spatial_active", [False, True])
 def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_early_stop(
-    synthetic_experiment, monkeypatch, tmp_path,
+    synthetic_experiment, monkeypatch, tmp_path, spatial_active,
 ):
     from windpower.fleet.experiment_training import DayTransformerModel
 
@@ -526,6 +527,8 @@ def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_earl
     config.update(task="medium_term", retrain_mode="expanding", retrain_schedule={"step_days": 2})
     config["features"]["missing_policy"] = "allow_feature_nan"
     config["data"]["gfs"].update(source="postgres_gfs_7d", dual_cycle=True)
+    if spatial_active:
+        config["data"]["gfs"]["spatial_context_leads"] = [4]
     config["data"]["windows"].update(
         train_end_exclusive="2025-01-23", validation_start="2025-01-24",
         validation_end_exclusive="2025-01-28", test_start="2025-01-28", test_end_exclusive="2025-02-01",
@@ -544,17 +547,25 @@ def test_medium_expanding_dual_transformer_uses_lead_weights_and_registered_earl
         assert dual_cycle and end == date(2025, 1, 28)
         return np.full(((end - start).days, 36, 10), 3.), str(lead_day)
 
+    def spatial(snapshot, grid, start, end, lead_day):
+        calls.append(("spatial", lead_day))
+        assert lead_day == 4 and end == date(2025, 1, 28)
+        return np.full(((end - start).days, 36, 6), 2.), str(lead_day)
+
     def fit(self, weather, padding, history, power, refit, prediction, *, selection, inner, early_stop=None, memory=None):
-        assert weather.shape[-1] == 28 and not padding.any()
+        current_lead = next(lead for name, lead in reversed(calls) if name == "context")
+        assert weather.shape[-1] == (34 if spatial_active and current_lead == 4 else 28) and not padding.any()
         return np.full((len(prediction), 2, STEPS_PER_DAY), 90.), {"seeds": [1]}
 
     monkeypatch.setattr(experiment, "load_medium_gfs", weather)
     monkeypatch.setattr(experiment, "load_gfs_day_context", context)
+    monkeypatch.setattr(experiment, "load_spatial_context", spatial)
     monkeypatch.setattr(DayTransformerModel, "fit_predict", fit)
     output = tmp_path / "medium_dual"
     _invoke_run(config, path, output)
     manifest = json.loads((output / "manifest.json").read_text())
     assert [value for label, value in calls if label == "context"] == list(range(1, 8))
+    assert [value for label, value in calls if label == "spatial"] == ([4] if spatial_active else [])
     for lead in range(1, 8):
         fit = manifest["fits"][str(lead)][0]["ensemble_calibration"]
         assert fit["weights"] == weights[str(lead)]

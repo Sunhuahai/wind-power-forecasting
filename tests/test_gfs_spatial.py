@@ -8,6 +8,7 @@ import pytest
 from windpower.fleet.data import day_times
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.gfs_spatial import spatial_context_grid, spatial_wind_features
+from windpower.fleet.wind_archive import native_lead_hours
 
 
 @pytest.mark.parametrize("lead_day", [1, 4])
@@ -45,3 +46,7 @@ def test_spatial_d1_configuration_accepts_only_its_business_lead():
     gfs["spatial_context_leads"] = [4]
     with pytest.raises(ValueError, match="registered business lead"):
         parse_experiment_config(json.dumps(config).encode())
+
+
+def test_d4_spatial_archive_uses_native_three_hour_leads_after_f120():
+    assert native_lead_hours(88, 123) == (*range(88, 121), 123)

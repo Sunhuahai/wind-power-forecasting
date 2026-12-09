@@ -12,6 +12,12 @@ from windpower.fleet.data import GFS_WIND_TILES_TABLE, HOUR, local_database
 from windpower.fleet.gfs_seven_days import DirectArchive, SNAPSHOT, public_objects
 
 WIND = {"wind_u_100m": "m s-1", "wind_v_100m": "m s-1"}
+
+
+def native_lead_hours(first, last):
+    return tuple(lead for lead in range(first, last + 1) if lead <= 120 or lead % 3 == 0)
+
+
 def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
     """Import exchangeable time slabs, checking each NOAA object's release metadata."""
     import zarr
@@ -40,6 +46,9 @@ def download_wind_tiles(first, stop, hours, cycles, radius, *, batch_size=16):
 
         issued = [first + index * HOUR for index in range(0, int((stop-first)/HOUR), 6)
                   if (first + index * HOUR).hour in cycles and first + index * HOUR not in complete]
+        if not issued:
+            print(f"Radius {radius} wind tiles already registered")
+            return
         archive = DirectArchive(grid, WIND)
         lat, lon = archive.indices
         bounds = slice(lat - radius, lat + radius + 1), slice(lon - radius, lon + radius + 1)
@@ -93,11 +102,14 @@ def main():
     parser.add_argument("--first-lead", type=int, required=True)
     parser.add_argument("--last-lead", type=int, required=True)
     args = parser.parse_args()
-    if not args.first < args.stop or not 0 <= args.first_lead <= args.last_lead <= 120:
-        parser.error("Expected an increasing date window and an inclusive hourly lead interval in 0–120")
+    if not args.first < args.stop or not 0 <= args.first_lead <= args.last_lead <= 384:
+        parser.error("Expected an increasing date window and an inclusive lead interval in 0–384")
+    hours = native_lead_hours(args.first_lead, args.last_lead)
+    if not hours:
+        parser.error("No native GFS lead hours in the requested interval")
     first, stop = (datetime.combine(value, time.min, UTC) for value in (args.first, args.stop))
     cycles = (0, 6, 12, 18) if args.radius == 0 else (18,)
-    download_wind_tiles(first, stop, tuple(range(args.first_lead, args.last_lead + 1)), cycles, args.radius)
+    download_wind_tiles(first, stop, hours, cycles, args.radius)
 
 
 if __name__ == "__main__":
