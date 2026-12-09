@@ -46,7 +46,19 @@
             "allow_missing": {"type": "boolean"}
           }
         },
+        "ifs_ens_rolling_snapshot": {"type": "string", "minLength": 1},
         "ifs_ens": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["snapshot", "context_leads"],
+          "properties": {
+            "snapshot": {"type": "string", "minLength": 1},
+            "spatial_context": {"type": "boolean", "default": false},
+            "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,
+                              "items": {"enum": [1, 4]}}
+          }
+        },
+        "gefs_ens": {
           "type": "object",
           "additionalProperties": false,
           "required": ["snapshot", "context_leads"],

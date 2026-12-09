@@ -81,6 +81,11 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
     gfs = document["data"].get("gfs", {})
+    if "ifs_ens_rolling_snapshot" in document["data"] and (
+        task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
+        or not document["model"]["params"].get("nacelle_gfs_assimilation", False)
+    ):
+        raise ValueError("Rolling IFS ENS requires the joint ultra-short model with nacelle/GFS assimilation")
     context_keys = ("spatial_context_leads", "laf_context_leads", "density_context_leads")
     for leads in (gfs[key] for key in context_keys if key in gfs):
         estimators = (document["model"], *ensemble.get("members", ()))
@@ -94,6 +99,9 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))
                 or document["features"]["missing_policy"] != "allow_feature_nan"):
             raise ValueError("IFS ENS requires missing-aware LightGBM/Transformer fusion for D+1 or medium D+4")
+    if gefs := document["data"].get("gefs_ens"):
+        if ifs is None or gefs["context_leads"] != ifs["context_leads"]:
+            raise ValueError("GEFS ENS requires IFS ENS on the same D+1 or D+4 context")
     if task == "ultra_short":
         _validate_ultra_config(document, windows)
     else:

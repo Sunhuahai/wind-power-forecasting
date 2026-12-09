@@ -9,7 +9,8 @@ import pytest
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import experiment_training
 from windpower.fleet.experiment_config import parse_experiment_config
-from windpower.fleet.ifs_ens_archive import context_coverage, ensemble_statistics, ifs_context_grid
+from windpower.fleet.gfs_spatial import spatial_wind_features
+from windpower.fleet.ifs_ens_archive import context_coverage, ensemble_statistics, ifs_context_grid, ifs_spatial_context_grid
 
 
 def test_ensemble_statistics_uses_paired_members_and_speed_quantiles():
@@ -42,8 +43,22 @@ def test_ifs_context_uses_only_its_registered_00z_and_does_not_bridge_gaps(lead_
     assert np.isnan(context[1:]).all()
     assert context_coverage(context) == {"expected_days": 3, "complete_days": 0, "days_without_stats": 2,
                                          "expected_hours": 108, "covered_hours": 4, "covered_target_hours": 1}
-    with pytest.raises(ValueError, match="Invalid IFS ENS issue"):
+    with pytest.raises(ValueError, match="Invalid ensemble issue"):
         ifs_context_grid([(issued + timedelta(hours=12), *rows[0][1:])], first, stop, lead_day)
+
+
+def test_ifs_spatial_interpolates_native_gradients_on_the_registered_d4_issue():
+    first = date(2025, 1, 10)
+    issued = datetime(2025, 1, 5, tzinfo=UTC)
+    tile = np.zeros((3, 3, 2))
+    tile[..., 0] = [1., 2., 3.]
+    other = -tile
+    rows = [(issued, 105, tile.ravel()), (issued, 108, other.ravel())]
+    grid = ifs_spatial_context_grid(rows, first, first + timedelta(days=1), 4)
+    lo, hi = spatial_wind_features(np.stack([tile, other]))
+    np.testing.assert_allclose(grid[0, 0], lo + (hi - lo) / 3.)
+    np.testing.assert_allclose(grid[0, 2], hi)
+    assert np.isnan(grid[0, 3:]).all()
 
 
 def test_fusion_adds_the_same_ifs_channels_to_both_members(monkeypatch):

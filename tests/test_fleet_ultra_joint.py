@@ -56,6 +56,14 @@ def test_joint_history_excludes_the_issue_and_future_slots():
         ultra_joint.joint_issue_inputs(power, np.array([5]), [1, 6], capacity)
 
 
+def test_joint_ifs_bias_uses_previous_nacelle_and_current_asof_ifs():
+    nacelle = np.full((20, 2), 8.)
+    nacelle[10:] = 30.
+    physical = {"nacelle": nacelle, "gfs_reference": np.full(20, 5.), "ifs_reference": np.full(20, 6.)}
+    history = ultra_joint.issue_physical_history(physical, np.array([10]))
+    np.testing.assert_array_equal(history[0, :, -2:], [[3., 2.], [3., 2.]])
+
+
 def test_joint_realtime_availability_uses_only_completed_power_and_wind():
     power = np.full((20, 2), 20.)
     wind = np.full_like(power, 5.)

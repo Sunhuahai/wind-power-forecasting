@@ -16,16 +16,18 @@ from windpower.fleet.models import _masked_standardizer, _run_sequence_worker, f
 
 PHYSICAL_LAGS = {"nacelle": np.array([1, 2, 3, 6]), "pitch_mean": np.array([1, 2, 3]),
                  "rotor_rpm": np.array([1, 2, 3])}
+WEATHER_REFERENCES = ("gfs_reference", "ifs_reference")
 
 
 def issue_physical_history(physical, issues):
-    if np.any(issues < max(PHYSICAL_LAGS[name][-1] for name in physical if name != "gfs_reference")):
+    if np.any(issues < max(PHYSICAL_LAGS[name][-1] for name in physical if name not in WEATHER_REFERENCES)):
         raise ValueError("Joint physical SCADA inputs require pre-issue history")
     channels = [values[issues[:, None] - PHYSICAL_LAGS[name]].transpose(0, 2, 1)
-                for name, values in physical.items() if name != "gfs_reference"]
-    if "gfs_reference" in physical:
-        delta = physical["nacelle"][issues - 1] - physical["gfs_reference"][issues, None]
-        channels.append(delta[..., None])
+                for name, values in physical.items() if name not in WEATHER_REFERENCES]
+    for reference in WEATHER_REFERENCES:
+        if reference in physical:
+            delta = physical["nacelle"][issues - 1] - physical[reference][issues, None]
+            channels.append(delta[..., None])
     return np.concatenate(channels, axis=-1)
 
 
@@ -112,7 +114,7 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
     settings = model["params"]
     lags = product["lags"]
     required_lags = lags if physical is None else (*lags, *(PHYSICAL_LAGS[name][-1] for name in physical
-                                                          if name != "gfs_reference"))
+                                                          if name not in WEATHER_REFERENCES))
     stride = product["training_issue_stride"]
     train, labels, target_days = _joint_examples(power, window.training, horizons, required_lags, stride)
     if not len(train):
