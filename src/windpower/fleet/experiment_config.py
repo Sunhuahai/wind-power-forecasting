@@ -12,6 +12,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from windpower.data.scada_grid import STEP_MINUTES
+from windpower.fleet.curtailment import TURBINE_NOMINAL_KW
 from windpower.fleet.data import D1_CUTOFF, GFS_D1_EXTRA_FIELDS, GFS_VARIABLES, GFS_WIND_VARIABLES
 from windpower.fleet.features import D1_CURVE_GROUPS
 
@@ -116,6 +117,9 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
                 or "persistence_through_minutes" in settings
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
             raise ValueError("Joint rolling GX requires as-of GFS and one registered lead blend")
+        if (model["params"].get("curtailment_gating_enabled", False)
+                and not set(document["data"]["turbines"]) <= TURBINE_NOMINAL_KW.keys()):
+            raise ValueError("Curtailment gating requires registered turbine model capacities")
     elif (model["type"] not in {"persistence", "lightgbm"} or model["scope"] != "per_turbine"
           or "lead_blend" in settings):
         raise ValueError("Standard ultra-short experiments require per-turbine persistence or LightGBM")

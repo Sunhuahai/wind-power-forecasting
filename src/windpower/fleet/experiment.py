@@ -150,7 +150,16 @@ def _product_forecasts(cfg, read_end, directory):
             if gfs := data.get("gfs"):
                 weather, weather_hash = load_rolling_weather(gfs["snapshot"], grid, left, right,
                                                              np.asarray(ULTRA_LEADS) // STEP_MINUTES)
-            forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end), weather=weather)
+            options = {}
+            if model["params"].get("curtailment_gating_enabled", False):
+                scada = data["scada"]
+                train_end = datetime.combine(cfg.windows.train_end_exclusive, time.min)
+                observations, _ = read_scada_matrix(
+                    scada | {"turbines": data["turbines"]}, left, train_end, ("nacelle_wind_speed_ms",),
+                    all_partitions=scada["partition"] is None,
+                )
+                options["training_nacelle"] = observations[..., 0]
+            forecasts = fit_ultra_short(cfg, power, make_schedule(cfg, read_end), weather=weather, **options)
         else:
             forecasts, weather_digests = {}, {}
             gfs = data["gfs"]

@@ -36,8 +36,8 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width):
 
 
 def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, *,
-                    individual_l1_weight=.15, fleet_l1_weight=0.):
-    """Optimize daily fleet GX RMSE with optional unweighted power anchors."""
+                    individual_l1_weight=.15, fleet_l1_weight=0., health_weights=None, fleet_health_weights=None):
+    """Optimize daily fleet GX RMSE with optional health-weighted power anchors."""
     import torch
     from torch.nn import functional as F
 
@@ -59,11 +59,19 @@ def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, 
     fleet = torch.where(counts > 0, rmse, 0.).sum() / (counts > 0).sum().clamp_min(1)
     individual = F.smooth_l1_loss(predicted / capacities[:, None], actual / capacities[:, None],
                                   reduction="none", beta=.1)
-    loss = fleet + individual_l1_weight * torch.where(known, individual, 0.).sum() / known.sum().clamp_min(1)
+    if health_weights is None:
+        loss = fleet + individual_l1_weight * torch.where(known, individual, 0.).sum() / known.sum().clamp_min(1)
+    else:
+        weight = torch.where(known, health_weights, 0.)
+        loss = fleet + individual_l1_weight * (individual * weight).sum() / (weight.sum() + 1e-8)
     if fleet_l1_weight:
         fleet_l1 = F.smooth_l1_loss(fleet_prediction / fleet_capacity, fleet_actual / fleet_capacity,
                                    reduction="none", beta=.1)
-        loss = loss + fleet_l1_weight * torch.where(fleet_known, fleet_l1, 0.).sum() / fleet_known.sum().clamp_min(1)
+        if fleet_health_weights is None:
+            loss = loss + fleet_l1_weight * torch.where(fleet_known, fleet_l1, 0.).sum() / fleet_known.sum().clamp_min(1)
+        else:
+            weight = torch.where(fleet_known, fleet_health_weights, 0.)
+            loss = loss + fleet_l1_weight * (fleet_l1 * weight).sum() / (weight.sum() + 1e-8)
     return loss
 
 
@@ -81,6 +89,7 @@ def train_joint_rolling(arrays, settings):
     fleet_capacity = float(arrays["fleet_capacity"])
     loss_weights = {"individual_l1_weight": settings.get("individual_l1_weight", .15),
                     "fleet_l1_weight": settings.get("fleet_l1_weight", 0.)}
+    use_health = settings.get("curtailment_gating_enabled", False) and "train_health" in tensors
     patience = settings.get("early_stopping_rounds")
     original = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
@@ -107,8 +116,10 @@ def train_joint_rolling(arrays, settings):
                     indices = torch.as_tensor(np.concatenate([daily_indices[j] for j in day_indices.tolist()]), device=device)
                     optimizer.zero_grad(set_to_none=True)
                     estimate = predict("train", indices)
+                    health = {"health_weights": tensors["train_health"][indices],
+                              "fleet_health_weights": tensors["train_fleet_health"][indices]} if use_health else {}
                     loss = rolling_gx_loss(estimate, tensors["labels"][indices], tensors["target_days"][indices],
-                                           capacity, fleet_capacity, **loss_weights)
+                                           capacity, fleet_capacity, **loss_weights, **health)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.)
                     optimizer.step()

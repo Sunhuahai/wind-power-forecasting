@@ -7,6 +7,7 @@ import os
 import numpy as np
 
 from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.fleet.curtailment import TURBINE_NOMINAL_KW, curtailment_weights, fit_healthy_power_curve
 from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, training_oof_schedule
 from windpower.fleet.joint_rolling_network import train_joint_rolling
@@ -44,7 +45,43 @@ def _joint_examples(power, period, horizons, lags, stride):
     return issues[usable], labels[usable], target_rows[usable] // STEPS_PER_DAY
 
 
-def _joint_window(config, power, weather, window, horizons):
+def _training_health(config, power, training_nacelle, training, targets, labels):
+    """Intersect the optimizer window with the original training interval before fitting."""
+    original_stop = (config.windows.train_end_exclusive - config.windows.train_start).days * STEPS_PER_DAY
+    left, right = training.start, min(training.stop, original_stop)
+    settings = config.document["model"]["params"]
+    turbines = config.document["data"]["turbines"]
+    rated = np.array([TURBINE_NOMINAL_KW[turbine] for turbine in turbines])
+    train_wind, train_power = training_nacelle[left:right], power[left:right]
+    slot_weights = np.ones(train_power.shape, dtype=np.float32)
+    for index, capacity in enumerate(rated):
+        wind, actual = train_wind[:, index], train_power[:, index]
+        curve = fit_healthy_power_curve(wind, actual, capacity, quantile=settings.get("curtailment_quantile", .85))
+        slot_weights[:, index] = curtailment_weights(
+            wind, actual, capacity, curve, threshold=settings.get("curtailment_deficit_threshold", .20),
+            alpha=settings.get("curtailment_decay_alpha", 6.), minimum=settings.get("curtailment_min_weight", .20),
+        )
+    target_weights = np.ones((*targets.shape, len(turbines)), dtype=np.float32)
+    eligible = (targets >= left) & (targets < right)
+    target_weights[eligible] = slot_weights[targets[eligible] - left]
+    individual = target_weights.transpose(0, 2, 1)
+    fleet = np.average(target_weights, axis=-1, weights=rated).astype(np.float32)
+    observed = np.isfinite(labels)
+    counts = observed.sum(axis=(0, 2))
+    downweighted = (observed & (individual < 1.)).sum(axis=(0, 2))
+    return individual, fleet, {
+        "curve_fit_start_index": left,
+        "curve_fit_stop_index_exclusive": right,
+        "finite_training_labels": int(counts.sum()),
+        "downweighted_training_labels": int(downweighted.sum()),
+        "by_turbine": {
+            turbine: {"finite_labels": int(count), "downweighted_labels": int(down)}
+            for turbine, count, down in zip(turbines, counts, downweighted, strict=True)
+        },
+    }
+
+
+def _joint_window(config, power, weather, window, horizons, *, training_nacelle=None):
     product = config.document["product"]
     lags = product["lags"]
     stride = product["training_issue_stride"]
@@ -61,6 +98,12 @@ def _joint_window(config, power, weather, window, horizons):
         "issue_days": train // STEPS_PER_DAY,
         "target_days": target_days,
     }
+    health = None
+    if training_nacelle is not None:
+        targets = train[:, None] + horizons
+        arrays["train_health"], arrays["train_fleet_health"], health = _training_health(
+            config, power, training_nacelle, window.training, targets, labels,
+        )
     standardize_wind = _masked_standardizer(weather[train], (0, 1))
     parts = [("train", train), ("future", infer)]
     model = config.document["model"]
@@ -97,16 +140,19 @@ def _joint_window(config, power, weather, window, horizons):
     }
     if inner is not None:
         record.update(inner_validation_start_index=inner.start, inner_validation_stop_exclusive=inner.stop)
+    if health is not None:
+        record["curtailment_gating"] = health
     return infer, latest, predictions, record
 
 
-def _forecast_maps(config, power, weather, schedule, horizons):
+def _forecast_maps(config, power, weather, schedule, horizons, *, training_nacelle=None):
     first, stop = schedule[0].prediction.start, schedule[-1].prediction.stop
     modeled = np.full((len(horizons), stop - first, power.shape[1]), np.nan)
     persistence = np.full_like(modeled, np.nan)
     records = []
     for window in schedule:
-        issues, latest, curves, fit = _joint_window(config, power, weather, window, horizons)
+        issues, latest, curves, fit = _joint_window(config, power, weather, window, horizons,
+                                                    training_nacelle=training_nacelle)
         for index, horizon in enumerate(horizons):
             targets = issues + horizon
             inside = (targets >= window.prediction.start) & (targets < window.prediction.stop)
@@ -133,14 +179,21 @@ def calibrate_joint_weights(config, power, weather, horizons):
                                "forward_fits": records}
 
 
-def fit_ultra_joint(config, power, schedule, weather, leads, horizons):
+def fit_ultra_joint(config, power, schedule, weather, leads, horizons, *, training_nacelle=None):
     settings = config.document["product"]["lead_blend"]
     if "frozen_alpha" in settings:
         alpha = np.asarray(settings["frozen_alpha"])
         calibration = {"model_weight_by_lead": alpha.tolist(), "weight_source": settings["weight_source"]}
     else:
         alpha, calibration = calibrate_joint_weights(config, power, weather, horizons)
-    baseline, modeled, records = _forecast_maps(config, power, weather, schedule, horizons)
+    if config.document["model"]["params"].get("curtailment_gating_enabled", False):
+        n_rows = (config.windows.train_end_exclusive - config.windows.train_start).days * STEPS_PER_DAY
+        if training_nacelle is None or training_nacelle.shape != (n_rows, power.shape[1]):
+            raise ValueError("Curtailment gating requires nacelle wind on the registered training grid")
+    else:
+        training_nacelle = None
+    baseline, modeled, records = _forecast_maps(config, power, weather, schedule, horizons,
+                                                training_nacelle=training_nacelle)
     forecasts = rolling_soft_blend(baseline, modeled, alpha)
     records[0]["lead_blend_calibration"] = calibration
     first, stop = schedule[0].prediction.start, schedule[-1].prediction.stop

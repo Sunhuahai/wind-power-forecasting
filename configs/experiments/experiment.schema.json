@@ -260,6 +260,11 @@
         "learning_rate": {"type": "number", "exclusiveMinimum": 0},
         "individual_l1_weight": {"type": "number", "minimum": 0, "default": 0.15},
         "fleet_l1_weight": {"type": "number", "minimum": 0, "default": 0.0},
+        "curtailment_gating_enabled": {"type": "boolean", "default": false},
+        "curtailment_quantile": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.85},
+        "curtailment_deficit_threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.20},
+        "curtailment_decay_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 6.0},
+        "curtailment_min_weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.20},
         "random_state": {"type": "integer", "minimum": 0},
         "device": {"enum": ["auto", "cpu", "cuda"]}
       }

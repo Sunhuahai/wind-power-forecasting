@@ -353,3 +353,65 @@ assert record["best_epoch"] == 2 and record["epochs_run"] == 4
 np.testing.assert_array_equal(stopped, reference)
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_joint_rolling_health_weights_only_change_the_training_anchors(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+m = runpy.run_path(sys.argv[1])
+loss = m["rolling_gx_loss"]
+cap = torch.tensor([100., 200.])
+predicted = torch.tensor([[[80., 75.], [110., 160.]]], requires_grad=True)
+actual = torch.tensor([[[50., 60.], [100., 140.]]])
+days = torch.tensor([[0, 0]])
+health = torch.tensor([[[.2, 1.], [1., .5]]])
+fleet_health = (health * cap[..., None]).sum(dim=1) / cap.sum()
+pure_gx = loss(predicted, actual, days, cap, 300., individual_l1_weight=0.)
+expected_individual = F.smooth_l1_loss(predicted / cap[:, None], actual / cap[:, None],
+                                      beta=.1, reduction="none")
+expected_fleet = F.smooth_l1_loss(predicted.sum(1) / 300., actual.sum(1) / 300.,
+                                 beta=.1, reduction="none")
+expected = (pure_gx + .15 * (health * expected_individual).sum() / (health.sum() + 1e-8)
+            + (fleet_health * expected_fleet).sum() / (fleet_health.sum() + 1e-8))
+weighted = loss(predicted, actual, days, cap, 300., fleet_l1_weight=1.,
+                health_weights=health, fleet_health_weights=fleet_health)
+torch.testing.assert_close(weighted, expected)
+weighted.backward()
+assert torch.isfinite(predicted.grad).all()
+for labels in (actual.clone(), torch.full_like(actual, float('nan'))):
+    labels[0, 0, 0] = float('nan')
+    masked = loss(predicted, labels, days, cap, 300., fleet_l1_weight=1.,
+                  health_weights=health, fleet_health_weights=fleet_health)
+    assert torch.isfinite(masked)
+
+settings = dict(device="cpu", hidden_size=8, random_state=321, learning_rate=.003,
+                batch_days=2, epochs=2, fleet_l1_weight=1.)
+arrays = {
+    "issue_days": np.array([0, 1]),
+    "target_days": np.array([[0, 0], [1, 1]]),
+    "labels": np.full((2, 2, 2), 40., dtype=np.float32),
+    "capacity": np.array([100., 200.], dtype=np.float32),
+    "fleet_capacity": np.float32(300.),
+}
+for part in ("train", "future"):
+    arrays.update({
+        f"{part}_history": np.zeros((2, 2, 4), dtype=np.float32),
+        f"{part}_clock": np.zeros((2, 2), dtype=np.float32),
+        f"{part}_wind": np.zeros((2, 2, 3), dtype=np.float32),
+        f"{part}_latest": np.full((2, 2), 20., dtype=np.float32),
+    })
+train = m["train_joint_rolling"]
+reference, _ = train(arrays, settings)
+disabled, _ = train(arrays | {
+    "train_health": np.broadcast_to(health.numpy(), (2, 2, 2)).copy(),
+    "train_fleet_health": np.broadcast_to(fleet_health.numpy(), (2, 2)).copy(),
+}, settings | {"curtailment_gating_enabled": False})
+np.testing.assert_array_equal(disabled, reference)
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
