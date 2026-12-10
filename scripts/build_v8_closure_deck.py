@@ -1,25 +1,25 @@
-"""Build the W50 progress report with: uv run python scripts/build_v8_closure_deck.py.
+"""生成 W50 阶段汇报，使用 ca7230b 台账的既有汇总和版本化融合权重。
 
-Evidence is frozen to the ca7230b research record, §§1–13. Figures use only the
-published aggregates and the versioned alpha configuration. No database or run
-directory is needed. The W49 cover and body chrome come from the skill template.
+运行 uv run python scripts/build_v8_closure_deck.py。传入 --refresh-template
+时同步重建模板的四种内页，原样保留 W49 封面及其备注。
 """
 
+import argparse
 from copy import deepcopy
+from io import BytesIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import warnings
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
-import argparse
-import json
-import warnings
 
 import matplotlib as mpl
 
 mpl.use("Agg")
 
-from matplotlib import font_manager as fm
-from matplotlib import pyplot as plt
+from matplotlib import font_manager as fm, pyplot as plt
+from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.ticker import MultipleLocator
 import numpy as np
 
@@ -33,37 +33,44 @@ OUTPUT = (
 )
 ALPHA_CONFIG = ROOT / "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json"
 
-PURPLE = "#660874"
-DEEP = "#431259"
-LAVENDER = "#F4ECF7"
-TEAL = "#0E7C7B"
-GRAY = "#64748B"
-AMBER = "#D97706"
-RED = "#C0392B"
-GRID = "#CBD5E1"
-AXIS = "#475569"
-INK = "#2E1935"
-WHITE = "#FFFFFF"
-PALE_TEAL = "#E9F5F2"
-PALE_RED = "#FBEFEC"
+WIDTH, HEIGHT = 40 / 3, 7.5
+LEFT, RIGHT = .64, 12.69
+CONTENT = RIGHT - LEFT
+TOP = 1.66
+GAP = .22
+HALF = (CONTENT - GAP) / 2
+SECOND = LEFT + HALF + GAP
+CANVAS, WHITE, GRID = "#F8F9FB", "#FFFFFF", "#E2E8F0"
+INK, AXIS, GRAY, MUTED = "#1E293B", "#475569", "#64748B", "#94A3B8"
+PURPLE, TEAL, AMBER, RED = "#660874", "#0F766E", "#D97706", "#DC2626"
+PALE_PURPLE, PALE_TEAL, PALE_AMBER, PALE_RED = "#F6EFF8", "#F0FDFA", "#FFFBEB", "#FEF2F2"
+SECTIONS = ("一、问题建模与理论框架", "二、三类预测算法与演进", "三、反证消融与工程收官")
+DEFAULT_SECTIONS = ("目前数据的情况", "模型的输入与输出", "算法的优化")
 
-SECTIONS = (
-    "一、问题建模与理论框架",
-    "二、三类预测算法与演进",
-    "三、反证消融与工程收官",
+# 各版自身评分与同样本累计增量是两种口径，尤其是日前覆盖发生变化时。
+US = (61.564, 68.280, 71.124, 72.514, 73.830, 73.830, 75.050, 75.219, 75.219)
+D1 = (53.975, 55.656, 55.984, 55.984, 55.984, 58.980, 59.557, 59.557, 59.557)
+D4 = (51.675, 53.042, 53.137, 53.137, 53.137, 56.358, 56.835, 56.835, 56.835)
+INDEPENDENT = (
+    ("日前 D+1", 3.337, 2.400, 4.294, "58.481% → 61.818%", "49 → 52", "95/183"),
+    ("超短期", 4.263, 2.366, 6.375, "66.268% → 70.531%", "60 → 79", "117/183"),
+    ("中期 D+4", 2.601, .996, 4.212, "54.192% → 56.793%", "43 → 51", "119/183"),
 )
-
-# §13.3 gives each generation's own score. Use the separately reported matched
-# comparison for cumulative gains, especially when the D+1 coverage changes.
-US = [61.564, 68.280, 71.124, 72.514, 73.830, 73.830, 75.050, 75.219, 75.219]
-D1 = [53.975, 55.656, 55.984, 55.984, 55.984, 58.980, 59.557, 59.557, 59.557]
-D4 = [51.675, 53.042, 53.137, 53.137, 53.137, 56.358, 56.835, 56.835, 56.835]
+V8 = (
+    ("超短期 GFS 3×3", "v8_us_01_gfs_spatial_3x3_rolling", (75.219, 75.107),
+     "−0.112", (74.98, 75.33), (75.0, 75.1, 75.2, 75.3), "161/182", "99.990%",
+     "139 → 137", "−2.20 kW", True),
+    ("日前边界层切变与阵风", "v8_d1_01_pbl_shear_gust", (59.557, 59.279),
+     "−0.277", (59.12, 59.76), (59.2, 59.4, 59.6), "162/182", "99.884%",
+     "85 → 81", "+97.63 kW", False),
+)
 
 FONT_PREFERENCES = (
-    "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC",
-    "Microsoft YaHei", "WenQuanYi Micro Hei", "SimHei",
-    "Noto Sans SC", "Heiti SC", "Hiragino Sans GB", "Arial Unicode MS",
+    "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei",
+    "WenQuanYi Micro Hei", "SimHei", "Noto Sans SC", "Heiti SC",
+    "Hiragino Sans GB", "Arial Unicode MS",
 )
+
 EMU = 914400
 NS = {
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -75,7 +82,7 @@ NS = {
     "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
     "dc": "http://purl.org/dc/elements/1.1/",
 }
-for prefix in ("p", "a", "r", "cp", "dc"):
+for prefix in ("p", "a", "r", "ep", "cp", "dc"):
     ET.register_namespace(prefix, NS[prefix])
 
 
@@ -99,30 +106,27 @@ def solid(parent, color):
 
 
 def set_position(transform, x, y, width, height):
-    for name, xy, values in (
+    for name, keys, values in (
         ("a:off", ("x", "y"), (x, y)),
         ("a:ext", ("cx", "cy"), (width, height)),
     ):
-        for key, value in zip(xy, values, strict=True):
+        for key, value in zip(keys, values, strict=True):
             transform.find(name, NS).set(key, str(round(value * EMU)))
 
 
-def transform(parent, x, y, width, height, name="a:xfrm"):
-    t = add(parent, name)
-    add(t, "a:off")
-    add(t, "a:ext")
-    set_position(t, x, y, width, height)
-    return t
+def transform(parent, x, y, width, height):
+    result = add(parent, "a:xfrm")
+    add(result, "a:off")
+    add(result, "a:ext")
+    set_position(result, x, y, width, height)
 
 
 def explicit_text(body, lines, font, size, color, bold=False, align="l"):
-    for child in list(body):
-        if child.tag == tag("a:p"):
-            body.remove(child)
+    for paragraph in body.findall("a:p", NS):
+        body.remove(paragraph)
     for line in lines.split("\n"):
         paragraph = add(body, "a:p")
-        props = add(paragraph, "a:pPr", algn=align)
-        add(props, "a:buNone")
+        add(add(paragraph, "a:pPr", algn=align), "a:buNone")
         run = add(paragraph, "a:r")
         style = add(run, "a:rPr", lang="zh-CN", sz=round(size * 100), b=int(bold))
         solid(style, color)
@@ -131,353 +135,33 @@ def explicit_text(body, lines, font, size, color, bold=False, align="l"):
         add(run, "a:t").text = line
 
 
-def picture_path(fig, directory, name):
-    path = directory / f"{name}.png"
-    # Axes are placed in figure fractions and the exact inch size is retained.
-    # Cropping to a tight bounding box would change the 1:1 placement scale.
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=r"Glyph .* missing from font")
-        fig.savefig(path, dpi=300, facecolor="white")
-    plt.close(fig)
-    return path
-
-
-def configure_fonts():
-    installed = {face.name for face in fm.fontManager.ttflist}
-    for family in FONT_PREFERENCES:
-        if family in installed:
-            mpl.rcParams.update({
-                "font.family": [family, "DejaVu Sans"],
-                "axes.unicode_minus": False,
-                "font.size": 11,
-                "text.color": INK,
-                "axes.labelcolor": AXIS,
-                "xtick.color": AXIS,
-                "ytick.color": AXIS,
-                "axes.titleweight": "bold",
-                "axes.titlesize": 15,
-                "axes.titlepad": 10,
-                "axes.spines.top": False,
-                "axes.spines.right": False,
-                "axes.edgecolor": AXIS,
-                "axes.linewidth": 0.85,
-                "axes.axisbelow": True,
-                "grid.color": GRID,
-                "grid.linestyle": "--",
-                "grid.alpha": 0.35,
-                "grid.linewidth": 0.85,
-            })
-            return family
-    raise RuntimeError("缺少可用中文字体。请安装 Noto Sans CJK SC 后重试。")
-
-
-def panel(ax, title, grid="y"):
-    ax.set_title(title, loc="left", color=DEEP)
-    ax.tick_params(length=3, pad=4)
-    ax.grid(axis=grid)
-
-
-def point_label(ax, x, y, value, color=INK, offset=(0, 7), size=10, align="center"):
-    ax.annotate(
-        value, (x, y), xytext=offset, textcoords="offset points", ha=align,
-        va="bottom" if offset[1] >= 0 else "top", color=color, fontsize=size,
-        fontweight="bold",
-    )
-
-
-def chart_geometry(width, height):
-    fig = plt.figure(figsize=(width, height))
-    periods = fig.add_axes((.065, .15, .385, .68))
-    panel(periods, "A   三个时间窗（日历天）", "x")
-    days = [678, 182, 183]
-    labels = ["训练", "验证选型", "封存测试"]
-    dates = ["2023-12-11 – 2025-10-18", "2025-10-20 – 2026-04-19", "2026-04-20 – 2026-10-19"]
-    for y, day, label, date, color in zip(
-        (2, 1, 0), days, labels, dates, (GRAY, PURPLE, AMBER), strict=True,
-    ):
-        periods.barh(y + .16, day, height=.27, color=color)
-        periods.text(day + 14, y + .16, str(day), va="center", color=color, weight="bold")
-        periods.text(5, y - .15, date, va="top", fontsize=10, color=AXIS)
-    periods.set(yticks=[2, 1, 0], yticklabels=labels, xlim=(0, 770), ylim=(-.45, 2.55))
-    periods.set_xticks([0, 200, 400, 600])
-    periods.text(0, -.177, "10 台   8 × 5.27 MW + 2 × 5.0 MW = 52.16 MW",
-                 transform=periods.transAxes, fontsize=11, weight="bold", color=DEEP)
-
-    weight = fig.add_axes((.56, .15, .405, .68))
-    panel(weight, "B   低出力误差的相对权重")
-    x = np.linspace(0, 1, 501)
-    weight.axvspan(0, 20, color=LAVENDER, zorder=0)
-    weight.plot(100 * x, 1 / np.maximum(x, .2) ** 2, color=PURPLE, lw=2.5)
-    weight.scatter([20, 100], [25, 1], color=[PURPLE, GRAY], zorder=3)
-    point_label(weight, 20, 25, "25 倍", PURPLE, (6, 5), 13, "left")
-    point_label(weight, 100, 1, "1 倍", GRAY, (-4, 8), 11, "right")
-    weight.text(10, 13, "低出力段\n<20%", color=DEEP, fontsize=11, ha="center")
-    weight.set(xlim=(0, 104), ylim=(0, 29), xticks=range(0, 101, 20),
-               yticks=[0, 5, 10, 15, 20, 25], xlabel="实测功率 / 容量（%）",
-               ylabel="满发权重 = 1")
-    return fig
-
-
-def chart_evolution(width, height):
-    fig = plt.figure(figsize=(width, height))
-    ax = fig.add_axes((.08, .14, .885, .74))
-    panel(ax, "十机求和日均准确率（%）")
-    for limit, color in ((65, GRAY), (60, AMBER)):
-        ax.axhline(limit, color=color, lw=1, ls=(0, (5, 3)), alpha=.78)
-        ax.text(8.58, limit + .35, f"{limit}% 日线", ha="right", color=color, fontsize=9)
-    x = np.arange(9)
-    for series, color, markers, label, offsets in (
-        (US, PURPLE, [0, 1, 2, 3, 4, 6, 7], "超短期", [8, 8, 8, 8, 8, -16, 8]),
-        (D1, TEAL, [0, 1, 2, 5, 6], "日前 D+1", [6, 7, 8, 9, 10]),
-        (D4, GRAY, [0, 1, 2, 5, 6], "中期 D+4", [-7, -6, -6, -7, -8]),
-    ):
-        ax.plot(x, series, color=color, lw=2.35, marker="o", ms=4.5, label=label)
-        for i, offset in zip(markers, offsets, strict=True):
-            position = (-2, 13) if i == 0 and color == PURPLE else (0, offset)
-            point_label(ax, i, series[i], f"{series[i]:.3f}", color, position, 9.5)
-    ax.set(xlim=(-.34, 8.72), ylim=(48.4, 79.2), xticks=x,
-           xticklabels=["基线", *(f"V{i}" for i in x[1:])], yticks=[50, 55, 60, 65, 70, 75])
-    ax.legend(loc="upper left", frameon=False, ncols=3, fontsize=9.5,
-              bbox_to_anchor=(.005, 1.008), columnspacing=1.3)
-    return fig
-
-
-def chart_ultra_short(width, height):
-    fig = plt.figure(figsize=(width, height))
-    steps = fig.add_axes((.057, .15, .4, .69))
-    panel(steps, "A   V0 至 V7 的累计验证增益")
-    for i, accuracy in enumerate(US[:8]):
-        if i == 0:
-            steps.scatter(i, accuracy, s=52, color=GRAY, zorder=4)
-            point_label(steps, i, accuracy, "61.564%", GRAY, (1, -8), 10)
-            continue
-        previous = US[i - 1]
-        steps.plot([i - .68, i - .32], [previous, previous], color=GRID, ls="--", lw=1.1)
-        steps.bar(i, accuracy - previous, bottom=previous, width=.63,
-                  color=PURPLE if i in (1, 4, 7) else TEAL, zorder=3)
-        steps.hlines(accuracy, i - .315, i + .315, color=DEEP, linewidth=1.15, zorder=4)
-        point_label(steps, i, accuracy, f"{accuracy - previous:+.3f}", DEEP,
-                    (0, 8 if i != 6 else -26), 9)
-    steps.text(7.38, 78.5, "75.219%  /  +13.655 pp", ha="right", color=PURPLE, fontsize=13, weight="bold")
-    steps.set(xlim=(-.55, 7.55), ylim=(58.5, 81),
-              xticks=range(8), xticklabels=[f"V{i}" for i in range(8)],
-              ylabel="日均准确率（%）", yticks=[60, 65, 70, 75, 80])
-
-    weights = fig.add_axes((.56, .49, .405, .35))
-    panel(weights, "B   24 档冻结网络权重")
-    alpha = json.loads(ALPHA_CONFIG.read_text())["product"]["lead_blend"]["frozen_alpha"]
-    if len(alpha) != 24 or alpha[18:] != [1.0] * 6:
-        raise ValueError("V7 冻结逐提前量融合权重与归档不一致")
-    leads = np.arange(10, 241, 10)
-    weights.axvspan(190, 240, color=LAVENDER, zorder=0)
-    weights.plot(leads, alpha, color=PURPLE, marker="o", ms=3.3, lw=2)
-    point_label(weights, 10, alpha[0], "0.035", PURPLE, (3, 20), 10, "left")
-    point_label(weights, 217, 1, "190–240m = 1.0", PURPLE, (0, -15), 10)
-    weights.set(xlim=(0, 245), ylim=(0, 1.13), yticks=[0, .5, 1],
-                xticks=[10, 60, 120, 180, 240], xlabel="提前量（分钟）", ylabel="网络权重 α")
-    weights.xaxis.set_label_coords(.54, -.26)
-
-    inset = fig.add_axes((.56, .10, .405, .17))
-    panel(inset, "中出力 Bias（MW）", "y")
-    inset.title.set_fontsize(11.5)
-    vals = [-4.495, -3.791, -3.017]
-    inset.plot(range(3), vals, marker="o", color=TEAL, lw=1.65, ms=5)
-    for i, val in enumerate(vals):
-        point_label(inset, i, val, f"{val:.3f}", TEAL, (0, 4), 9)
-    inset.set(xlim=(-.24, 2.35), ylim=(-4.85, -2.52), yticks=[-4.5, -3],
-              xticks=range(3), xticklabels=["无锚定", "1.0 锚定", "1.5 锚定 + IFS 3×3 等"])
-    inset.tick_params(axis="both", labelsize=9)
-    return fig
-
-
-def chart_day_ahead(width, height):
-    fig = plt.figure(figsize=(width, height))
-    ax = fig.add_axes((.061, .16, .379, .66))
-    panel(ax, "A   准确率与达标日")
-    x = np.arange(5)
-    values = [D1[i] for i in [0, 1, 2, 5, 6]]
-    days = [52, 68, 68, 82, 85]
-    ax.bar(x, np.array(values) - 50, bottom=50, width=.53,
-           color=[GRAY, "#B396BE", "#AF82B9", "#895298", PURPLE], zorder=2)
-    ax.set(xlim=(-.56, 4.55), ylim=(50, 66), xticks=x,
-           xticklabels=["W49", "V1", "V2", "V5", "V6"],
-           yticks=[50, 55, 60, 65], ylabel="准确率（%）")
-    ax.axhline(60, ls="--", color=AMBER, lw=1)
-    for i, value in enumerate(values):
-        point_label(ax, i, value, f"{value:.3f}", WHITE if i >= 3 else DEEP,
-                    (0, -8 if i >= 3 else 5), 9)
-    secondary = ax.twinx()
-    secondary.plot(x, days, color=TEAL, marker="o", lw=2, ms=5)
-    secondary.spines["left"].set_visible(False)
-    secondary.spines["bottom"].set_visible(False)
-    secondary.set(ylim=(8, 99), yticks=[20, 40, 60, 80], ylabel="达标日（天）")
-    secondary.tick_params(axis="y", colors=TEAL)
-    secondary.yaxis.label.set_color(TEAL)
-    for i, day in enumerate(days):
-        point_label(secondary, i, day, f"{day}/{144 if i == 0 else 162}",
-                    TEAL, (0, 7), 9)
-
-    bands = fig.add_axes((.614, .16, .35, .66))
-    panel(bands, "B   各版本分段误差（MW）", "x")
-    bands.axvline(0, color=GRID, lw=1)
-    # §§1–13 report the mid-band endpoints. The low-band endpoints are
-    # transcribed from the two versioned runs' validation/fleet_sum metrics.
-    errors = [(3.934, 3.989), (2.296, 2.008), (13.653, 11.236), (-11.411, -8.683)]
-    for y, (old, new) in zip((3, 2, 1, 0), errors, strict=True):
-        offset = .075 if y >= 2 else 0
-        old_y, new_y = y + offset, y - offset
-        bands.plot([old, new], [old_y, new_y], color=GRID, lw=3, zorder=2)
-        bands.scatter(old, old_y, color=GRAY, marker="s", s=40, zorder=3)
-        bands.scatter(new, new_y, color=AMBER if y == 3 else TEAL, s=40, zorder=4)
-        point_label(bands, old, old_y, f"{old:.3f}", GRAY, (0, 8), 9)
-        point_label(bands, new, new_y, f"{new:.3f}", AMBER if y == 3 else TEAL, (0, -8), 9)
-    bands.set(xlim=(-14.6, 16.4), ylim=(-.5, 3.62), xticks=[-10, 0, 10],
-              yticks=[3, 2, 1, 0], yticklabels=["低段 RMSE", "低段 Bias", "中段 RMSE", "中段 Bias"],
-              xlabel="方形：W49   圆点：V6")
-    return fig
-
-
-def chart_midterm(width, height):
-    fig = plt.figure(figsize=(width, height))
-    labels = ["GFS 3×3", "IFS ENS 点统计", "IFS ENS 3×3", "GEFS 31 成员"]
-    accuracy = ([.328, 2.996, .577, -.003], [.095, 3.220, .147, .330])
-    pass_days = ([0, 14, 3, -3], [2, 10, 3, 5])
-    for j, (data, title, xlim, xticks) in enumerate((
-        (accuracy, "A   配对准确率增量（pp）", (-.32, 3.75), [0, 1, 2, 3]),
-        (pass_days, "B   配对达标日变化（天）", (-5.4, 16.8), [-5, 0, 5, 10, 15]),
-    )):
-        ax = fig.add_axes((.13 if j == 0 else .60, .145, .345 if j == 0 else .36, .64))
-        panel(ax, title, "x")
-        ax.axvline(0, color=AXIS, lw=.85)
-        ax.axhspan(-.43, .43, color=LAVENDER, zorder=0)
-        for i, (series, default) in enumerate(zip(data, (PURPLE, TEAL), strict=True)):
-            yy = np.arange(3, -1, -1) + (.15 if i == 0 else -.15)
-            for k, (y, value) in enumerate(zip(yy, series, strict=True)):
-                color = RED if value < 0 else default
-                ax.barh(y, value, height=.25, color=color, alpha=1 if k == 3 else .86)
-                if abs(value) < .01:
-                    ax.scatter(value, y, color=color, s=14, zorder=4)
-                amount = f"{value:+.3f}" if j == 0 else f"{value:+d}"
-                left = value < -.01
-                ax.annotate(amount, (value, y), xytext=(-6 if left else 6, 0),
-                            textcoords="offset points", ha="right" if left else "left", va="center",
-                            color=color, fontsize=10, weight="bold")
-        ax.set(xlim=xlim, ylim=(-.55, 3.57), xticks=xticks, yticks=[3, 2, 1, 0],
-               yticklabels=labels)
-    fig.legend(handles=[
-        mpl.patches.Patch(color=PURPLE, label="日前 D+1"),
-        mpl.patches.Patch(color=TEAL, label="中期 D+4"),
-        mpl.patches.Patch(color=RED, label="下降（本图为日前）"),
-    ], loc="upper right", bbox_to_anchor=(.968, .995), frameon=False, ncols=3)
-    return fig
-
-
-def chart_independent(width, height):
-    fig = plt.figure(figsize=(width, height))
-    ax = fig.add_axes((.13, .18, .55, .67))
-    panel(ax, "V1 相对初始基线的准确率增量（pp）", "x")
-    ax.axvline(0, color=AXIS, lw=1.15, ls=(0, (4, 3)))
-    pairs = [
-        ("日前 D+1", 3.337, 2.400, 4.294, "58.481% → 61.818%", "95/183"),
-        ("超短期", 4.263, 2.366, 6.375, "66.268% → 70.531%", "117/183"),
-        ("中期 D+4", 2.601, .996, 4.212, "54.192% → 56.793%", "119/183"),
-    ]
-    for y, (_, delta, low, high, move, days) in zip((2, 1, 0), pairs, strict=True):
-        ax.errorbar(delta, y, xerr=[[delta - low], [high - delta]], fmt="o",
-                    markersize=7, color=TEAL, elinewidth=2.1, capsize=5, zorder=3)
-        ax.text(7.06, y + .11, f"+{delta:.3f}  [{low:+.3f}, {high:+.3f}]",
-                color=DEEP, weight="bold", fontsize=13, va="center")
-        ax.text(7.06, y - .18, f"{move}     共同完整日 {days}",
-                color=AXIS, fontsize=10, va="center")
-    ax.set(xlim=(-.33, 6.7), ylim=(-.49, 2.49), yticks=[2, 1, 0],
-           yticklabels=[p[0] for p in pairs], xticks=range(7),
-           xlabel="7 天日历块 Bootstrap 95% 置信区间")
-    return fig
-
-
-def chart_ablations(width, height):
-    fig = plt.figure(figsize=(width, height))
-    panels = (
-        ("超短期", PURPLE, (-.105, .105), [
-            (-.019, -.016, "v4_us_01a", (-.088, .15)),
-            (-.012, -.287, "v7_us_02", (-.088, -.41)),
-            (.028, -.089, "v5_us_01b", (.102, -.30)),
-            (-.003, -.112, "v8_us_01", (.102, -.48)),
-        ]),
-        ("日前 D+1", TEAL, (-.13, .38), [
-            (.264, -.255, "v7_d1_02", (.37, -.14)),
-            (.148, -.879, "v7_d1_03", (.35, -.78)),
-            (.152, -.277, "v8_d1_01", (.10, -.49)),
-        ]),
-    )
-    for i, (title, color, xlim, cases) in enumerate(panels):
-        ax = fig.add_axes((.12 + .45 * i, .23, .397, .61))
-        panel(ax, title, "both")
-        ax.fill_between([xlim[0], 0], 0, .38, color=PALE_TEAL, zorder=0)
-        ax.axhline(0, color=AXIS, lw=.85, ls="--")
-        ax.axvline(0, color=AXIS, lw=.85, ls="--")
-        ax.text(xlim[0] + (xlim[1] - xlim[0]) * .04, .28, "双指标晋级区",
-                fontsize=8.7, color=TEAL, weight="bold")
-        for x, y, name, label_at in cases:
-            ax.scatter(x, y, color=color, marker="o" if i == 0 else "D",
-                       s=45, edgecolor=WHITE, lw=.6, zorder=3)
-            ax.annotate(f"{name}\n{y:+.3f} pp", xy=(x, y), xytext=label_at,
-                        fontsize=8.8, color=color, weight="bold",
-                        ha="left" if label_at[0] < x else "right", va="center",
-                        arrowprops={"arrowstyle": "-", "color": GRAY, "lw": .7},
-                        linespacing=1.2)
-        ax.set(xlim=xlim, ylim=(-1.02, .38), yticks=[-1, -.75, -.5, -.25, 0, .25])
-        ax.xaxis.set_major_locator(MultipleLocator(.05 if i == 0 else .1))
-        if i == 0:
-            ax.set_ylabel("Δ 准确率（pp）")
-        else:
-            ax.tick_params(axis="y", labelleft=False)
-    fig.text(.53, .065, "Δ 中出力 RMSE（MW）", ha="center", color=AXIS, fontsize=11)
-    return fig
-
-
-def chart_v8(width, height):
-    fig = plt.figure(figsize=(width, height))
-    data = [
-        ("超短期 10–240m", (75.219, 75.107), "−0.112", (74.98, 75.32),
-         [75.0, 75.1, 75.2, 75.3], "v8_us_01_gfs_spatial_3x3_rolling"),
-        ("日前 D+1", (59.557, 59.279), "−0.277", (59.12, 59.75),
-         [59.2, 59.4, 59.6], "v8_d1_01_pbl_shear_gust"),
-    ]
-    for i, (title, values, delta, limits, ticks, exp_id) in enumerate(data):
-        ax = fig.add_axes((.19, .625 - .48 * i, .724, .225))
-        panel(ax, title, "x")
-        for y, value, color in zip((1, 0), values, (GRAY, RED), strict=True):
-            ax.barh(y, value - limits[0], left=limits[0], color=color, height=.48)
-            ax.annotate(f"{value:.3f}%", (value, y), xytext=(5, 0), textcoords="offset points",
-                        ha="left", va="center", color=color, fontsize=10, weight="bold")
-        ax.text(1, 1.19, f"{delta} pp", transform=ax.transAxes,
-                ha="right", color=RED, fontsize=13, weight="bold")
-        ax.set(xlim=limits, ylim=(-.52, 1.54), yticks=[1, 0], yticklabels=["对照", "V8"],
-               xticks=ticks)
-        ax.text(0, -.46, exp_id, transform=ax.transAxes, color=AXIS, fontsize=9)
-    return fig
-
-
 class Slide:
-    """Edit a template slide tree and add native PowerPoint shapes and tables."""
+    """从项目 PPTX 的现有包生成可编辑形状，保留封面、主题和备注母版。"""
 
-    def __init__(self, root, font, relationships):
+    def __init__(self, root, font, relationships, media=None):
         self.root = root
         self.font = font
-        self.tree = root.find("p:cSld/p:spTree", NS)
+        self.common = root.find("p:cSld", NS)
+        self.tree = self.common.find("p:spTree", NS)
         self.relationships = relationships
-        self.media = {}
-        self.next_id = 3000
+        self.media = {} if media is None else media
+        self.next_id = 1 + max(int(node.get("id")) for node in self.tree.iter(tag("p:cNvPr")))
 
-    def shape(self, shape_id):
-        return next(s for s in self.tree.findall("p:sp", NS)
-                    if s.find("p:nvSpPr/p:cNvPr", NS).get("id") == str(shape_id))
+    def background(self, color):
+        for old in self.common.findall("p:bg", NS):
+            self.common.remove(old)
+        bg = ET.Element(tag("p:bg"))
+        props = add(bg, "p:bgPr")
+        solid(props, color)
+        add(props, "a:effectLst")
+        self.common.insert(0, bg)
 
     def replace(self, shape_id, value, size, color, bold=False, align="l"):
-        shape = self.shape(shape_id)
-        props = shape.find("p:nvSpPr/p:cNvPr", NS)
-        props.set("name", value.split("\n")[0])
+        shape = next(
+            item for item in self.tree.findall("p:sp", NS)
+            if item.find("p:nvSpPr/p:cNvPr", NS).get("id") == str(shape_id)
+        )
+        shape.find("p:nvSpPr/p:cNvPr", NS).set("name", value.split("\n")[0])
         explicit_text(shape.find("p:txBody", NS), value, self.font, size, color, bold, align)
         return shape
 
@@ -485,33 +169,55 @@ class Slide:
         add(parent, "p:cNvPr", id=self.next_id, name=label)
         self.next_id += 1
 
-    def box(self, x, y, w, h, value="", *, size=15, color=INK, fill=None,
-            bold=False, align="l", pad=0, geometry="rect"):
+    def box(self, x, y, w, h, value="", *, size=15, color=INK, fill=None, stroke=None,
+            radius=0, bold=False, align="l", font=None, name=None):
         shape = add(self.tree, "p:sp")
         nv = add(shape, "p:nvSpPr")
-        self._name(nv, value.split("\n")[0] or "色块")
+        self._name(nv, name or value.split("\n")[0] or "容器")
         add(nv, "p:cNvSpPr", txBox=int(fill is None))
         add(nv, "p:nvPr")
         props = add(shape, "p:spPr")
         transform(props, x, y, w, h)
-        add(add(props, "a:prstGeom", prst=geometry), "a:avLst")
+        geom = add(props, "a:prstGeom", prst="roundRect" if radius else "rect")
+        adj = add(geom, "a:avLst")
+        if radius:
+            add(adj, "a:gd", name="adj", fmla=f"val {round(100000 * min(.5, radius / (72 * min(w, h))))}")
         if fill is None:
             add(props, "a:noFill")
         else:
             solid(props, fill)
-        add(add(props, "a:ln"), "a:noFill")
+        line = add(props, "a:ln", w=9525)
+        if stroke:
+            solid(line, stroke)
+        else:
+            add(line, "a:noFill")
         if value:
             body = add(shape, "p:txBody")
-            add(body, "a:bodyPr", wrap="none", anchor="ctr",
-                lIns=round(pad * EMU), rIns=0, tIns=0, bIns=0)
+            add(body, "a:bodyPr", wrap="none", anchor="ctr", lIns=0, rIns=0, tIns=0, bIns=0)
             add(body, "a:lstStyle")
-            explicit_text(body, value, self.font, size, color, bold, align)
+            explicit_text(body, value, font or self.font, size, color, bold, align)
         return shape
 
-    def chart(self, path, x, y, w, h, description):
+    def card(self, x, y, w, h, title=None):
+        self.box(x, y, w, h, fill=WHITE, stroke=GRID, radius=7, name=title or "白色卡片")
+        if title:
+            self.box(x + .23, y + .17, w - .46, .30, title, size=15, bold=True)
+
+    def pill(self, x, y, w, value, *, color=TEAL, fill=PALE_TEAL, h=.29, size=10.5):
+        self.box(x, y, w, h, value, size=size, color=color, fill=fill, radius=20, bold=True, align="ctr")
+
+    def plot(self, name, draw, x, y, w, h, description):
+        filename = f"ppt/media/closure-{name}.png"
         image_id = f"rIdChart{len(self.media) + 1}"
-        filename = f"ppt/media/closure-{path.name}"
-        self.media[filename] = path
+        fig = draw(w, h)
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message=r"Glyph .* missing from font")
+                with BytesIO() as image:
+                    fig.savefig(image, format="png", dpi=300, transparent=True)
+                    self.media[filename] = image.getvalue()
+        finally:
+            plt.close(fig)
         add(self.relationships, "rel:Relationship", Id=image_id,
             Type=f"{NS['r']}/image", Target=f"/{filename}")
         picture = add(self.tree, "p:pic")
@@ -521,44 +227,433 @@ class Slide:
         add(add(nv, "p:cNvPicPr"), "a:picLocks", noChangeAspect=1)
         add(nv, "p:nvPr")
         contents = add(picture, "p:blipFill")
-        blip = add(contents, "a:blip")
-        blip.set(tag("r:embed"), image_id)
+        add(contents, "a:blip").set(tag("r:embed"), image_id)
         add(add(contents, "a:stretch"), "a:fillRect")
         props = add(picture, "p:spPr")
         transform(props, x, y, w, h)
         add(add(props, "a:prstGeom", prst="rect"), "a:avLst")
 
-    def table(self, x, y, widths, row_heights, rows):
-        graphic = add(self.tree, "p:graphicFrame")
-        nv = add(graphic, "p:nvGraphicFramePr")
-        self._name(nv, "V8 配对门禁状态")
-        add(nv, "p:cNvGraphicFramePr")
-        add(nv, "p:nvPr")
-        transform(graphic, x, y, sum(widths), sum(row_heights), "p:xfrm")
-        data = add(add(graphic, "a:graphic"), "a:graphicData",
-                   uri="http://schemas.openxmlformats.org/drawingml/2006/table")
-        table = add(data, "a:tbl")
-        add(table, "a:tblPr")
-        grid = add(table, "a:tblGrid")
-        for width in widths:
-            add(grid, "a:gridCol", w=round(width * EMU))
-        for row_index, (row, height) in enumerate(zip(rows, row_heights, strict=True)):
-            tr = add(table, "a:tr", h=round(height * EMU))
-            for value in row:
-                cell = add(tr, "a:tc")
-                body = add(cell, "a:txBody")
-                add(body, "a:bodyPr", wrap="none")
-                add(body, "a:lstStyle")
-                color = WHITE if row_index == 0 else RED if value == "未通过" else TEAL if value == "通过" else INK
-                explicit_text(body, value, self.font, 11.8, color, row_index == 0 or value in ("通过", "未通过"))
-                props = add(cell, "a:tcPr", marL=100000, marR=0, marT=0, marB=0, anchor="ctr")
-                for edge in ("a:lnL", "a:lnR", "a:lnT", "a:lnB"):
-                    solid(add(props, edge, w=8500), WHITE)
-                solid(props, PURPLE if row_index == 0 else LAVENDER if row_index % 2 else "FAF7FB")
+
+def configure_fonts():
+    installed = {face.name for face in fm.fontManager.ttflist}
+    family = next((name for name in FONT_PREFERENCES if name in installed), None)
+    if family is None:
+        raise RuntimeError("缺少可用中文字体。请安装 Noto Sans CJK SC 后重试。")
+    mpl.rcParams.update({
+        "font.family": [family, "DejaVu Sans"],
+        "font.size": 11,
+        "axes.unicode_minus": True,
+        "text.color": INK,
+        "axes.labelcolor": AXIS,
+        "xtick.color": AXIS,
+        "ytick.color": AXIS,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.edgecolor": "#CBD5E1",
+        "axes.linewidth": .7,
+        "axes.axisbelow": True,
+        "grid.color": GRID,
+        "grid.linewidth": .7,
+        "xtick.major.size": 3,
+        "ytick.major.size": 0,
+    })
+    return family
 
 
-def set_fill(shape, color):
-    shape.find("p:spPr/a:solidFill/a:srgbClr", NS).set("val", color.lstrip("#"))
+def plot_axes(w, h, bounds=(.12, .16, .84, .79), grid="y"):
+    fig = plt.figure(figsize=(w, h))
+    ax = fig.add_axes(bounds)
+    ax.grid(axis=grid)
+    return fig, ax
+
+
+def point_label(ax, x, y, value, color=INK, offset=(0, 7), size=10, align="center"):
+    ax.annotate(
+        value, (x, y), xytext=offset, textcoords="offset points", ha=align,
+        va="bottom" if offset[1] >= 0 else "top", color=color, fontsize=size, weight="bold",
+    )
+
+
+def fade_under(ax, x, y, bottom):
+    """透明度从基线渐变到 10%，图层裁剪到曲线下方。"""
+    area = ax.fill_between(x, bottom, y, facecolor="none", edgecolor="none")
+    gradient = np.empty((256, 1, 4))
+    gradient[:, :, :3] = mpl.colors.to_rgb(PURPLE)
+    gradient[:, :, 3] = np.linspace(0, .10, 256)[:, None]
+    fill = ax.imshow(gradient, origin="lower", aspect="auto", interpolation="bilinear",
+                     extent=(min(x), max(x), bottom, max(y)), zorder=1)
+    fill.set_clip_path(area.get_paths()[0], ax.transData)
+
+
+def chart_periods(w, h):
+    fig, ax = plot_axes(w, h, (.17, .16, .78, .79), "x")
+    rows = (
+        ("训练", 678, "2023-12-11 至 2025-10-18", AXIS),
+        ("验证", 182, "2025-10-20 至 2026-04-19", PURPLE),
+        ("封存测试", 183, "2026-04-20 至 2026-10-19", AMBER),
+    )
+    # 用屏幕比例校正端点圆角，使不同横纵数据尺度下仍为胶囊形。
+    ax.set(xlim=(0, 775), ylim=(-.42, 2.60), xticks=[0, 200, 400, 600],
+           yticks=[2, 1, 0], yticklabels=[row[0] for row in rows], xlabel="日历天")
+    scale = ax.get_data_ratio() * ax.bbox.width / ax.bbox.height
+    for y, (_, days, dates, color) in zip((2, 1, 0), rows, strict=True):
+        ax.add_patch(FancyBboxPatch(
+            (0, y - .07), days, .245, boxstyle=f"round,pad=0,rounding_size={.12 / scale}",
+            mutation_aspect=scale, facecolor=color, edgecolor="none", zorder=3,
+        ))
+        ax.annotate(str(days), (days, y + .053), xytext=(7, 0), textcoords="offset points",
+                    color=color, fontsize=11, weight="bold", va="center")
+        ax.text(0, y - .28, dates, va="center", fontsize=10.5, color=AXIS)
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", pad=10)
+    return fig
+
+
+def chart_weight(w, h):
+    fig, ax = plot_axes(w, h, (.13, .17, .81, .78))
+    x = np.linspace(0, 100, 501)
+    y = 1 / np.maximum(x / 100, .2) ** 2
+    ax.axvspan(0, 20, color=PALE_PURPLE, zorder=0)
+    fade_under(ax, x, y, 0)
+    ax.axvline(20, ymax=25/29, color=PURPLE, lw=.8, ls=(0, (3, 3)), alpha=.7)
+    ax.axhline(1, color=GRAY, lw=.8, ls=(0, (3, 3)))
+    ax.plot(x, y, color=PURPLE, lw=2.5)
+    ax.scatter([20, 100], [25, 1], color=[PURPLE, GRAY], s=25, zorder=4)
+    point_label(ax, 20, 25, "25× 权重放大", PURPLE, (7, 5), 12, "left")
+    point_label(ax, 100, 1, "1× 基准", GRAY, (-3, 8), 11, "right")
+    ax.text(10, 13, "<20%\n低出力区", color=PURPLE, ha="center", va="center", fontsize=10)
+    ax.set(xlim=(0, 104), ylim=(0, 29), xticks=range(0, 101, 20),
+           yticks=range(0, 26, 5), xlabel="实测功率 / 容量（%）", ylabel="相对平方权重")
+    return fig
+
+
+def chart_causality(w, h):
+    fig = plt.figure(figsize=(w, h))
+    # 分轨使用各自的北京时间刻度。超短期在隔夜位置断轴，保留 10 分钟边界。
+    tracks = (
+        ("超短期", "04-15 10:30 起报", (-3, 5.1), -1/6, 0, 1/6, 4,
+         [-3, -.5, 0, 1.5, 3, 4], ["04-14 08:00", "04-15 10:00", "10:30", "12:00", "13:30", "14:30"],
+         (-3, -2.12), "IFS ENS 9h", "t−10m", "10:40–14:30  ·  24 档"),
+        ("日前 D+1", "04-14 08:45 截止", (-53, 26), -48, -15.25, 0, 23 + 5/6,
+         [-48, -24, -15.25, 0, 12, 24], ["04-13 00:00", "04-14 00:00", "08:45", "04-15 00:00", "12:00", "24:00"],
+         (-40, -31), "IFS ENS 9h", "D−1 08:45", "00:00–23:50  ·  144 点"),
+        ("中期 D+4", "04-11 08:45 截止", (-126, 27), -120, -87.25, 0, 23 + 5/6,
+         [-120, -96, -72, -48, -24, 0, 24], ["04-10 00:00", "04-11", "04-12", "04-13", "04-14", "04-15", "24:00"],
+         (-112, -103), "IFS ENS / GEFS 9h", "D−4 08:45", "00:00–23:50  ·  第 73–96h"),
+    )
+    for i, (task, issue_text, limits, observed, issue, start, end, ticks, tick_text,
+            (init, available), weather, cutoff, result) in enumerate(tracks):
+        y0 = .73 - .305 * i
+        ax = fig.add_axes((.155, y0, .815, .247))
+        fig.text(.008, y0 + .133, task, fontsize=15, weight="bold", color=INK)
+        fig.text(.008, y0 + .039, issue_text, fontsize=10.5, color=AXIS)
+        ax.set(xlim=limits, ylim=(0, 1), xticks=ticks, xticklabels=tick_text, yticks=[])
+        ax.spines["left"].set_visible(False)
+        ax.tick_params(axis="x", labelsize=9.3, pad=3)
+
+        history_end = observed + 23 + 5/6 if i else observed
+        history_start = observed if i else -.98
+        ax.plot([history_start, history_end], [.28, .28], lw=7, color="#CBD5E1", solid_capstyle="round")
+        ax.scatter(history_end, .28, color=GRAY, s=20, zorder=4)
+        if i:
+            ax.text(history_start, .02, f"目标前 {48 if i == 1 else 120}h 的 SCADA",
+                    fontsize=9.7, color=AXIS, va="bottom")
+        else:
+            ax.text(-.90, .34, "历史 SCADA", ha="right", fontsize=9.7, color=GRAY)
+            for split in (-1.7, -1.6):
+                ax.plot([split, split + .1], [-.04, .07], color=GRAY, lw=.75, clip_on=False)
+            ax.vlines(observed, .10, .54, color=RED, linewidth=1.15, linestyles="--")
+            ax.text(observed - .085, .13, "10:20  /  t−10m", color=RED, fontsize=9.7, ha="right")
+        ax.plot([init, available], [.76, .76], color=AMBER, lw=1.45, marker="|", ms=7)
+        ax.scatter(available, .76, color=AMBER, s=17, zorder=4)
+        if i == 2:
+            ax.text(init, .87, weather, color=AXIS, fontsize=9.6, va="bottom")
+        else:
+            ax.text((init + available) / 2, .87, weather, color=AXIS, fontsize=9.6,
+                    ha="center", va="bottom")
+        if i == 0:
+            ax.text(available, .50, "17:00 可用", color=AXIS, fontsize=9.2, ha="center")
+        gfs = ("四循环 GFS", "GFS 18Z / 12Z  ·  36h 上下文", "同批次 GFS 18Z / 12Z")[i]
+        ax.text(issue - (limits[1] - limits[0]) * .018, .55, gfs,
+                color=AXIS, fontsize=9.5, ha="right")
+        ax.axvline(issue, ymin=.12, ymax=.85, color=PURPLE, lw=1.45)
+        if i:
+            ax.text(issue + (limits[1] - limits[0]) * .012, .55, cutoff,
+                    color=PURPLE, fontsize=10, weight="bold")
+        ax.plot([start, end], [.28, .28], lw=9, color=TEAL, solid_capstyle="round")
+        ax.text((start + end) / 2, .45, result, color=TEAL, fontsize=10.2, weight="bold", ha="center")
+    return fig
+
+
+def chart_evolution(w, h):
+    fig, ax = plot_axes(w, h, (.095, .13, .82, .77))
+    x = np.arange(9)
+    fade_under(ax, x, US, 48)
+    for limit, color in ((65, GRAY), (60, AMBER)):
+        ax.axhline(limit, color=color, lw=.9, ls=(0, (4, 4)), alpha=.72)
+        ax.text(8.94, limit + (.63 if limit == 60 else .22), f"{limit}% 日线",
+                ha="right", color=color, fontsize=9)
+    series = (
+        (US, PURPLE, 2.8, "超短期", [0, 1, 2, 3, 4, 6], (13, 9, 9, 10, 9, -12)),
+        (D1, TEAL, 2.4, "日前 D+1", [0, 1, 2, 5], (7, 8, 7, 9)),
+        (D4, GRAY, 2.0, "中期 D+4", [0, 1, 2, 5], (5, -8, -7, -9)),
+    )
+    for data, color, lw, label, indices, offsets in series:
+        ax.plot(x, data, color=color, lw=lw, marker="o", ms=4.2, label=label, zorder=3)
+        for i, dy in zip(indices, offsets, strict=True):
+            dx = -3 if i == 0 and data is US else 0
+            point_label(ax, i, data[i], f"{data[i]:.3f}", color, (dx, dy), 9.4)
+        ax.scatter(x[-1], data[-1], s=86, color=color, edgecolor=WHITE, lw=1.5, zorder=5)
+        dy = 19 if data is D1 else -10 if data is D4 else 9
+        point_label(ax, x[-1], data[-1], f"{data[-1]:.3f}%", color, (10, dy), 12.3)
+    ax.set(xlim=(-.36, 9.11), ylim=(48, 80), xticks=x,
+           xticklabels=["基线", *(f"V{i}" for i in x[1:])], yticks=range(50, 76, 5))
+    ax.legend(loc="lower left", bbox_to_anchor=(-.015, 1), frameon=False, ncols=3,
+              fontsize=10, handlelength=2, columnspacing=1.45)
+    return fig
+
+
+def chart_waterfall(w, h):
+    fig, ax = plot_axes(w, h)
+    bottom = 58.5
+    ax.bar(0, US[0] - bottom, bottom=bottom, width=.60, color=GRAY, zorder=3)
+    ax.bar(8, US[7] - bottom, bottom=bottom, width=.60, color=PURPLE, zorder=3)
+    point_label(ax, 0, US[0], f"{US[0]:.3f}%", AXIS, size=10)
+    point_label(ax, 8, US[7], f"{US[7]:.3f}%", PURPLE, (0, 16), 11)
+    for i in range(1, 8):
+        previous, current = US[i - 1:i + 1]
+        ax.hlines(previous, i - .70, i - .30, color=MUTED, lw=.8, ls="--")
+        ax.bar(i, current - previous, bottom=previous, width=.60, color=TEAL, zorder=3)
+        ax.hlines(current, i - .30, i + .30, color=TEAL, lw=1.1, zorder=4)
+        point_label(ax, i, current, f"{current - previous:+.3f}", TEAL,
+                    (0, 13 if i in (4, 5) else 7), 9.5)
+    ax.hlines(US[7], 7.30, 7.70, color=MUTED, lw=.8, ls="--")
+    ax.set(xlim=(-.62, 8.74), ylim=(bottom, 80), xticks=range(9),
+           xticklabels=[*(f"V{i}" for i in range(8)), "终态"], yticks=[60, 65, 70, 75, 80],
+           ylabel="日均准确率（%）")
+    return fig
+
+
+def chart_alpha(w, h):
+    fig, ax = plot_axes(w, h, (.12, .28, .83, .64))
+    alpha = json.loads(ALPHA_CONFIG.read_text())["product"]["lead_blend"]["frozen_alpha"]
+    if len(alpha) != 24 or alpha[18:] != [1.0] * 6:
+        raise ValueError("V7 冻结逐提前量融合权重与归档不一致")
+    leads = np.arange(10, 241, 10)
+    ax.axvspan(190, 240, color=PALE_PURPLE, zorder=0)
+    fade_under(ax, leads, alpha, 0)
+    ax.plot(leads, alpha, color=PURPLE, marker="o", ms=3.1, lw=2.2)
+    point_label(ax, 10, alpha[0], "0.035", PURPLE, (3, 23), 10, "left")
+    point_label(ax, 214, 1, "190–240m = 1.0", PURPLE, (0, -13), 10)
+    ax.set(xlim=(0, 246), ylim=(0, 1.12), yticks=[0, .5, 1],
+           xticks=[10, 60, 120, 180, 240], xlabel="提前量（分钟）", ylabel="网络权重 α")
+    return fig
+
+
+def chart_bias(w, h):
+    fig, ax = plot_axes(w, h, (.12, .24, .82, .70))
+    vals = (-4.495, -3.791, -3.017)
+    ax.step(range(3), vals, where="mid", color=TEAL, lw=1.6)
+    ax.scatter(range(3), vals, color=TEAL, s=35, edgecolor=WHITE, lw=.65, zorder=4)
+    for i, val in enumerate(vals):
+        point_label(ax, i, val, f"{val:.3f}", TEAL, (0, 4), 10.5)
+    ax.set(xlim=(-.28, 2.29), ylim=(-4.85, -2.53), yticks=[-4.5, -3.5, -2.5],
+           xticks=range(3), xticklabels=["无锚定", "1.0 锚定", "1.5 锚定 + IFS 3×3 等"])
+    ax.tick_params(axis="both", labelsize=9.5)
+    return fig
+
+
+def chart_day_ahead(w, h):
+    fig, ax = plot_axes(w, h, (.105, .15, .78, .75))
+    x = np.arange(5)
+    values = [D1[i] for i in [0, 1, 2, 5, 6]]
+    days = [52, 68, 68, 82, 85]
+    colors = [GRAY, "#D6C2DC", "#B895C1", "#93619D", PURPLE]
+    ax.bar(x, np.array(values) - 50, bottom=50, width=.57, color=colors, zorder=2)
+    ax.set(xlim=(-.58, 4.58), ylim=(50, 65), xticks=x,
+           xticklabels=["W49", "V1", "V2", "V5", "V6"], yticks=range(50, 66, 5),
+           ylabel="准确率（%）")
+    ax.axhline(60, ls=(0, (3, 3)), color=AMBER, lw=.9)
+    ax.text(-.40, 60.2, "60% 日线", color=AMBER, fontsize=8.7)
+    for i, value in enumerate(values):
+        color = WHITE if i in (0, 3, 4) else PURPLE
+        point_label(ax, i, value, f"{value:.3f}", color, (0, -8), 10)
+    other = ax.twinx()
+    other.spines[["left", "bottom"]].set_visible(False)
+    other.spines["right"].set_visible(True)
+    other.plot(x, days, color=TEAL, marker="o", lw=2.2, ms=5, mec=WHITE, mew=.7)
+    other.set(ylim=(5, 104), yticks=[20, 40, 60, 80, 100], ylabel="达标日（天）")
+    other.tick_params(axis="y", colors=TEAL)
+    other.yaxis.label.set_color(TEAL)
+    for i, day in enumerate(days):
+        point_label(other, i, day, f"{day}/{144 if i == 0 else 162}", TEAL,
+                    (4, -11) if i in (1, 2) else (0, 6), 10)
+    return fig
+
+
+def chart_bands(w, h):
+    fig, ax = plot_axes(w, h, (.23, .15, .70, .75), "x")
+    ax.axvline(0, color=MUTED, lw=.75)
+    errors = [(3.934, 3.989), (2.296, 2.008), (13.653, 11.236), (-11.411, -8.683)]
+    for y, (old, new) in zip((3, 2, 1, 0), errors, strict=True):
+        color = AMBER if y == 3 else TEAL
+        ax.plot([old, new], [y, y], color=MUTED, lw=1.4, zorder=2)
+        if y <= 1:
+            ax.annotate("", (new, y), (old, y), arrowprops={
+                "arrowstyle": "-|>", "color": GRAY, "lw": 1.05, "shrinkA": 4, "shrinkB": 4,
+            })
+        ax.scatter(old, y, color=GRAY, marker="s", s=51, zorder=3)
+        ax.scatter(new, y, color=color, s=36, edgecolor=WHITE, lw=.7, zorder=4)
+        point_label(ax, old, y, f"{old:.3f}", GRAY, (0, 8), 10.3)
+        point_label(ax, new, y, f"{new:.3f}", color, (0, -8), 10.3)
+    ax.set(xlim=(-15, 17), ylim=(-.48, 3.54), xticks=[-10, 0, 10],
+           yticks=[3, 2, 1, 0], yticklabels=["低段 RMSE", "低段 Bias", "中段 RMSE", "中段 Bias"],
+           xlabel="误差（MW）")
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", pad=9)
+    return fig
+
+
+def chart_marginal(w, h, days=False):
+    fig, ax = plot_axes(w, h, (.27, .16, .68, .80), "x")
+    ax.axvline(0, color=GRAY, lw=.7)
+    labels = ["GFS 3×3", "IFS ENS 点统计", "IFS ENS 3×3", "NOAA GEFS"]
+    data = ([0, 14, 3, -3], [2, 10, 3, 5]) if days else (
+        [.328, 2.996, .577, -.003], [.095, 3.220, .147, .330],
+    )
+    for i, (series, color) in enumerate(zip(data, (GRAY, PURPLE), strict=True)):
+        yy = np.arange(3, -1, -1) + (.16 if i == 0 else -.16)
+        for y, value in zip(yy, series, strict=True):
+            ink = AMBER if value < 0 else color
+            ax.barh(y, value, height=.19, color=ink, zorder=3)
+            if abs(value) < .01:
+                ax.scatter(value, y, color=ink, s=15, zorder=4)
+            left = value <= 0
+            amount = f"{value:+d}" if days else f"{value:+.3f}"
+            ax.annotate(amount, (value, y), xytext=(-7 if left else 6, 0),
+                        textcoords="offset points", ha="right" if left else "left",
+                        va="center", color=ink, fontsize=10.5, weight="bold")
+    limits = (-5.65, 16.5) if days else (-.81, 3.87)
+    split = 7.2 if days else 1.12
+    ax.add_patch(Rectangle((limits[0] + .04, -.005), split - limits[0], .38,
+                           fc=PALE_AMBER, ec="#F6DEAA", lw=.65, zorder=0))
+    ax.add_patch(Rectangle((limits[0] + .04, -.385), split - limits[0], .38,
+                           fc=PALE_PURPLE, ec="#E9D8ED", lw=.65, zorder=0))
+    ax.set(xlim=limits, ylim=(-.56, 3.55), xticks=[-5, 0, 5, 10, 15] if days else [0, 1, 2, 3],
+           yticks=[3, 2, 1, 0], yticklabels=labels,
+           xlabel="配对增量（天）" if days else "配对增量（pp）")
+    ax.spines["left"].set_visible(False)
+    return fig
+
+
+def chart_independent(w, h):
+    fig, ax = plot_axes(w, h, (.07, .16, .90, .84), "x")
+    ax.axvline(0, color=GRAY, lw=.85, ls=(0, (4, 3)))
+    for y, (_, delta, low, high, *_) in zip((2, 1, 0), INDEPENDENT, strict=True):
+        ax.errorbar(delta, y, xerr=[[delta - low], [high - delta]], fmt="D",
+                    ms=8, mec=WHITE, mew=1, color=TEAL, elinewidth=1.8, capsize=4, zorder=3)
+    ax.set(xlim=(-.27, 6.72), ylim=(-.5, 2.5), yticks=[], xticks=range(7),
+           xlabel="准确率增量（pp）  /  7 天日历块 Bootstrap 95% CI")
+    ax.spines["left"].set_visible(False)
+    return fig
+
+
+MECHANISMS = (
+    ("冗余输入", "同源梯度、跨源交互与\n近层切变的净信息有限", PURPLE),
+    ("表达容量", "日前 d=96 扩容与图注意力\n均未改善验证得分", GRAY),
+    ("工况代理", "可用度硬解耦与高风低发\n代理误判可能抵消收益", AMBER),
+    ("日线阈值", "局部点误差下降时，\n日均准确率仍可能下降", RED),
+)
+
+
+def chart_ablations(w, h):
+    fig = plt.figure(figsize=(w, h))
+    panels = (
+        ((-.049, .066), (-.35, .13), .025, [
+            (-.019, -.016, "v4_us_01a", 2, (-.040, -.075)),
+            (-.012, -.287, "v7_us_02", 1, (.022, -.287)),
+            (.028, -.089, "v5_us_01b", 2, (.063, -.050)),
+            (-.003, -.112, "v8_us_01", 3, (.034, -.175)),
+        ]),
+        ((-.073, .34), (-.98, .19), .10, [
+            (.264, -.255, "v7_d1_02", 0, (.322, -.115)),
+            (.148, -.879, "v7_d1_03", 1, (.308, -.835)),
+            (.152, -.277, "v8_d1_01", 0, (.118, -.455)),
+        ]),
+    )
+    for i, (xlim, ylim, step, cases) in enumerate(panels):
+        ax = fig.add_axes((.085 + .49 * i, .18, .397, .79))
+        ax.grid()
+        ax.fill_between([xlim[0], 0], 0, ylim[1], color=PALE_TEAL, zorder=0)
+        ax.axhline(0, color=GRAY, lw=.8, ls="--")
+        ax.axvline(0, color=GRAY, lw=.8, ls="--")
+        if i == 0:
+            ax.text(xlim[0] + .002, .085, "双门禁晋级区",
+                    fontsize=8.8, color=TEAL, weight="bold")
+        for x, y, name, mechanism, label_at in cases:
+            color = MECHANISMS[mechanism][2]
+            ax.scatter(x, y, color=color, marker="o" if i == 0 else "D",
+                       s=46, edgecolor=WHITE, lw=.7, zorder=4)
+            ax.annotate(f"{name}\n{y:+.3f} pp", xy=(x, y), xytext=label_at,
+                        fontsize=9.3, color=color, weight="bold",
+                        ha="left" if label_at[0] < x else "right", va="center",
+                        bbox={"facecolor": WHITE, "edgecolor": "none", "alpha": .94, "pad": 1.3},
+                        arrowprops={"arrowstyle": "-", "color": MUTED, "lw": .65})
+        ax.set(xlim=xlim, ylim=ylim)
+        ax.tick_params(labelsize=9)
+        ax.xaxis.set_major_locator(MultipleLocator(step))
+        ax.yaxis.set_major_locator(MultipleLocator(.1 if i == 0 else .25))
+    fig.text(.53, .008, "Δ 中出力 RMSE（MW）", ha="center", color=AXIS, fontsize=10.5)
+    return fig
+
+
+def chart_v8(w, h, values, limits, ticks):
+    fig, ax = plot_axes(w, h, (.135, .25, .81, .72), "x")
+    for y, value, color in zip((1, 0), values, (GRAY, RED), strict=True):
+        ax.barh(y, value - limits[0], left=limits[0], color=color, height=.42, zorder=3)
+        ax.annotate(f"{value:.3f}%", (value, y), xytext=(6, 0), textcoords="offset points",
+                    va="center", color=color, fontsize=12, weight="bold")
+    ax.set(xlim=limits, ylim=(-.46, 1.46), yticks=[1, 0], yticklabels=["对照", "V8"],
+           xticks=ticks)
+    ax.spines["left"].set_visible(False)
+    return fig
+
+
+FRAMES = {
+    2: ("数据底座与广西考核的误差几何",
+        "实测功率来自 SCADA（监控与数据采集系统）。十机求和按原生 10 分钟广西研究代理计分。",
+        "研究台账 §1、§8、§13   /   official_site_accuracy = null"),
+    3: ("V1–V8 统一理论框架",
+        "在发布边界内增加风场信息，用场站偏置约束代价函数，并以训练内证据约束模型与融合。",
+        "研究台账 §3、§4、§6、§7、§10   /   验证选型期 2025-10-20 至 2026-04-19"),
+    4: ("三类预测任务的输入、输出与发布因果",
+        "以 2026-04-15 为目标日。历史观测按各任务的截止规则进入模型，未来窗口用同一时刻的实测评分。",
+        "研究台账 §3、§4、§10–12   /   缺口保留掩码   /   容量、标准化、早停及融合校准在训练侧拟合"),
+    5: ("V1–V8 验证演进与最终 Champion",
+        "验证选型期 2025-10-20 至 2026-04-19（182 天）。三类任务均为原生 10 分钟广西研究代理准确率。",
+        "研究台账 §13.3   /   虚线为每日达标阈值   /   pp = 百分点"),
+    6: ("超短期联合残差、实时同化与空间梯度",
+        "24 个提前量对齐到同一目标后取均值。共同 161/182 个完整日，达标阈值 65%。",
+        "研究台账 §7、§9、§11–13   /   权重取自 v7_us_01 的 frozen_alpha   /   Bias = 预测 − 实测"),
+    7: ("日前 D+1 异构融合与双源空间上下文",
+        "DayTransformer（0.6888）学习整日风场演变，LightGBM（0.3112）补充逐点映射。",
+        "研究台账 §4、§10、§11、§13.3   /   图中为各版本自身样本   /   低段端点来自两次验证 metrics.json"),
+    8: ("中期 D+4 多中心集合的边际价值",
+        "每项增量相对于上一配置。日前与 D+4 的各项局部对照均有 162/182 个共同完整日。",
+        "研究台账 §6、§10、§11   /   7 天日历块 Bootstrap   /   D+4 考核窗口为 73–96h"),
+    9: ("V1 独立测试一次验收与防泄漏审计",
+        "先冻结方案，再对留出期 2026-04-20 至 2026-10-19（183 天）做一次评分。",
+        "研究台账 §4–5、§13   /   相同实测哈希、日期、风机与起报键   /   原生 10 分钟广西研究代理"),
+    10: ("反证消融与未通过门禁的四类路线",
+         "每点与当轮对照同样本配对。超短期 161/182 日，日前 162/182 日。",
+         "研究台账 §8、§10、§12、§13.4   /   横纵轴刻度按任务分别设置   /   Δ = 候选减该轮对照"),
+    11: ("V8 两项零调参验证与工程复核",
+         "超短期补四循环 GFS 3×3，日前补边界层切变与阵风。训练超参数与融合权重沿用冻结值。",
+         "研究台账 §11–13   /   验证期 182 天   /   耗时为 RTX 4060 上的历史整轮记录"),
+    12: ("阶段总结与后续物理突破",
+         "当前交付冻结三类验证选型。后续以更细的气象数据和真实调度标记补充可检验的物理信息。",
+         "研究台账 §10–13   /   采用原生 10 分钟研究代理   /   正式场站准确率字段保持 null"),
+}
 
 
 def cover(slide):
@@ -571,252 +666,295 @@ def cover(slide):
     slide.replace(9, "2026 年 12 月", 12, "#F4ECF7")
 
 
-def body_frame(slide, page, title, subtitle, takeaway_label, takeaway, source):
-    preserved = {2, 3, 4, 13, *range(2002, 2009)}
-    for shape in list(slide.tree)[2:]:
-        props = next(shape.iter(tag("p:cNvPr")))
-        if int(props.get("id")) not in preserved:
-            slide.tree.remove(shape)
-
-    nav = 0 if page <= 4 else 1 if page <= 9 else 2
-    for index, name in enumerate(SECTIONS):
-        active = index == nav
-        tab = slide.replace(2004 + index, name, 15, WHITE if active else GRAY, True, "ctr")
-        set_fill(tab, PURPLE if active else WHITE)
-    rule, pointer = slide.shape(2007), slide.shape(2008)
-    set_fill(rule, PURPLE)
-    set_fill(pointer, PURPLE)
-    off = pointer.find("p:spPr/a:xfrm/a:off", NS)
-    off.set("x", str(2127250 + nav * 3892550))
-
-    slide.replace(13, title, 30 if len(title) <= 26 else 27, INK, True)
-    slide.replace(2, subtitle, 13.8, "#66536F")
-    slide.replace(3, source, 9, GRAY)
-    slide.replace(4, f"{page:02d}", 9.5, "#66536F", align="r")
-    slide.replace(2002, takeaway_label, 13, PURPLE, True)
-    slide.replace(2003, takeaway, 12.5, "#412F47")
+CHROME = ("导航白底", "导航底线")
 
 
-def full_chart(slide, directory, name, draw, description):
-    w, h = 11.98, 4.42
-    file = picture_path(draw(w, h), directory, name)
-    slide.chart(file, .68, 1.63, w, h, description)
+def body_frame(slide, page, section, title, subtitle, source, *, sections=SECTIONS, example=False):
+    if example:
+        slide.background(CANVAS)
+        slide.box(0, 0, WIDTH, .42, fill=WHITE, name=CHROME[0])
+        slide.box(0, .42, WIDTH, .75/72, fill=GRID, name=CHROME[1])
+
+    cell = WIDTH / 3
+    for index, label in enumerate(sections):
+        active = index == section
+        slide.box(cell * index, .035, cell, .30, label, size=13.2,
+                  color=PURPLE if active else GRAY, bold=active, align="ctr")
+    slide.box(cell * (section + .5) - .27, .36, .54, 2.5/72, fill=PURPLE,
+              radius=2, name="当前章节指示条")
+    slide.box(LEFT, .66, CONTENT, .56, title, size=30, bold=True)
+    slide.box(LEFT, 1.29, CONTENT, .24, subtitle, size=13.1, color=AXIS)
+    slide.box(LEFT, 7.08, 11.50, .21, source, size=9.5, color=MUTED)
+    slide.box(RIGHT - .55, 7.08, .55, .21, f"{page:02d}", size=10, color=MUTED, align="r")
+
+
+def caption(slide, value, *, y=6.71, x=LEFT, w=CONTENT, size=11):
+    slide.box(x, y, w, .25, value, size=size, color=AXIS)
+
+
+def page_geometry(slide):
+    slide.card(LEFT, TOP, HALF, 4.84, "训练、验证与封存时间窗")
+    slide.card(SECOND, TOP, HALF, 4.84, "广西误差相对权重")
+    slide.pill(LEFT + HALF - 1.80, TOP + .17, 1.54, "装机 52.16 MW",
+               color=PURPLE, fill=PALE_PURPLE)
+    slide.plot("periods", chart_periods, LEFT + .11, 2.31, HALF - .26, 3.45,
+               "训练 678 天、验证 182 天、封存测试 183 天")
+    slide.plot("weight", chart_weight, SECOND + .23, 2.24, HALF - .46, 3.69,
+               "以满发权重为 1，20% 及以下出力的相对平方权重为 25")
+    caption(slide, "10 台机组    8 × 5.27 MW + 2 × 5.0 MW", y=6.06, x=LEFT + .24, w=HALF - .48)
+    caption(slide, "误差按 max(P_true, 0.2C) 归一化，C 为容量。", y=6.06, x=SECOND + .24, w=HALF - .48)
+    caption(slide, "门禁联合核对准确率、达标日、整体与中段 RMSE（均方根误差）及中段负 Bias。")
 
 
 def page_framework(slide):
-    slide.box(.72, 1.64, 11.88, .56, fill=WHITE)
-    slide.box(.91, 1.66, 11.43, .49,
-              "GFS（美国国家海洋和大气管理局全球预报系统）    IFS ENS（欧洲中期天气预报中心集合预报）\n"
-              "GEFS（美国全球集合预报系统）", size=11.2, color=AXIS)
     rows = (
         ("信息增量", "IFS ENS 51 成员、GEFS 31 成员\n3×3 空间梯度与机舱实时同化",
-         "IFS ENS 点统计\n日前 +2.996 pp  /  D+4 +3.220 pp"),
+         "IFS ENS 点统计", "日前 +2.996 pp   /   D+4 +3.220 pp"),
         ("考核几何对齐", "广西反比主损失、场站 Smooth L1 锚定\n日前高风低发训练样本权重 ×0.25",
-         "V3 加入 1.0 锚定\n超短期中段 Bias  −4.495 至 −3.791 MW"),
+         "V3 加入 1.0 锚定", "中段 Bias  −4.495 至 −3.791 MW"),
         ("小样本容量正则", "约 11 万参数 DayTransformer\n冻结 OOF / 逐提前量软融合，30 天扩展重训",
-         "超短期 30 天扩展重训\nV2 单步 +0.199 pp［+0.051, +0.341］"),
+         "超短期 30 天扩展重训", "V2 单步 +0.199 pp［+0.051, +0.341］"),
     )
-    for i, (name, detail, result) in enumerate(rows):
-        y = 2.39 + i * 1.09
-        fill = (PURPLE, DEEP, "#754184")[i]
-        slide.box(.72, y, 2.12, .89, name, size=14.5, color=WHITE, fill=fill, bold=True, align="ctr")
-        slide.box(2.94, y, 4.71, .89, detail, size=12.6, fill=LAVENDER, pad=.17)
-        slide.box(7.76, y + .34, .24, .21, fill="#A975B4", geometry="rightArrow")
-        slide.box(8.10, y, 4.47, .89, result, size=12, color=TEAL, fill=PALE_TEAL, pad=.18, bold=True)
-    slide.box(.85, 5.70, 11.6, .22, "OOF 为训练内前向折的折外预测。右侧为各自验证配对，增益不可直接相加。",
-              size=10.75, color=AXIS)
+    slide.box(LEFT + .02, 1.70, CONTENT, .22, "建模主线", size=11, color=GRAY, bold=True)
+    slide.box(4.23, 1.70, 4.14, .22, "核心机制", size=11, color=GRAY, bold=True)
+    slide.box(8.87, 1.70, 3.25, .22, "代表性配对证据", size=11, color=GRAY, bold=True)
+    for i, (name, mechanism, context, evidence) in enumerate(rows, 1):
+        y = 1.99 + (i - 1) * 1.31
+        slide.card(LEFT, y, CONTENT, 1.11)
+        slide.pill(.88, y + .355, .53, f"{i:02d}", color=PURPLE, fill=PALE_PURPLE, h=.40, size=13)
+        slide.box(1.61, y + .23, .75/72, .65, fill=GRID)
+        slide.box(1.83, y + .28, 2.26, .53, name, size=17.3, bold=True)
+        slide.box(4.23, y + .26, 4.48, .60, mechanism, size=13.4)
+        slide.box(8.87, y + .15, 3.58, .81, fill=PALE_TEAL, radius=15)
+        slide.box(9.02, y + .25, 3.28, .23, context, size=10.8, color=TEAL, align="ctr")
+        slide.box(9.02, y + .55, 3.28, .23, evidence, size=11.7, color=TEAL, bold=True, align="ctr")
+    caption(slide, "GFS 为美国全球预报系统，IFS ENS 为欧洲中期天气预报中心集合，GEFS 为美国全球集合预报系统。", y=6.11)
+    caption(slide, "OOF 来自训练内前向折的折外预测。右侧增益对应各自的配对，适用于各自的对照范围。", y=6.48)
 
 
 def page_causality(slide):
-    columns = (
-        (.71, 1.37, "任务"),
-        (2.12, 4.58, "截止前已可用的输入"),
-        (6.82, 2.18, "发布／起报"),
-        (9.27, 3.29, "目标窗口与原生输出"),
-    )
-    for x, width, label in columns:
-        slide.box(x, 1.71, width, .34, label, color=DEEP, size=12.7, bold=True, pad=.10)
-    rows = (
-        ("超短期", "10:20 SCADA（t−10m）\n四循环 GFS，public_at ≤ issue\nIFS ENS 起报后 9h 才可用",
-         "04-15 10:30\n逐 10 分钟滚动", "04-15 10:40–14:30\n未来 10–240m，24 档"),
-        ("日前 D+1", "GFS 18Z 主通道 / 12Z 前缀，36h 上下文\n04-13 00Z IFS ENS（D−2）\n目标时刻 48h 前 SCADA",
-         "04-14 08:45\nD−1 截止", "04-15 00:00–23:50\n次日 144 点"),
-        ("中期 D+4", "同批次 GFS 18Z / 12Z 上下文\n04-10 00Z IFS ENS 与 GEFS（D−5）\n目标时刻 120h 前 SCADA",
-         "04-11 08:45\nD−4 截止", "04-15 00:00–23:50\n第 4 日，产品时效 73–96h"),
-    )
-    for i, (task, inputs, issue, target) in enumerate(rows):
-        y = 2.18 + i * 1.11
-        slide.box(.71, y, 1.37, .93, task, size=12.1, color=WHITE, fill=PURPLE, bold=True, align="ctr")
-        slide.box(2.12, y, 4.58, .93, inputs, size=11.7, fill=LAVENDER, pad=.16)
-        slide.box(6.82, y, 2.18, .93, issue, size=12.1, color=DEEP, fill="#E9D9EE",
-                  bold=True, align="ctr")
-        slide.box(9.04, y + .36, .19, .19, fill="#A975B4", geometry="rightArrow")
-        slide.box(9.27, y, 3.29, .93, target, size=12.2, color=TEAL, fill=PALE_TEAL, pad=.14)
-    slide.box(.82, 5.65, 11.72, .27,
-              "图中日期为 2026 年。Z 为 UTC，业务时刻为北京时间。中期 73–96h 按产品提前日编号。",
-              size=10.7, color=AXIS)
+    slide.card(LEFT, TOP, CONTENT, 4.97, "从截止前可用信息到未来评分窗口")
+    slide.box(6.25, 1.86, 6.16, .24,
+              "GFS 公开时标 public_at ≤ 截止   /   IFS ENS、GEFS 起报后 9h 可用",
+              size=10.8, color=AXIS, align="r")
+    slide.plot("causality", chart_causality, .88, 2.44, 11.53, 3.77,
+               "三轨因果时间轴。冷灰为历史 SCADA，紫色为发布截止，绿色为未来评分窗口，琥珀为集合延迟。")
+    caption(slide, "横轴为北京时间，各轨独立刻度，超短期在隔夜处断轴。Z 为 UTC，73–96h 为产品提前日编号。",
+            y=6.32, x=.89, w=11.62, size=10.5)
+    caption(slide, "集合归档采用 9h 保守可用规则，逐批历史公开时标待核验。")
 
 
-def page_evolution(slide, directory):
-    width, height = 8.52, 4.38
-    path = picture_path(chart_evolution(width, height), directory, "evolution")
-    slide.chart(path, .68, 1.65, width, height, "超短期、日前、中期 D+4 的基线至 V8 验证轨迹")
+def page_evolution(slide):
+    w = 8.14
+    slide.card(LEFT, TOP, w, 4.94, "十机求和日均准确率（%）")
+    slide.plot("evolution", chart_evolution, .87, 2.41, w - .48, 3.91,
+               "超短期、日前、中期 D+4 的基线至 V8 验证轨迹，平段为沿用上一代配置。")
     cards = (
-        ("超短期 10–240m  ·  V7", "75.219%", "+13.655 pp   /   139/161 达标"),
-        ("日前 D+1  ·  V6", "59.557%", "+6.341 pp   /   85/162 达标"),
-        ("中期 D+4  ·  V6", "56.835%", "+5.160 pp   /   72/162 达标"),
+        ("超短期 10–240m   /   V7", "75.219%", "+13.655 pp", "139/161 达标日", PURPLE),
+        ("日前 D+1   /   V6", "59.557%", "+6.341 pp", "85/162 达标日", TEAL),
+        ("中期 D+4   /   V6", "56.835%", "+5.160 pp", "72/162 达标日", GRAY),
     )
-    for i, (label, value, detail) in enumerate(cards):
-        y = 1.65 + i * 1.46
-        slide.box(9.42, y, 3.19, 1.34, fill=LAVENDER)
-        slide.box(9.42, y, .06, 1.34, fill=PURPLE)
-        slide.box(9.60, y + .13, 2.85, .26, label, size=12, color=DEEP, bold=True)
-        slide.box(9.60, y + .42, 2.86, .49, value, size=27, color=PURPLE, bold=True)
-        slide.box(9.60, y + .99, 2.85, .23, detail, size=11.2, color=TEAL)
+    x = LEFT + w + GAP
+    for i, (label, value, delta, days, color) in enumerate(cards):
+        y = TOP + i * 1.72
+        slide.card(x, y, RIGHT - x, 1.50)
+        slide.box(x + .12, y + .17, 3/72, 1.16, fill=color, radius=2)
+        slide.box(x + .31, y + .15, 3.11, .22, label, size=12, color=AXIS, bold=True)
+        slide.box(x + .30, y + .39, 3.14, .62, value, size=32, color=PURPLE, bold=True,
+                  font="DejaVu Sans Mono")
+        slide.pill(x + .31, y + 1.10, 1.12, delta)
+        slide.box(x + 1.58, y + 1.10, 1.77, .29, days, size=11.4, color=AXIS)
+    caption(slide, "折线为各版本自身得分。右侧增量与初始基线配对，共同完整日依次为 161、144、162。")
 
 
-def page_ablations(slide, directory):
-    width, height = 8.49, 4.37
-    path = picture_path(chart_ablations(width, height), directory, "ablations")
-    slide.chart(path, .68, 1.65, width, height, "分面象限散点图，横轴为中出力 RMSE 变化，纵轴为准确率变化")
-    reasons = (
-        ("冗余输入", "同源梯度、跨源交互与\n近层切变的净信息有限"),
-        ("表达容量", "日前 d=96 扩容与图注意力\n未改善验证得分"),
-        ("工况代理", "可用度硬解耦与高风低发\n代理误判可能抵消收益"),
-        ("日线阈值", "局部点误差下降时，\n日均准确率仍可能下降"),
-    )
-    for i, (label, detail) in enumerate(reasons):
-        y = 1.68 + i * 1.075
-        slide.box(9.40, y, 3.20, .94, fill=LAVENDER if i % 2 == 0 else WHITE)
-        slide.box(9.55, y + .09, 2.95, .24, label, size=12.6, bold=True, color=DEEP)
-        slide.box(9.55, y + .38, 2.95, .46, detail, size=11.7, color=AXIS)
+def page_ultra_short(slide):
+    x, w = 7.60, RIGHT - 7.60
+    slide.card(LEFT, TOP, x - LEFT - GAP, 4.94, "V0–V7 验证准确率瀑布")
+    slide.pill(4.69, TOP + .17, 2.38, "+13.655 pp   /   66 → 139 天")
+    slide.plot("waterfall", chart_waterfall, .86, 2.43, 6.23, 3.63,
+               "超短期从 V0 的 61.564% 到 V7 的 75.219%，共同 161 日提高 13.655 pp。")
+    caption(slide, "V5 沿用 V4。浮动柱标注相邻代际变化（pp）。", y=6.19, x=.88, w=6.20)
+    slide.card(x, TOP, w, 2.73, "24 档冻结软融合权重")
+    slide.plot("alpha", chart_alpha, x + .17, 2.24, w - .33, 2.07, "frozen_alpha 随提前量增加，190–240 分钟权重为 1.0。")
+    slide.card(x, 4.59, w, 2.01, "中出力 Bias（MW）")
+    slide.plot("bias", chart_bias, x + .21, 5.13, w - .43, 1.42,
+               "中出力平均偏差从 −4.495 收窄至 −3.791 和 −3.017 MW。")
+    caption(slide, "短档以上一时刻功率为主，长档逐步交给联合残差网络。")
 
 
-def page_v8(slide, directory):
-    width, height = 6.32, 4.40
-    path = picture_path(chart_v8(width, height), directory, "v8")
-    slide.chart(path, .68, 1.64, width, height, "V8 两项零调参验证的配对准确率，分面局部刻度")
-    slide.box(7.22, 1.72, 5.32, .29, "门禁状态与有效覆盖", size=15, color=DEEP, bold=True)
-    slide.table(7.22, 2.13, [1.79, 1.68, 1.86], [.40] * 7, (
-        ("验证项", "超短期 GFS 3×3", "日前切变与阵风"),
-        ("共同完整日", "161/182", "162/182"),
-        ("新增字段覆盖", "99.990%", "99.884%"),
-        ("达标日", "139 → 137", "85 → 81"),
-        ("整体 ΔRMSE", "−2.20 kW", "+97.63 kW"),
-        ("精度门禁", "未通过", "未通过"),
-        ("结构门禁", "通过", "未通过"),
-    ))
-    slide.box(7.31, 5.11, 5.19, .73,
-              "覆盖分母分别为滚动目标位置、截止前 18Z 小时槽。\n差值采用未舍入值，横向条形为各任务局部刻度。",
-              size=10.5, color=AXIS)
+def page_day_ahead(slide):
+    slide.card(LEFT, TOP, HALF, 4.94, "准确率与达标日")
+    slide.card(SECOND, TOP, HALF, 4.94, "分出力段误差")
+    slide.plot("day-ahead", chart_day_ahead, .90, 2.41, HALF - .55, 3.92,
+               "W49、V1、V2、V5、V6 的研究代理准确率与各自完整日内达标天数。")
+    slide.box(SECOND + 3.08, 1.85, 2.60, .24, "■ W49    ● V6", size=10.7, color=GRAY, align="r")
+    slide.plot("bands", chart_bands, SECOND + .21, 2.41, HALF - .45, 3.92,
+               "W49 至 V6 的中段 RMSE 从 13.653 降到 11.236 MW，Bias 从 −11.411 收至 −8.683 MW。")
+    caption(slide, "共同 144 日 +6.341 pp。共同点低段 RMSE −0.023 MW，中段 RMSE −2.396 MW。")
+
+
+def page_midterm(slide):
+    slide.card(LEFT, TOP, HALF, 4.34, "准确率边际变化（pp）")
+    slide.card(SECOND, TOP, HALF, 4.34, "达标天数边际变化")
+    slide.pill(4.19, TOP + .17, 1.00, "日前 D+1", color=GRAY, fill=CANVAS)
+    slide.pill(5.28, TOP + .17, 1.03, "中期 D+4", color=PURPLE, fill=PALE_PURPLE)
+    slide.plot("marginal-score", chart_marginal, .84, 2.32, HALF - .39, 3.52,
+               "NOAA GEFS 在 D+1 准确率 −0.003 pp，在 D+4 准确率 +0.330 pp。")
+    slide.plot("marginal-days", lambda w, h: chart_marginal(w, h, days=True),
+               SECOND + .19, 2.32, HALF - .38, 3.52,
+               "NOAA GEFS 在 D+1 少 3 个达标日，在 D+4 多 5 个达标日。")
+    slide.card(LEFT, 6.20, CONTENT, .60)
+    slide.box(.87, 6.35, 1.41, .28, "NOAA GEFS", size=13.7, bold=True)
+    slide.pill(2.39, 6.36, 2.42, "D+1   −0.003 pp   /   −3 天", color=AMBER, fill=PALE_AMBER)
+    slide.pill(4.99, 6.36, 2.42, "D+4   +0.330 pp   /   +5 天", color=PURPLE, fill=PALE_PURPLE)
+    slide.box(7.73, 6.36, 4.49, .29, "D+4 的 95% CI 为 [+0.029, +0.661] pp", size=11.5, color=AXIS)
+
+
+def page_independent(slide):
+    slide.card(LEFT, TOP, CONTENT, 4.98, "冻结 V1 相对初始基线的配对增益")
+    slide.pill(9.02, 1.83, 3.41, "测试集已永久封存 · V2–V8 零接触",
+               color=PURPLE, fill=PALE_PURPLE, h=.32)
+    plot_y, plot_h = 2.71, 3.63
+    slide.plot("independent", chart_independent, 2.17, plot_y, 5.06, plot_h,
+               "已入账的 V1 一次验收结果。三类任务的配对置信区间均位于零线右侧。")
+    cols = ((7.43, 1.68, "增量与区间（pp）"), (9.30, 1.86, "基线 → V1 准确率"), (11.40, 1.04, "达标日"))
+    slide.box(.89, 2.32, 1.3, .23, "预测任务", size=10.6, color=GRAY, bold=True)
+    for x, w, label in cols:
+        slide.box(x, 2.32, w, .23, label, size=10.6, color=GRAY, bold=True)
+    slide.box(.88, 2.63, 11.56, .75/72, fill=GRID)
+    for index, (label, delta, low, high, accuracy, days, coverage) in enumerate(INDEPENDENT):
+        mid = plot_y + plot_h * .84 * (index + .5) / 3
+        slide.box(.89, mid - .22, 1.27, .25, label, size=13.2, bold=True)
+        slide.box(.89, mid + .08, 1.27, .25, f"共同 {coverage}", size=9.8, color=GRAY)
+        slide.box(7.43, mid - .22, 1.68, .26, f"+{delta:.3f} pp", size=14, color=TEAL, bold=True)
+        slide.box(7.43, mid + .08, 1.83, .22, f"[{low:+.3f}, {high:+.3f}]", size=10.5, color=AXIS)
+        slide.box(9.30, mid - .13, 1.96, .26, accuracy, size=11.2)
+        slide.box(11.40, mid - .13, 1.04, .26, days, size=12.5, bold=True)
+        if index < 2:
+            slide.box(.88, mid + .505, 11.56, .75/72, fill=GRID)
+    caption(slide, "三条配对区间下限均高于零。V2–V8 的选型证据来自验证集。")
+
+
+def page_ablations(slide):
+    card_w = 8.72
+    slide.card(LEFT, TOP, card_w, 4.98, "日均准确率与中出力误差的配对变化")
+    slide.box(.93, 2.22, 2.16, .22, "超短期", size=12.5, bold=True)
+    slide.box(5.12, 2.22, 2.16, .22, "日前 D+1", size=12.5, bold=True)
+    slide.box(.93, 2.52, 2.43, .20, "Δ 准确率（pp）", size=9.7, color=AXIS)
+    slide.plot("ablations", chart_ablations, .88, 2.79, 8.20, 3.37,
+               "超短期和日前分面象限。左上为准确率上升且中出力 RMSE 下降。")
+    caption(slide, "晋级还需核对过线日、整体误差、负 Bias、覆盖与耗时。", y=6.20, x=.91, w=8.11)
+    x = LEFT + card_w + GAP
+    for i, (title, body, color) in enumerate(MECHANISMS):
+        y = TOP + i * 1.275
+        slide.card(x, y, RIGHT - x, 1.15)
+        slide.box(x + .20, y + .23, .10, .10, fill=color, radius=8)
+        slide.box(x + .40, y + .14, 2.48, .26, title, size=13.8, bold=True)
+        slide.box(x + .40, y + .49, 2.56, .49, body, size=10.7, color=AXIS)
+    caption(slide, "右侧四类机制解释基于本场站与本验证窗。")
+
+
+def page_v8(slide):
+    for x, (title, exp, values, delta, limits, ticks, coverage, fields, days, rmse, structure) in zip(
+        (LEFT, SECOND), V8, strict=True,
+    ):
+        slide.card(x, TOP, HALF, 4.07, title)
+        slide.pill(x + HALF - 1.40, TOP + .16, 1.17, f"{delta} pp", color=RED, fill=PALE_RED)
+        slide.box(x + .24, 2.18, HALF - .46, .23, exp, size=10.4, color=GRAY)
+        slide.plot(exp.split("_", 3)[1], lambda w, h: chart_v8(w, h, values, limits, ticks),
+                   x + .19, 2.57, HALF - .38, 1.65, f"{title}：对照与 V8 配对准确率，采用局部刻度。")
+        slide.box(x + .23, 4.26, HALF - .46, .75/72, fill=GRID)
+        slide.box(x + .24, 4.40, HALF - .46, .23, f"共同完整日 {coverage}     新增字段覆盖 {fields}",
+                  size=11.7, color=AXIS)
+        slide.box(x + .24, 4.76, HALF - .46, .23, f"达标日 {days}     整体 ΔRMSE {rmse}",
+                  size=11.7, color=AXIS)
+        slide.pill(x + .23, 5.20, 1.17, "精度 FAIL", color=RED, fill=PALE_RED)
+        slide.pill(x + 1.53, 5.20, 1.31, "结构 PASS" if structure else "结构 FAIL",
+                   color=TEAL if structure else RED, fill=PALE_TEAL if structure else PALE_RED)
+    badges = (("268 passed", "历史全量测试 · 7 skipped"),
+              ("逐字节复现", "关闭开关回归"),
+              ("102–109 s/轮", "最终三类方案"))
+    w = (CONTENT - 2 * GAP) / 3
+    for i, (value, description) in enumerate(badges):
+        x = LEFT + i * (w + GAP)
+        slide.card(x, 5.94, w, .66)
+        slide.box(x + .21, 6.10, 1.65, .28, value, size=14, color=PURPLE, bold=True)
+        slide.box(x + 1.86, 6.11, 1.84, .27, description, size=9.9, color=AXIS, align="r")
+    caption(slide, "条形使用各任务局部准确率刻度。差值使用未舍入值。覆盖分母分别为滚动目标位置与截止前 18Z 小时槽。",
+            size=10.7)
+
+
+def roadmap(slide, labels, details, y):
+    w = (CONTENT - 2 * GAP) / 3
+    start = LEFT + .24
+    slide.box(start + .20, y + .225, 2 * (w + GAP), 1.15/72, fill=GRID)
+    for i, (label, detail) in enumerate(zip(labels, details, strict=True)):
+        x = start + i * (w + GAP)
+        slide.box(x, y, .47, .47, f"{i+1:02d}", size=12, color=PURPLE, fill=WHITE,
+                  stroke=GRID, radius=24, align="ctr", bold=True)
+        slide.box(x, y + .65, w - .35, .34, label, size=15.3, bold=True)
+        slide.box(x, y + 1.08, w - .35, .38, detail, size=11.7, color=AXIS)
+
+
+def conclusion_cards(slide, cards, y, h):
+    w = (CONTENT - 2 * GAP) / 3
+    for i, (title, lines) in enumerate(cards):
+        x = LEFT + i * (w + GAP)
+        slide.card(x, y, w, h)
+        slide.box(x + .24, y + .20, .45, 3/72, fill=PURPLE, radius=2)
+        slide.box(x + .24, y + .38, w - .48, .30, title, size=15.2, bold=True)
+        for line_index, line in enumerate(lines):
+            slide.box(x + .24, y + .91 + line_index * .35, w - .48, .29, line, size=13.2,
+                      color=PURPLE if i == 1 else AXIS, bold=i == 1)
 
 
 def page_closure(slide):
     cards = (
-        ("方法论资产", "按发布边界增加信息\n按广西误差权重对齐目标\n用精度与偏置双门禁复核"),
-        ("当前验证成绩", "超短期  75.219%\n日前 D+1  59.557%\n中期 D+4  56.835%"),
-        ("工程可复现底座", "冻结配置与数据快照\n同样本报告与门禁收据\n关闭开关可逐字节复核"),
+        ("建模方法", ("按发布边界增加信息", "按广西误差权重对齐目标", "用精度与偏置双门禁复核")),
+        ("验证成绩", ("超短期   75.219%", "日前 D+1   59.557%", "中期 D+4   56.835%")),
+        ("工程复现", ("冻结配置与数据快照", "保留同样本报告与门禁收据", "关闭开关可逐字节复核")),
     )
-    for i, (label, detail) in enumerate(cards):
-        x = .71 + i * 4.02
-        slide.box(x, 1.72, 3.81, 1.66, fill=LAVENDER)
-        slide.box(x, 1.72, 3.81, .42, label, size=13.4, color=WHITE,
-                  fill=PURPLE, bold=True, pad=.17)
-        slide.box(x + .17, 2.25, 3.46, .95, detail, size=14, color=DEEP, bold=i == 1)
-    slide.box(.72, 3.73, 11.8, .34, "下一阶段的物理突破", size=17, color=DEEP, bold=True)
-    steps = (
-        ("①  3–9 km 中尺度 NWP", "对照 0.25° 网格，验证局部风场"),
-        ("②  真实限电／检修标记", "用调度记录校验可用度与误判"),
-        ("③  新的未见时间窗", "预注册在线独立检验与评分"),
-    )
-    for i, (headline, detail) in enumerate(steps):
-        x = .71 + i * 4.02
-        slide.box(x, 4.23, 3.63, 1.36, fill=WHITE)
-        slide.box(x + .15, 4.40, 3.32, .32, headline, size=13.8, color=PURPLE, bold=True)
-        slide.box(x + .15, 4.90, 3.32, .31, detail, size=11.9, color=AXIS)
-        if i < 2:
-            slide.box(x + 3.70, 4.81, .24, .19, fill="#A975B4", geometry="rightArrow")
+    conclusion_cards(slide, cards, TOP, 2.09)
+    slide.card(LEFT, 4.02, CONTENT, 2.59, "下一阶段的物理验证")
+    roadmap(slide, ("3–9 km 中尺度 NWP", "真实限电与检修标记", "新的未见时间窗"),
+            ("对照 0.25° 网格，量化局地风场信息。", "用调度记录校验可用度与代理误判。",
+             "预注册在线独立检验与评分。"), 4.76)
+    caption(slide, "先用共同样本量化局地风场与可用度信息的增量，再开展前瞻检验。")
 
 
-FRAMES = {
-    2: (
-        "数据底座与广西考核的误差几何",
-        "实测功率是 SCADA（监控与数据采集系统）记录的实际有功功率。横轴按出力占容量比例表示。",
-        "双重门禁",
-        "按 max(P_true, 0.2C) 归一化，同时检查准确率、达标日、整体／中段均方根误差（RMSE）和负 Bias。",
-        "研究台账 §1、§8、§13  /  原生 10 分钟广西研究代理  /  official_site_accuracy = null",
-    ),
-    3: (
-        "V1–V8 统一框架：信息边界与目标对齐",
-        "先增加截止前可用的信息，再约束场站偏置，最后用训练内证据控制模型与融合自由度。",
-        "范围界定",
-        "0.25 是日前训练工况的降权系数。三条主线由各自通过验证的配置和消融支持。",
-        "研究台账 §3、§4、§6、§7、§10  /  验证选型期 2025-10-20 至 2026-04-19",
-    ),
-    4: (
-        "三类预测任务的输入、输出与发布因果",
-        "以 2026-04-15 为例。每次起报只读取在各自业务截止前可用的天气和历史观测。",
-        "时标核验",
-        "GFS 核对公开时标。IFS ENS 和 GEFS 用起报后 9 小时的保守可用规则，逐批历史公开时标不可核验。",
-        "研究台账 §3、§4、§10–12  /  缺口保留掩码  /  容量、标准化、早停及融合校准在训练侧拟合",
-    ),
-    5: (
-        "V1–V8 验证演进与最终 Champion",
-        "2025-10-20 至 2026-04-19（182 天）  /  三类任务均采用原生 10 分钟广西研究代理准确率。",
-        "比较口径",
-        "折线为各版自身得分。右侧增量按初始基线同日配对，依次使用 161、144、162 个共同完整日。",
-        "研究台账 §13.3  /  虚线为每日达标阈值  /  pp = 百分点",
-    ),
-    6: (
-        "超短期：联合残差、实时同化与空间梯度",
-        "24 个提前量对齐到同一目标后取均值。共同 161/182 个完整日，达标阈值 65%。",
-        "验证终态",
-        "达标 66 → 139/161。短档以上一时刻功率为主，长档逐步交给联合残差网络。",
-        "研究台账 §7、§9、§11–13  /  权重来自 v7_us_01 的 frozen_alpha  /  Bias = 预测 − 实测",
-    ),
-    7: (
-        "日前 D+1：轻量异构融合与双源空间上下文",
-        "DayTransformer（0.6888）学习整日风场演变，LightGBM（0.3112）补充逐点映射。",
-        "同样本复核",
-        "共同 144 日增益 +6.341 pp。共同点低段 RMSE −0.023 MW，中段 RMSE −2.396 MW。",
-        "研究台账 §4、§10、§11、§13.3  /  图中为各版本自身样本  /  低段端点来自两次验证 metrics.json",
-    ),
-    8: (
-        "中期 D+4：多中心集合的边际价值",
-        "每项增量相对于该阶段的上一配置。日前与 D+4 的各项局部对照均有 162/182 个共同完整日。",
-        "GEFS 对照",
-        "日前 −0.003 pp、少 3 天，D+4 +0.330 pp、多 5 天。D+4 增益的 95% CI 为 [+0.029, +0.661] pp。",
-        "研究台账 §6、§10、§11  /  7 天日历块 Bootstrap  /  D+4 考核窗口为 73–96h",
-    ),
-    9: (
-        "V1 独立测试集一次验收与防泄漏审计",
-        "独立检验是先冻结方案，再用未参与选型的留出期一次评分。窗口 2026-04-20 至 2026-10-19（183 天）。",
-        "验收结论",
-        "三条配对区间的下限均高于零。测试集已永久封存，V2–V8 仅在验证集选型。",
-        "研究台账 §4–5、§13  /  相同实测哈希、日期、风机与起报键  /  原生 10 分钟广西研究代理",
-    ),
-    10: (
-        "反证图谱：四类未通过门禁的路线",
-        "每点与当轮对照同样本配对。超短期 161/182 日，日前 162/182 日。左上角为双指标晋级区。",
-        "双门禁判读",
-        "左上角仍须核对过线日、整体误差、负 Bias、覆盖和耗时。图右解释为本场站的机制假设。",
-        "研究台账 §8、§10、§12、§13.4  /  横轴刻度按任务分别设置  /  Δ = 候选减该轮对照",
-    ),
-    11: (
-        "V8 收官：两项零调参验证与工程复核",
-        "超短期补四循环 GFS 3×3，日前补边界层切变和阵风。训练超参数与融合权重沿用冻结值。",
-        "工程收口",
-        "268 passed, 7 skipped。关闭开关的回归产物逐字节一致。三类最终方案单轮约 102–109 s。",
-        "研究台账 §11–13  /  验证期 182 天  /  耗时为 RTX 4060 上的历史整轮记录",
-    ),
-    12: (
-        "阶段总结与后续物理突破方向",
-        "当前交付冻结三类验证选型，后续从气象分辨率、调度标记与新时间窗补齐证据。",
-        "后续验证",
-        "先量化局地风场与可用度信息是否改善共同样本，再以新未见窗口做前瞻检验。",
-        "研究台账 §10–13  /  采用原生 10 分钟研究代理  /  正式场站准确率字段保持 null",
-    ),
-}
+def template_examples(slide, index):
+    if index == 0:
+        w = 8.20
+        slide.card(LEFT, TOP, w, 4.94, "〔主要数据图〕")
+        slide.box(LEFT + .27, 2.40, w - .54, 3.92, "〔置入趋势图或主对照图〕",
+                  size=14, color=GRAY, align="ctr")
+        x = LEFT + w + GAP
+        for i, label in enumerate(("关键数值", "共同样本", "配对增益")):
+            y = TOP + i * 1.72
+            slide.card(x, y, RIGHT - x, 1.50)
+            slide.box(x + .12, y + .17, 3/72, 1.16, fill=(PURPLE, GRAY, TEAL)[i], radius=2)
+            slide.box(x + .31, y + .24, 2.85, .28, label, size=13.5, bold=True)
+            slide.box(x + .31, y + .68, 2.85, .42, "〔填写〕", size=21, color=PURPLE, bold=True)
+    elif index == 1:
+        for x, title, prompt in ((LEFT, "〔主结果〕", "〔选择主比较，标明单位与样本〕"),
+                                 (SECOND, "〔分解分析〕", "〔分段误差、子群对比或结构图〕")):
+            slide.card(x, TOP, HALF, 4.94, title)
+            slide.box(x + .25, 2.40, HALF - .50, 3.92, prompt, size=14, color=GRAY, align="ctr")
+    elif index == 2:
+        slide.card(LEFT, TOP, CONTENT, 4.94, "〔流程或时间轴〕")
+        for i, label in enumerate(("历史输入", "可用时标与截止", "目标窗口与实测对照")):
+            y = 2.60 + i * 1.14
+            slide.box(.89, y, 2.64, .25, label, size=13, bold=True)
+            slide.box(3.85, y + .12, 8.50, 1/72, fill=GRID)
+            slide.box(4.34 + i * 2.70, y + .075, .10, .10, fill=PURPLE, radius=6)
+            slide.box(3.85, y + .34, 8.50, .23, "〔填写来源、关键时点或目标范围〕", size=11, color=GRAY)
+    else:
+        conclusion_cards(slide, (("方法", ("〔填写保留机制〕",)), ("成绩", ("〔填写主要指标〕",)),
+                                 ("证据", ("〔填写验证口径〕",))), TOP, 1.80)
+        slide.card(LEFT, 3.72, CONTENT, 2.88, "〔后续验证路线〕")
+        roadmap(slide, ("〔补齐观测〕", "〔共同样本验证〕", "〔独立检验〕"),
+                ("〔填写数据与时标〕", "〔填写核对指标〕", "〔填写验证窗口〕"), 4.56)
+
 
 # One substantial narration and one or two audience questions per slide.
 NOTES = (
@@ -997,13 +1135,12 @@ NOTES = (
 )
 
 
-def speaker_notes(template, page, font):
+def speaker_notes(template, script, questions, font):
     notes = deepcopy(template)
     shape = next(
         item for item in notes.findall(".//p:sp", NS)
         if item.find(".//p:ph", NS).get("type") == "body"
     )
-    script, questions = NOTES[page - 1]
     lines = ["讲稿", script, "", "可能提问"]
     for question, answer in questions:
         lines.extend((f"问：{question}", f"答：{answer}"))
@@ -1016,11 +1153,11 @@ def speaker_notes(template, page, font):
     return notes
 
 
-def presentation_parts(parts):
+def update_presentation_parts(parts, page_count, title, author):
     presentation = ET.fromstring(parts["ppt/presentation.xml"])
     size = presentation.find("p:sldSz", NS)
-    if (size.get("cx"), size.get("cy")) != ("12192000", "6858000"):
-        raise ValueError("模板画布尺寸已改变，需要复核布局")
+    if (int(size.get("cx")), int(size.get("cy"))) != (round(WIDTH * EMU), round(HEIGHT * EMU)):
+        raise ValueError("项目模板画布尺寸已改变，需要复核布局")
     slide_list = presentation.find("p:sldIdLst", NS)
     slide_list.clear()
     relationships = ET.fromstring(parts["ppt/_rels/presentation.xml.rels"])
@@ -1029,19 +1166,19 @@ def presentation_parts(parts):
             relationships.remove(relationship)
     content_types = ET.fromstring(parts["[Content_Types].xml"])
     for item in list(content_types):
-        if item.get("PartName", "").startswith(("/ppt/slides/", "/ppt/notesSlides/")):
+        if item.get("PartName", "").startswith(("/ppt/slides/", "/ppt/notesSlides/", "/ppt/embeddings/")):
             content_types.remove(item)
         elif item.get("Extension") == "xlsx":
             content_types.remove(item)
     if not any(item.get("Extension") == "png" for item in content_types):
         add(content_types, "ct:Default", Extension="png", ContentType="image/png")
-    for page in range(1, 13):
-        rel_id = f"rIdClosureSlide{page}"
+    for page in range(1, page_count + 1):
+        rel_id = f"rIdReportSlide{page}"
         add(slide_list, "p:sldId", id=255 + page).set(tag("r:id"), rel_id)
         add(relationships, "rel:Relationship", Id=rel_id, Type=f"{NS['r']}/slide",
             Target=f"/ppt/slides/slide{page}.xml")
-        for directory, stem in (("slides", "slide"), ("notesSlides", "notesSlide")):
-            add(content_types, "ct:Override", PartName=f"/ppt/{directory}/{stem}{page}.xml",
+        for folder, stem in (("slides", "slide"), ("notesSlides", "notesSlide")):
+            add(content_types, "ct:Override", PartName=f"/ppt/{folder}/{stem}{page}.xml",
                 ContentType=f"application/vnd.openxmlformats-officedocument.presentationml.{stem}+xml")
     parts["ppt/presentation.xml"] = xml(presentation)
     parts["ppt/_rels/presentation.xml.rels"] = xml(relationships)
@@ -1051,69 +1188,107 @@ def presentation_parts(parts):
         prop = app.find(f"ep:{field}", NS)
         if prop is None:
             prop = add(app, f"ep:{field}")
-        prop.text = "12"
+        prop.text = str(page_count)
     parts["docProps/app.xml"] = xml(app)
     core = ET.Element(tag("cp:coreProperties"))
-    add(core, "dc:title").text = f"广西十机风电功率预测：{REPORT_TITLE}"
-    add(core, "dc:creator").text = "孙华海"
+    add(core, "dc:title").text = title
+    add(core, "dc:creator").text = author
     parts["docProps/core.xml"] = xml(core)
 
 
-def build(output, directory):
-    font = configure_fonts()
-    with ZipFile(TEMPLATE) as template:
-        originals = {name: template.read(name) for name in template.namelist()}
-    # The example charts and slides are replaced. Masters, layouts, themes,
-    # cover artwork and the note master remain in the copied package.
+def package_shell(originals, page_count, title, author):
     parts = {name: data for name, data in originals.items()
              if not name.startswith(("ppt/slides/", "ppt/notesSlides/", "ppt/embeddings/"))}
-    presentation_parts(parts)
-    notes_template = ET.fromstring(originals["ppt/notesSlides/notesSlide2.xml"])
-    diagrams = {3: page_framework, 4: page_causality, 12: page_closure}
-    composite = {5: page_evolution, 10: page_ablations, 11: page_v8}
-    charts = {
-        2: ("geometry", chart_geometry, "训练、验证、封存测试分布与广西误差权重曲线"),
-        6: ("ultra-short", chart_ultra_short, "超短期逐代瀑布、24 档融合权重与中出力偏置"),
-        7: ("day-ahead", chart_day_ahead, "日前准确率与达标日双轴图、低中出力误差哑铃图"),
-        8: ("midterm", chart_midterm, "D+1 和 D+4 四次配对的准确率与达标日变化"),
-        9: ("independent", chart_independent, "V1 封存测试的准确率配对增益与置信区间"),
-    }
-    for page in range(1, 13):
-        base = 1 if page == 1 else 2
-        slide_part = f"ppt/slides/slide{page}.xml"
-        slide_rel = f"ppt/slides/_rels/slide{page}.xml.rels"
-        note_part = f"ppt/notesSlides/notesSlide{page}.xml"
-        note_rel = f"ppt/notesSlides/_rels/notesSlide{page}.xml.rels"
-        rels = ET.fromstring(originals[f"ppt/slides/_rels/slide{base}.xml.rels"])
-        for rel in rels:
-            if rel.get("Type") == f"{NS['r']}/notesSlide":
-                rel.set("Target", f"/{note_part}")
-        slide = Slide(ET.fromstring(originals[f"ppt/slides/slide{base}.xml"]), font, rels)
-        if page == 1:
-            cover(slide)
-        else:
-            body_frame(slide, page, *FRAMES[page])
-            if page in diagrams:
-                diagrams[page](slide)
-            elif page in composite:
-                composite[page](slide, directory)
-            else:
-                full_chart(slide, directory, *charts[page])
-        note_rels = ET.fromstring(originals["ppt/notesSlides/_rels/notesSlide2.xml.rels"])
-        for rel in note_rels:
-            if rel.get("Type") == f"{NS['r']}/slide":
-                rel.set("Target", f"/{slide_part}")
-        parts[slide_part] = xml(slide.root)
-        parts[slide_rel] = xml(rels)
-        parts[note_part] = xml(speaker_notes(notes_template, page, font))
-        parts[note_rel] = xml(note_rels)
-        parts.update({name: path.read_bytes() for name, path in slide.media.items()})
+    for part in ("slides/slide", "slides/_rels/slide", "notesSlides/notesSlide", "notesSlides/_rels/notesSlide"):
+        ext = ".xml.rels" if "/_rels/" in part else ".xml"
+        name = f"ppt/{part}1{ext}"
+        parts[name] = originals[name]
+    update_presentation_parts(parts, page_count, title, author)
+    return parts
 
+
+def redirect(relationships, kind, target):
+    rel = next(item for item in relationships if item.get("Type") == f"{NS['r']}/{kind}")
+    rel.set("Target", target)
+
+
+def new_body(originals, page, font, *, example):
+    rels = ET.fromstring(originals["ppt/slides/_rels/slide2.xml.rels"])
+    redirect(rels, "notesSlide", f"/ppt/notesSlides/notesSlide{page}.xml")
+    root = ET.fromstring(originals["ppt/slides/slide2.xml"])
+    slide = Slide(root, font, rels)
+    retained = []
+    for shape in list(slide.tree)[2:]:
+        name = next(shape.iter(tag("p:cNvPr"))).get("name")
+        if not example and name in CHROME:
+            retained.append(name)
+        else:
+            slide.tree.remove(shape)
+    if not example and set(retained) != set(CHROME):
+        raise ValueError("模板内页缺少新版导航。请先使用 --refresh-template 重建模板。")
+    slide.next_id = 1 + max(int(node.get("id")) for node in slide.tree.iter(tag("p:cNvPr")))
+    return slide
+
+
+def save_page(parts, originals, slide, page, narration, questions):
+    slide_part = f"ppt/slides/slide{page}.xml"
+    note_template = ET.fromstring(originals["ppt/notesSlides/notesSlide2.xml"])
+    note_rels = ET.fromstring(originals["ppt/notesSlides/_rels/notesSlide2.xml.rels"])
+    redirect(note_rels, "slide", f"/{slide_part}")
+    parts[slide_part] = xml(slide.root)
+    parts[f"ppt/slides/_rels/slide{page}.xml.rels"] = xml(slide.relationships)
+    parts[f"ppt/notesSlides/notesSlide{page}.xml"] = xml(
+        speaker_notes(note_template, narration, questions, slide.font)
+    )
+    parts[f"ppt/notesSlides/_rels/notesSlide{page}.xml.rels"] = xml(note_rels)
+    parts.update(slide.media)
+
+
+def build_template(originals, font):
+    parts = package_shell(originals, 5, "风电功率预测项目汇报模板", "风电功率预测项目")
+    titles = ("主图与关键指标", "两项证据对照", "预测流程与时间轴", "阶段结论与验证路线")
+    subtitles = (
+        "用主图解释变化，用侧卡标出读者最需要核对的结果。",
+        "在两张卡片中对齐比较对象、单位和样本范围。",
+        "按时序标出历史输入、可用时标和未来评分窗口。",
+        "列出已验证结论，并说明接下来如何补充证据。",
+    )
+    for i, (title, subtitle, section) in enumerate(zip(titles, subtitles, (0, 1, 1, 2), strict=True)):
+        page = i + 2
+        slide = new_body(originals, page, font, example=True)
+        body_frame(slide, page, section, title, subtitle, "〔填写台账来源或评估口径〕",
+                   sections=DEFAULT_SECTIONS, example=True)
+        template_examples(slide, i)
+        save_page(parts, originals, slide, page, subtitle,
+                  (("图中的结论如何复核？", "〔填写样本范围、口径和台账位置〕"),))
+    return parts
+
+
+def build_report(originals, font):
+    parts = package_shell(originals, 12, f"广西十机风电功率预测：{REPORT_TITLE}", "孙华海")
+    first = Slide(ET.fromstring(originals["ppt/slides/slide1.xml"]), font,
+                  ET.fromstring(originals["ppt/slides/_rels/slide1.xml.rels"]))
+    cover(first)
+    save_page(parts, originals, first, 1, *NOTES[0])
+    pages = (
+        page_geometry, page_framework, page_causality, page_evolution, page_ultra_short,
+        page_day_ahead, page_midterm, page_independent, page_ablations, page_v8, page_closure,
+    )
+    for page, draw in enumerate(pages, 2):
+        slide = new_body(originals, page, font, example=False)
+        section = 0 if page <= 4 else 1 if page <= 9 else 2
+        body_frame(slide, page, section, *FRAMES[page])
+        draw(slide)
+        save_page(parts, originals, slide, page, *NOTES[page - 1])
+    return parts
+
+
+def write_package(output, parts):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".w50-deck-", dir=output.parent) as staging:
         candidate = Path(staging) / output.name
         with ZipFile(candidate, "w") as archive:
-            for name, data in parts.items():
+            for name, data in sorted(parts.items()):
                 archive.writestr(ZipInfo(name), data, ZIP_DEFLATED, compresslevel=6)
         candidate.replace(output)
 
@@ -1121,9 +1296,20 @@ def build(output, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--refresh-template", action="store_true", help="同步重建项目模板内页")
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="w50-v8-deck-") as work:
-        build(args.output, Path(work))
+    if args.output.resolve() == TEMPLATE.resolve():
+        parser.error("--output 必须与项目模板路径不同")
+    with ZipFile(TEMPLATE) as template:
+        originals = {name: template.read(name) for name in template.namelist()}
+    font = configure_fonts()
+    if args.refresh_template:
+        originals = build_template(originals, font)
+    report = build_report(originals, font)
+    if args.refresh_template:
+        write_package(TEMPLATE, originals)
+        print(TEMPLATE)
+    write_package(args.output, report)
     print(args.output)
 
 
