@@ -44,7 +44,7 @@ CANVAS, WHITE, GRID = "#F8F9FB", "#FFFFFF", "#E2E8F0"
 INK, AXIS, GRAY, MUTED = "#1E293B", "#475569", "#64748B", "#94A3B8"
 PURPLE, TEAL, AMBER, RED = "#660874", "#0F766E", "#D97706", "#DC2626"
 PALE_PURPLE, PALE_TEAL, PALE_AMBER, PALE_RED = "#F6EFF8", "#F0FDFA", "#FFFBEB", "#FEF2F2"
-SECTIONS = ("一、问题建模与理论框架", "二、三类预测算法与演进", "三、反证消融与工程收官")
+SECTIONS = ("一、预测架构与数据集", "二、三类预测算法与演进", "三、反证消融与工程收官")
 DEFAULT_SECTIONS = ("目前数据的情况", "模型的输入与输出", "算法的优化")
 
 # 各版自身评分与同样本累计增量是两种口径，尤其是日前覆盖发生变化时。
@@ -620,12 +620,12 @@ def chart_v8(w, h, values, limits, ticks):
 
 
 FRAMES = {
-    2: ("数据底座与广西考核的误差几何",
-        "实测功率来自 SCADA（监控与数据采集系统）。十机求和按原生 10 分钟广西研究代理计分。",
-        "研究台账 §1、§8、§13   /   official_site_accuracy = null"),
-    3: ("V1–V8 统一理论框架",
-        "在发布边界内增加风场信息，用场站偏置约束代价函数，并以训练内证据约束模型与融合。",
-        "研究台账 §3、§4、§6、§7、§10   /   验证选型期 2025-10-20 至 2026-04-19"),
+    2: ("预测架构与数据集",
+        "十台风机共用数据底座，超短期、日前和中期分别建模。",
+        "W49 十机数据记录 §1、§11   /   V1–V8 研究台账 §1、§13"),
+    3: ("广西评分与验证口径",
+        "用十机求和的原生 10 分钟功率计算研究代理分数，按共同完整日比较方案。",
+        "研究台账 §1、§4、§8、§13   /   official_site_accuracy = null"),
     4: ("三类预测任务的输入、输出与发布因果",
         "以 2026-04-15 为目标日。历史观测按各任务的截止规则进入模型，未来窗口用同一时刻的实测评分。",
         "研究台账 §3、§4、§10–12   /   缺口保留掩码   /   容量、标准化、早停及融合校准在训练侧拟合"),
@@ -660,9 +660,12 @@ def cover(slide):
     slide.replace(4, "项目阶段汇报   ·   2026 W50", 12, WHITE, True, "ctr")
     title = slide.replace(5, f"广西十机风电功率预测：\n{REPORT_TITLE}", 35, WHITE, True)
     set_position(title.find("p:spPr/a:xfrm", NS), .82, 1.89, 7.05, 1.42)
-    subtitle = slide.replace(6, "超短期、日前与中期三类预测的实证结果与方法总结", 17, "#F4ECF7")
+    subtitle = slide.replace(6, "超短期 10–240 分钟  ·  日前 D+1  ·  中期 D+1～D+7", 17, "#F4ECF7")
     set_position(subtitle.find("p:spPr/a:xfrm", NS), .86, 3.35, 7.05, .40)
-    slide.replace(8, "汇报人  孙华海", 15, "#F4ECF7")
+    slide.box(.88, 4.24, 6.82, .31, "预测架构   机组实测与天气预报接入三类预测模型", size=13.5, color=WHITE)
+    slide.box(.88, 4.66, 6.82, .31, "数据划分   678 天训练、182 天验证、183 天封存测试", size=13.5, color=WHITE)
+    presenter = slide.replace(8, "汇报人  孙华海", 12, "#F4ECF7")
+    set_position(presenter.find("p:spPr/a:xfrm", NS), .86, 5.28, 4.0, .30)
     slide.replace(9, "2026 年 12 月", 12, "#F4ECF7")
 
 
@@ -692,44 +695,77 @@ def caption(slide, value, *, y=6.71, x=LEFT, w=CONTENT, size=11):
     slide.box(x, y, w, .25, value, size=size, color=AXIS)
 
 
-def page_geometry(slide):
-    slide.card(LEFT, TOP, HALF, 4.84, "训练、验证与封存时间窗")
-    slide.card(SECOND, TOP, HALF, 4.84, "广西误差相对权重")
-    slide.pill(LEFT + HALF - 1.80, TOP + .17, 1.54, "装机 52.16 MW",
+def page_architecture(slide):
+    left_w = 6.30
+    x = LEFT + left_w + GAP
+    right_w = RIGHT - x
+    slide.card(LEFT, TOP, left_w, 4.94, "从原始输入到三类功率预测")
+    slide.card(x, TOP, right_w, 4.94, "训练、验证与封存时间窗")
+    slide.pill(x + right_w - 1.79, TOP + .17, 1.54, "装机 52.16 MW",
                color=PURPLE, fill=PALE_PURPLE)
-    slide.plot("periods", chart_periods, LEFT + .11, 2.31, HALF - .26, 3.45,
+    slide.plot("periods", chart_periods, x + .08, 2.54, right_w - .24, 3.46,
                "训练 678 天、验证 182 天、封存测试 183 天")
-    slide.plot("weight", chart_weight, SECOND + .23, 2.24, HALF - .46, 3.69,
-               "以满发权重为 1，20% 及以下出力的相对平方权重为 25")
-    caption(slide, "10 台机组    8 × 5.27 MW + 2 × 5.0 MW", y=6.06, x=LEFT + .24, w=HALF - .48)
-    caption(slide, "误差按 max(P_true, 0.2C) 归一化，C 为容量。", y=6.06, x=SECOND + .24, w=HALF - .48)
-    caption(slide, "门禁联合核对准确率、达标日、整体与中段 RMSE（均方根误差）及中段负 Bias。")
+    caption(slide, "2025-10-19 为拟合间隔，仅作为可见历史。", y=6.14, x=x + .23, w=right_w - .45)
 
+    diagram_left = LEFT + .23
+    diagram_w = left_w - .46
+    center = diagram_left + diagram_w / 2
+    input_w = (diagram_w - .18) / 2
+    slide.box(center - (diagram_w + .18) / 4, 3.39, (diagram_w + .18) / 2, 1/72, fill=MUTED)
+    slide.box(center, 3.39, 1/72, .25, fill=MUTED)
+    for i, (title, detail) in enumerate((
+        ("机组 SCADA 实测", "10 台 · 1,441,296 条原始记录"),
+        ("数值天气预报", "GFS / IFS ENS / GEFS"),
+    )):
+        xx = diagram_left + i * (input_w + .18)
+        slide.box(xx + input_w / 2, 3.12, 1/72, .28, fill=MUTED)
+        slide.card(xx, 2.38, input_w, .76)
+        slide.box(xx + .14, 2.51, input_w - .28, .22, title, size=12.5, bold=True, align="ctr")
+        slide.box(xx + .14, 2.82, input_w - .28, .20, detail, size=10.3, color=AXIS, align="ctr")
 
-def page_framework(slide):
-    rows = (
-        ("信息增量", "IFS ENS 51 成员、GEFS 31 成员\n3×3 空间梯度与机舱实时同化",
-         "IFS ENS 点统计", "日前 +2.996 pp   /   D+4 +3.220 pp"),
-        ("考核几何对齐", "广西反比主损失、场站 Smooth L1 锚定\n日前高风低发训练样本权重 ×0.25",
-         "V3 加入 1.0 锚定", "中段 Bias  −4.495 至 −3.791 MW"),
-        ("小样本容量正则", "约 11 万参数 DayTransformer\n冻结 OOF / 逐提前量软融合，30 天扩展重训",
-         "超短期 30 天扩展重训", "V2 单步 +0.199 pp［+0.051, +0.341］"),
+    slide.box(center, 4.42, 1/72, .33, fill=MUTED)
+    branch_w = (diagram_w - .36) / 3
+    branch_span = 2 * (branch_w + .18)
+    slide.box(center - branch_span / 2, 4.74, branch_span, 1/72, fill=MUTED)
+    slide.card(diagram_left, 3.64, diagram_w, .80)
+    slide.box(diagram_left, 3.76, diagram_w, .25, "时空对齐与按截止取数", size=13.4, bold=True, align="ctr")
+    slide.box(diagram_left, 4.11, diagram_w, .20, "PostgreSQL 数据快照 · 清洗重复键 · 保留缺失掩码",
+              size=10.9, color=AXIS, align="ctr")
+    products = (
+        ("超短期", "10–240 分钟", "持续法 + 残差网络"),
+        ("日前", "D+1", "树模型 + 日序列网络"),
+        ("中期", "D+1～D+7", "按提前日融合"),
     )
-    slide.box(LEFT + .02, 1.70, CONTENT, .22, "建模主线", size=11, color=GRAY, bold=True)
-    slide.box(4.23, 1.70, 4.14, .22, "核心机制", size=11, color=GRAY, bold=True)
-    slide.box(8.87, 1.70, 3.25, .22, "代表性配对证据", size=11, color=GRAY, bold=True)
-    for i, (name, mechanism, context, evidence) in enumerate(rows, 1):
-        y = 1.99 + (i - 1) * 1.31
-        slide.card(LEFT, y, CONTENT, 1.11)
-        slide.pill(.88, y + .355, .53, f"{i:02d}", color=PURPLE, fill=PALE_PURPLE, h=.40, size=13)
-        slide.box(1.61, y + .23, .75/72, .65, fill=GRID)
-        slide.box(1.83, y + .28, 2.26, .53, name, size=17.3, bold=True)
-        slide.box(4.23, y + .26, 4.48, .60, mechanism, size=13.4)
-        slide.box(8.87, y + .15, 3.58, .81, fill=PALE_TEAL, radius=15)
-        slide.box(9.02, y + .25, 3.28, .23, context, size=10.8, color=TEAL, align="ctr")
-        slide.box(9.02, y + .55, 3.28, .23, evidence, size=11.7, color=TEAL, bold=True, align="ctr")
-    caption(slide, "GFS 为美国全球预报系统，IFS ENS 为欧洲中期天气预报中心集合，GEFS 为美国全球集合预报系统。", y=6.11)
-    caption(slide, "OOF 来自训练内前向折的折外预测。右侧增益对应各自的配对，适用于各自的对照范围。", y=6.48)
+    for i, (task, horizon, model) in enumerate(products):
+        xx = diagram_left + i * (branch_w + .18)
+        slide.box(xx + branch_w / 2, 4.74, 1/72, .27, fill=MUTED)
+        slide.card(xx, 5.00, branch_w, .91)
+        slide.box(xx, 5.10, branch_w, .25, task, size=12.8, color=PURPLE, bold=True, align="ctr")
+        slide.box(xx, 5.40, branch_w, .18, horizon, size=10.7, bold=True, align="ctr")
+        slide.box(xx, 5.66, branch_w, .17, model, size=9.8, color=AXIS, align="ctr")
+    caption(slide, "原生 10 分钟输出   /   中期重点考核 D+4", y=6.14, x=diagram_left, w=diagram_w)
+    caption(slide, "SCADA 为监控与数据采集系统。十台机组标称容量合计为 8 × 5.27 MW + 2 × 5.0 MW。")
+
+
+def page_scoring(slide):
+    slide.card(LEFT, TOP, HALF, 4.94, "广西误差相对权重")
+    slide.plot("weight", chart_weight, LEFT + .23, 2.30, HALF - .46, 3.69,
+               "以满发权重为 1，20% 及以下出力的相对平方权重为 25")
+    caption(slide, "误差按 max(P_true, 0.2C) 归一化，C 为容量。", y=6.13, x=LEFT + .24, w=HALF - .48)
+    slide.card(SECOND, TOP, HALF, 4.94, "训练、选型与独立检验")
+    steps = (
+        ("训练集", "拟合标准化、容量代理、早停及融合权重。\n日前早期对高风低发训练记录使用 0.25 倍权重。"),
+        ("验证集", "在相同有效点和共同完整日比较。\n同时看准确率、达标日、整体与中段 RMSE、负 Bias。"),
+        ("独立测试", "冻结 V1 后一次验收，随后封存。\nV2–V8 的选型结论均来自验证集。"),
+    )
+    for i, (title, detail) in enumerate(steps):
+        y = 2.32 + i * 1.31
+        xx = SECOND + .23
+        if i:
+            slide.box(xx, y - .13, HALF - .46, .75/72, fill=GRID)
+        slide.box(xx, y, HALF - .46, .32, title, size=14.5, color=PURPLE, bold=True)
+        slide.box(xx, y + .39, HALF - .46, .59, detail, size=12.6, color=AXIS)
+    caption(slide, "正式场站口径还需并网点 15 分钟实测和核定容量。")
 
 
 def page_causality(slide):
@@ -959,8 +995,9 @@ def template_examples(slide, index):
 # One substantial narration and one or two audience questions per slide.
 NOTES = (
     (
-        "今天汇报广西十台风机 V1–V8 的阶段验证结果。三类产品分别解决未来十分钟至四小时、次日整日和第 4 日的功率预测问题。"
-        "我会先讲业务起报边界和考核公式，再从验证曲线讲清每一代的有效改动，最后用反证和 V8 零调参复核说明交付取舍。"
+        "今天汇报广西十台风机 V1–V8 的阶段验证结果。我们把机组实测和天气预报接到三类任务上，"
+        "分别预测未来十分钟至四小时、次日整日和未来一至七天，中期重点看第 4 日。"
+        "先介绍数据怎样进入预测流水线，以及 678 天训练、182 天验证、183 天封存测试的划分，再讲各代的改动和 V8 复核。"
         "指标统一按场站十机求和的原生 10 分钟研究代理口径展示。V1 的一次验收与后续各代验证选型在汇报中分开展示。",
         (
             ("三类产品是否共用一个预测模型？",
@@ -968,31 +1005,31 @@ NOTES = (
         ),
     ),
     (
-        "左图按时间顺序给出 678 天训练、182 天验证和 183 天封存测试。实测功率是风机监控与数据采集系统记录的实际有功功率，"
-        "十台机组型号标称容量合计 52.16 MW。独立检验指先冻结方案，再对未参与选型的时间窗做一次评分。"
-        "右图把考核分母 max(P_true, 0.2C) 的反比平方乘以 C 的平方，令满发权重为 1。对相同大小的绝对功率误差，"
-        "容量 20% 及以下的平方项权重为满发的 25 倍。平均绝对误差（MAE）是误差绝对值的均值，均方根误差（RMSE）"
-        "是误差平方均值的平方根，Bias 为预测减实测的平均值。我们同时看日均准确率和达标天数，以及整体和中段的 RMSE、"
-        "中段负 Bias，避免低出力的得分改善掩盖中出力欠预测。",
+        "左边是数据到预测的流程。SCADA 是风机监控与数据采集系统，交付的 30 个文件共含 1,441,296 条原始十分钟记录，"
+        "十台机组标称容量合计 52.16 MW。数值天气预报来源包括美国全球预报系统 GFS、欧洲中期天气预报中心集合 IFS ENS"
+        "和美国全球集合预报系统 GEFS，本轮分别用到 IFS ENS 的 51 个成员和 GEFS 的 31 个成员。"
+        "时空对齐后，从 PostgreSQL 快照按各任务截止取数并保留缺失掩码。超短期融合持续法与残差网络，"
+        "日前融合 LightGBM 和 DayTransformer，中期在未来七天上按提前日融合，重点看 D+4。"
+        "右边是 678 天训练、182 天验证和 183 天封存测试。2025 年 10 月 19 日只作为后续可见历史。",
         (
-            ("为什么 20% 以下的曲线是平台？", "分母有 0.2 倍容量的下限。出力继续降低时，平方权重维持 25 倍。"),
-            ("为什么容量齐了仍不能报正式场站准确率？",
-             "52.16 MW 是机组型号的标称合计。正式口径要求并网点 15 分钟实测和核定容量，当前字段保持 null。"),
+            ("这些 SCADA 记录都进入了模型吗？",
+             "1,441,296 条是交付的原始行数。清洗时归并重复机组时刻键，训练与评分按各任务的有效点和完整日计算。"),
+            ("为什么此处有 183 天测试，但报告中的共同完整日更少？",
+             "183 是留出期的日历长度，配对评分只使用同一任务下实测和两侧预测都完整的日期。"),
         ),
     ),
     (
-        "上面先列出数值天气预报的三个来源。第一条主线增加截止前可获得的风场信息。集合的均值和离散度描述大尺度不确定性，"
-        "3×3 梯度提供上游变化，机舱风速给超短期提供本地初值。第二条主线在广西反比损失外，用场站 Smooth L1 把"
-        "中段偏差拉回实际功率水平。日前早期另对高风低发训练样本使用 0.25 倍软权重。第三条主线用约 11 万参数的"
-        "DayTransformer、训练内折外预测确定的冻结权重，以及按 30 天扩展的可见训练窗控制选型自由度。"
-        "右侧数字各有自己的配对实验，分别量化整组天气输入、单独锚定和扩展重训的效果。",
+        "左图按考核分母 max(P_true, 0.2C) 的反比平方计算，以满发权重为 1。"
+        "对相同大小的功率误差，出力在容量 20% 及以下时，平方项权重是满发的 25 倍。"
+        "平均绝对误差（MAE）是绝对误差的均值，均方根误差（RMSE）是均方误差的平方根，Bias 为预测减实测的均值。"
+        "验证同时查看整体和中段 RMSE 与负 Bias，以识别中段持续欠预测。"
+        "训练侧用前向折的折外预测（OOF）校准融合。超短期 V2 的 30 天扩展重训在验证期同样本配对中增加 0.199 pp，"
+        "95% 区间为 [+0.051, +0.341] pp。V1 冻结后仅验收一次，后续选型都在验证集完成。",
         (
-            ("0.25 降权为什么和后面的软降权淘汰能同时成立？",
-             "0.25 属于早期日前训练中 GFS 风速至少 8 m/s 且功率不超过容量 2% 的记录。"
-             "V4 超短期用机舱风速包络估计健康度，降权对象和损失位置不同，两版在超短期都未提高准确率。"),
-            ("为什么冻结 OOF 权重？",
-             "OOF 是训练内前向折的折外预测。可用完整日约 25–26 个，反复重标定会增加不稳定性，"
-             "V4 与 V7 的配对结果已显示达标日或误差退化。"),
+            ("为什么 20% 以下的曲线是平台？",
+             "分母的下限为 0.2 倍容量。出力继续降低时，平方权重维持 25 倍。"),
+            ("为什么现在报的是研究代理分数？",
+             "52.16 MW 是机组型号的标称合计。正式口径需要并网点 15 分钟实测和核定容量。"),
         ),
     ),
     (
@@ -1271,7 +1308,7 @@ def build_report(originals, font):
     cover(first)
     save_page(parts, originals, first, 1, *NOTES[0])
     pages = (
-        page_geometry, page_framework, page_causality, page_evolution, page_ultra_short,
+        page_architecture, page_scoring, page_causality, page_evolution, page_ultra_short,
         page_day_ahead, page_midterm, page_independent, page_ablations, page_v8, page_closure,
     )
     for page, draw in enumerate(pages, 2):
