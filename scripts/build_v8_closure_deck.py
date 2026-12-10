@@ -1,4 +1,4 @@
-"""Build the W50 closure deck with: uv run python scripts/build_v8_closure_deck.py.
+"""Build the W50 progress report with: uv run python scripts/build_v8_closure_deck.py.
 
 Evidence is frozen to the ca7230b research record, §§1–13. Figures use only the
 published aggregates and the versioned alpha configuration. No database or run
@@ -26,9 +26,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / ".agents/skills/wind-forecast-report/assets/template.pptx"
+REPORT_TITLE = "V1–V8 算法框架与阶段验证"
 OUTPUT = (
     ROOT / "周进展/2026-W50（12-07～12-13）/归档"
-    / "W50_孙华海_风电功率预测_V1-V8算法框架与结题汇报.pptx"
+    / "W50_孙华海_风电功率预测_V1-V8算法框架与阶段验证.pptx"
 )
 ALPHA_CONFIG = ROOT / "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json"
 
@@ -561,10 +562,10 @@ def set_fill(shape, color):
 
 
 def cover(slide):
-    slide.replace(4, "阶段结题汇报   ·   2026 W50", 12, WHITE, True, "ctr")
-    title = slide.replace(5, "广西十机风电功率预测：\nV1–V8 算法框架与结题汇报", 35, WHITE, True)
+    slide.replace(4, "项目阶段汇报   ·   2026 W50", 12, WHITE, True, "ctr")
+    title = slide.replace(5, f"广西十机风电功率预测：\n{REPORT_TITLE}", 35, WHITE, True)
     set_position(title.find("p:spPr/a:xfrm", NS), .82, 1.89, 7.05, 1.42)
-    subtitle = slide.replace(6, "超短期、日前与中期三类预测的全周期实证与方法论总结", 17, "#F4ECF7")
+    subtitle = slide.replace(6, "超短期、日前与中期三类预测的实证结果与方法总结", 17, "#F4ECF7")
     set_position(subtitle.find("p:spPr/a:xfrm", NS), .86, 3.35, 7.05, .40)
     slide.replace(8, "汇报人  孙华海", 15, "#F4ECF7")
     slide.replace(9, "2026 年 12 月", 12, "#F4ECF7")
@@ -713,7 +714,7 @@ def page_v8(slide, directory):
 def page_closure(slide):
     cards = (
         ("方法论资产", "按发布边界增加信息\n按广西误差权重对齐目标\n用精度与偏置双门禁复核"),
-        ("最终验证成绩", "超短期  75.219%\n日前 D+1  59.557%\n中期 D+4  56.835%"),
+        ("当前验证成绩", "超短期  75.219%\n日前 D+1  59.557%\n中期 D+4  56.835%"),
         ("工程可复现底座", "冻结配置与数据快照\n同样本报告与门禁收据\n关闭开关可逐字节复核"),
     )
     for i, (label, detail) in enumerate(cards):
@@ -809,18 +810,18 @@ FRAMES = {
         "研究台账 §11–13  /  验证期 182 天  /  耗时为 RTX 4060 上的历史整轮记录",
     ),
     12: (
-        "结题总结与下一阶段物理突破方向",
+        "阶段总结与后续物理突破方向",
         "当前交付冻结三类验证选型，后续从气象分辨率、调度标记与新时间窗补齐证据。",
         "后续验证",
         "先量化局地风场与可用度信息是否改善共同样本，再以新未见窗口做前瞻检验。",
-        "研究台账 §10–13  /  终态为 10 分钟研究代理  /  正式场站准确率字段保持 null",
+        "研究台账 §10–13  /  采用原生 10 分钟研究代理  /  正式场站准确率字段保持 null",
     ),
 }
 
 # One substantial narration and one or two audience questions per slide.
 NOTES = (
     (
-        "今天汇报广西十台风机的阶段结题结果。三类产品分别解决未来十分钟至四小时、次日整日和第 4 日的功率预测问题。"
+        "今天汇报广西十台风机 V1–V8 的阶段验证结果。三类产品分别解决未来十分钟至四小时、次日整日和第 4 日的功率预测问题。"
         "我会先讲业务起报边界和考核公式，再从验证曲线讲清每一代的有效改动，最后用反证和 V8 零调参复核说明交付取舍。"
         "指标统一按场站十机求和的原生 10 分钟研究代理口径展示。V1 的一次验收与后续各代验证选型在汇报中分开展示。",
         (
@@ -1053,7 +1054,7 @@ def presentation_parts(parts):
         prop.text = "12"
     parts["docProps/app.xml"] = xml(app)
     core = ET.Element(tag("cp:coreProperties"))
-    add(core, "dc:title").text = "广西十机风电功率预测：V1–V8 算法框架与结题汇报"
+    add(core, "dc:title").text = f"广西十机风电功率预测：{REPORT_TITLE}"
     add(core, "dc:creator").text = "孙华海"
     parts["docProps/core.xml"] = xml(core)
 
