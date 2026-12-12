@@ -108,9 +108,17 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or document["data"]["gfs"]["cycle_utc"] != 18
                 or not any(model["type"] == "day_transformer" for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
+    operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys()
+    if operational and (task != "day_ahead" or "ifs_ens" not in document["data"]):
+        raise ValueError("Operational 12Z wind requires a D+1 IFS ENS baseline")
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task != "day_ahead":
             raise ValueError("Local IFS wind correction requires D+1 forecasts")
+        if "local_wind_blend" in ifs and (
+            not ifs.get("local_wind_correction") or "frozen_weights" not in ensemble
+            or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
+        ):
+            raise ValueError("Local wind blending requires local correction and frozen turbine ensembles")
         expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)
         if (ifs["context_leads"] != expected_lead or document["model"]["type"] != "lightgbm"
                 or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))

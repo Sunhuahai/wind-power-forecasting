@@ -390,6 +390,18 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     return DayAheadForecast(forecast.transpose(0, 2, 1).reshape(power.shape), None, fits)
 
 
+def blend_local_wind(reference, corrected, capacity_kw, mode):
+    """Back off the corrected branch at low *predicted* fleet power, not observed power."""
+    if mode not in ("equal", "power_ramp") or not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("Expected a registered blend and a positive training capacity")
+    if reference.shape != corrected.shape or reference.ndim != 2:
+        raise ValueError("Expected matching time-by-turbine forecasts")
+    share = .5
+    if mode == "power_ramp":
+        share *= np.clip(reference.sum(axis=1, keepdims=True) / (.2 * capacity_kw), 0., 1.)
+    return reference + share * (corrected - reference)
+
+
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
     *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None, ifs_weather=None,
@@ -398,8 +410,22 @@ def fit_day_ahead(
     turbines = document["data"]["turbines"]
     settings = document["model"]
     if settings.get("ensemble"):
-        return _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
-                             spatial_weather, ifs_weather)
+        result = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                               spatial_weather, ifs_weather)
+        mode = document["data"].get("ifs_ens", {}).get("local_wind_blend")
+        if not mode:
+            return result
+        # _load_day_ahead appends exactly one local speed channel, after all common weather.
+        reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                                  spatial_weather, ifs_weather[..., :-1])
+        if reference.fleet_kw is not None or result.fleet_kw is not None:
+            raise ValueError("Local wind blending requires turbine-sum forecasts")
+        capacity = training_capacity_kw(power[schedule[0].training].sum(axis=1))
+        blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
+        result.fits[0]["local_wind_blend"] = {
+            "mode": mode, "capacity_kw": capacity, "reference_fits": reference.fits,
+        }
+        return DayAheadForecast(blended, None, result.fits)
     if settings["type"] == "day_transformer":
         if ifs_weather is not None:
             spatial_weather = (ifs_weather if spatial_weather is None

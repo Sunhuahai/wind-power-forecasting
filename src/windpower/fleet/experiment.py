@@ -32,6 +32,7 @@ from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_spatial_context
+from windpower.fleet.ifs_oper_archive import load_oper_context
 from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
 from windpower.fleet.rolling_weather import load_rolling_gfs_spatial, load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
 from windpower.fleet.runners import source_commit
@@ -99,6 +100,19 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
     ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash,
                                                                gfs_context=context)
+    for source, model in (("ifs_oper_12z", "ifs"), ("aifs_single_12z", "aifs-single")):
+        snapshot = data.get(f"{source}_snapshot")
+        if not snapshot:
+            continue
+        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model)
+        # This source supplies only the target day, not the six-hour prefix and suffix.
+        known = np.isfinite(oper[:, 6:30]).all(axis=-1)
+        audit[f"{source}_coverage"] = {
+            "expected_days": len(known), "complete_days": int(known.all(axis=1).sum()),
+            "expected_target_hours": known.size, "covered_target_hours": int(known.sum()),
+        }
+        weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
+        ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):
         scada = data["scada"]
         wind, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,

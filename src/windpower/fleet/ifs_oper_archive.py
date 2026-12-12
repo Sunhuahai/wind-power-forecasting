@@ -1,0 +1,252 @@
+"""Resumable D+1 archive of ECMWF Open Data operational 12Z 100 m wind.
+
+Run with uv run --with eccodes --with "httpx[socks]" python -m windpower.fleet.ifs_oper_archive.
+Only point-neighbourhood summaries and object provenance are persisted.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime
+from email.utils import parsedate_to_datetime
+import hashlib
+import json
+from pathlib import Path
+from time import sleep
+
+import numpy as np
+
+from windpower.fleet.data import DAY, GFS_CONTEXT_HOURS, day_times
+
+STORE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
+CACHE = Path("runs/ifs_oper_12z")
+AIFS_CACHE = Path("runs/aifs_single_12z")
+GRID = (24.75, 109.75)
+# Target midnight is +28h. The two outer native hours bracket the 24 target hours.
+LEADS = tuple(range(27, 52, 3))
+AIFS_LEADS = tuple(range(24, 55, 6))
+SOURCES = {"ifs": date(2024, 3, 7), "aifs-single": date(2025, 2, 27)}
+VALIDATION_STOP = date(2026, 4, 20)
+
+
+def archive_settings(model):
+    if model == "ifs":
+        return CACHE, LEADS
+    if model == "aifs-single":
+        return AIFS_CACHE, AIFS_LEADS
+    raise ValueError("Unknown ECMWF operational model")
+
+
+def object_key(target, lead, model="ifs"):
+    issued, _, _ = day_times(target, 12)
+    stamp = issued.strftime("%Y%m%d")
+    return f"{stamp}/12z/{model}/0p25/oper/{stamp}120000-{lead}h-oper-fc"
+
+
+def wind_ranges(index, target, lead, model="ifs"):
+    issued, _, _ = day_times(target, 12)
+    fields = {}
+    for line in index.splitlines():
+        row = json.loads(line)
+        name = row["param"]
+        if name not in ("100u", "100v"):
+            continue
+        if (row["date"] != issued.strftime("%Y%m%d") or row["time"] != "1200"
+                or row["type"] != "fc" or row["stream"] != "oper" or row["levtype"] != "sfc"
+                or row["class"] != ("od" if model == "ifs" else "ai")
+                or int(row["step"]) != lead or name in fields):
+            raise ValueError("Mismatched or duplicate ECMWF operational field")
+        start, size = row["_offset"], row["_length"]
+        if start < 0 or not 0 < size <= 8_000_000:
+            raise ValueError("Unexpected ECMWF range size")
+        fields[name] = (start, start + size - 1)
+    if len(fields) != 2:
+        raise ValueError("Missing ECMWF 100 m wind")
+    return fields
+
+
+def decode_tile(message, target, lead, component):
+    import eccodes as ec
+
+    issued, _, _ = day_times(target, 12)
+    handle = ec.codes_new_from_message(message)
+    try:
+        expected = dict(dataDate=int(issued.strftime("%Y%m%d")), dataTime=1200, step=lead,
+                        typeOfLevel="heightAboveGround", level=100, Ni=1440, Nj=721, scanningMode=0,
+                        latitudeOfFirstGridPointInDegrees=90., iDirectionIncrementInDegrees=.25,
+                        jDirectionIncrementInDegrees=.25, totalLength=len(message))
+        if (any(ec.codes_get(handle, k) != v for k, v in expected.items())
+                or ec.codes_get(handle, "shortName") not in (component, component[-1])):
+            raise ValueError("Unexpected GRIB time, component or grid")
+        centre = ec.codes_grib_find_nearest(handle, *GRID)[0]
+        if (centre["lat"], centre["lon"]) != GRID:
+            raise ValueError("ECMWF grid differs from registered grid")
+        indices = centre["index"] + np.arange(-1, 2)[:, None] * 1440 + np.arange(-1, 2)
+        values = np.asarray(ec.codes_get_elements(handle, "values", indices.ravel().tolist()))
+        if not np.isfinite(values).all() or np.max(abs(values)) > 150:
+            raise ValueError("Missing or invalid ECMWF wind vector")
+        return values.reshape(3, 3)
+    finally:
+        ec.codes_release(handle)
+
+
+def fetch_tile(client, target, lead, model="ifs"):
+    issued, _, cutoff = day_times(target, 12)
+    key = object_key(target, lead, model)
+    index = client.get(f"{STORE}/{key}.index").raise_for_status()
+    ranges = wind_ranges(index.content, target, lead, model)
+    version = None
+    tiles, digests = [], {}
+    for name in ("100u", "100v"):
+        start, end = ranges[name]
+        headers = {"Range": f"bytes={start}-{end}"}
+        with client.stream("GET", f"{STORE}/{key}.grib2", headers=headers) as response:
+            response.raise_for_status()
+            if response.status_code != 206 or not response.headers["Content-Range"].startswith(f"bytes {start}-{end}/"):
+                raise ValueError("ECMWF object did not honour requested byte range")
+            modified = parsedate_to_datetime(response.headers["Last-Modified"])
+            etag = response.headers["ETag"]
+            if not issued <= modified <= cutoff:
+                raise ValueError(f"ECMWF object outside publication window: {modified}")
+            if version is not None and version != (etag, modified):
+                raise ValueError("ECMWF object changed between ranges")
+            version = (etag, modified)
+            message = response.read()
+        if len(message) != end - start + 1:
+            raise ValueError("Truncated GRIB message")
+        tiles.append(decode_tile(message, target, lead, name))
+        digests[name] = hashlib.sha256(message).hexdigest()
+    return {"key": key, "issued": issued.isoformat(), "modified": modified.isoformat(), "etag": etag,
+            "ranges": ranges, "sha256": digests, "grid": GRID, "wind": np.stack(tiles, axis=-1).tolist()}
+
+
+def tile_path(target, lead, model="ifs"):
+    cache, _ = archive_settings(model)
+    return cache / target.isoformat() / f"{lead:03d}.json"
+
+
+def download(client, target, lead, model="ifs"):
+    import httpx
+
+    path = tile_path(target, lead, model)
+    for attempt in range(4):
+        try:
+            row = fetch_tile(client, target, lead, model)
+            break
+        except httpx.HTTPError as exc:
+            if attempt == 3 or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
+                raise
+            sleep(3 * 2 ** attempt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    tmp.write_text(json.dumps(row, allow_nan=False))
+    tmp.replace(path)
+
+
+def checked_wind(row, target, lead, model="ifs"):
+    issued, _, cutoff = day_times(target, 12)
+    if (row["key"] != object_key(target, lead, model) or tuple(row["grid"]) != GRID
+            or row["issued"] != issued.isoformat() or not row["etag"]
+            or not issued <= datetime.fromisoformat(row["modified"]) <= cutoff
+            or set(row["sha256"]) != {"100u", "100v"}):
+        raise ValueError(f"Invalid ECMWF 12Z provenance for {target} f{lead:03d}")
+    tile = np.asarray(row["wind"], dtype=float)
+    if tile.shape != (3, 3, 2) or not np.isfinite(tile).all() or np.max(abs(tile)) > 150:
+        raise ValueError("Invalid ECMWF 12Z tile")
+    return tile
+
+
+def freeze_archive(first, stop, model="ifs"):
+    """Pin a sparse archive so new downloads cannot silently change previous runs."""
+    if not first < stop <= VALIDATION_STOP:
+        raise ValueError("Invalid ECMWF archive period")
+    cache, leads = archive_settings(model)
+    rows = []
+    for i in range((stop - first).days):
+        target = first + i * DAY
+        for lead in leads:
+            path = tile_path(target, lead, model)
+            if path.is_file():
+                row = json.loads(path.read_bytes())
+                checked_wind(row, target, lead, model)
+                rows.append([target.isoformat(), lead, row])
+    if not rows:
+        raise ValueError("No ECMWF 12Z tiles to freeze")
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    path = cache / "snapshots" / f"{digest}.json"
+    path.parent.mkdir(exist_ok=True)
+    if not path.exists():
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(payload)
+        tmp.replace(path)
+    return digest, len(rows)
+
+
+def load_oper_context(snapshot, grid, first, stop, model="ifs"):
+    """Return 12Z central U, V, speed. Missing leads never borrow another cycle."""
+    if tuple(grid) != GRID or not first < stop <= VALIDATION_STOP:
+        raise ValueError("ECMWF 12Z only supports the registered validation grid and period")
+    cache, leads = archive_settings(model)
+    payload = (cache / "snapshots" / f"{snapshot}.json").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != snapshot:
+        raise ValueError("ECMWF 12Z snapshot checksum mismatch")
+    native = np.full(((stop - first).days, len(leads), 2), np.nan)
+    for stamp, lead, row in json.loads(payload):
+        target = date.fromisoformat(stamp)
+        if first <= target < stop:
+            index = (target - first).days, leads.index(lead)
+            if np.isfinite(native[index]).any():
+                raise ValueError("Duplicate ECMWF 12Z target and lead")
+            native[index] = checked_wind(row, target, lead, model)[1, 1]
+    if not np.isfinite(native).any():
+        raise ValueError("No overlapping ECMWF 12Z forecast data")
+    # Local 00:00–23:00 = f028–051. Keep non-target context masked.
+    step = leads[1] - leads[0]
+    lower, part = np.divmod(np.arange(28, 52) - leads[0], step)
+    before, after = native[:, lower], native[:, lower + (part > 0)]
+    uv = before + (after - before) * (part[None, :, None] / step)
+    out = np.full((len(native), len(GFS_CONTEXT_HOURS), 3), np.nan)
+    out[:, 6:30, :2] = uv
+    out[:, 6:30, 2] = np.hypot(uv[..., 0], uv[..., 1])
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=SOURCES, default="ifs")
+    parser.add_argument("--first", type=date.fromisoformat)
+    parser.add_argument("--stop", type=date.fromisoformat, default=VALIDATION_STOP)
+    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--freeze", action="store_true", help="Pin available tiles without network access")
+    args = parser.parse_args()
+    args.first = args.first or SOURCES[args.model]
+    _, leads = archive_settings(args.model)
+    if not date(2023, 12, 11) <= args.first < args.stop <= VALIDATION_STOP or not 1 <= args.workers <= 12:
+        parser.error("Require training/validation target days only and 1–12 workers")
+    if args.freeze:
+        digest, count = freeze_archive(args.first, args.stop, args.model)
+        print(json.dumps({"snapshot": digest, "tiles": count}))
+        return
+    import httpx
+
+    jobs = [(args.stop - i * DAY, lead) for i in range(1, (args.stop - args.first).days + 1)
+            for lead in leads if not tile_path(args.stop - i * DAY, lead, args.model).exists()]
+    print(f"Pending tiles: {len(jobs)}", flush=True)
+    failures = 0
+    with httpx.Client(timeout=45) as client, ThreadPoolExecutor(args.workers) as pool:
+        pending = {pool.submit(download, client, *job, args.model): job for job in jobs}
+        for n, future in enumerate(as_completed(pending), 1):
+            try:
+                future.result()
+            except Exception as exc:
+                failures += 1
+                print("Failed", *pending[future], repr(exc), flush=True)
+            if n % 50 == 0 or n == len(jobs):
+                print(f"Processed {n}/{len(jobs)}, failures {failures}", flush=True)
+    if failures:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

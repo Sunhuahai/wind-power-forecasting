@@ -74,3 +74,52 @@ def test_local_ifs_wind_is_d1_only_and_disabled_by_default(monkeypatch):
     monkeypatch.setattr(experiment, "read_scada_matrix", lambda *a, **kw: pytest.fail("unexpected SCADA read"))
     baseline = experiment._load_day_ahead(original, start, end)
     assert baseline[2] == "base" and baseline[6] is ensemble and baseline[7] == {}
+
+
+def test_local_blend_gate_is_fleet_shared_and_bound_by_half():
+    from windpower.fleet.experiment_training import blend_local_wind
+
+    reference = np.array([[0., 0.], [1., 9.], [10., 10.], [30., 40.], [np.nan, 4.]])
+    corrected = reference + [4., -2.]
+    np.testing.assert_allclose(blend_local_wind(reference, corrected, 100., "power_ramp"),
+                               [[0., 0.], [2., 8.5], [12., 9.], [32., 39.], [np.nan, np.nan]])
+    np.testing.assert_allclose(blend_local_wind(reference, corrected, 100., "equal"),
+                               (reference + corrected) / 2)
+    with pytest.raises(ValueError, match="matching"):
+        blend_local_wind(reference, corrected[:1], 100., "equal")
+
+
+def test_local_blend_is_strictly_frozen_and_requires_correction():
+    folder = Path("configs/experiments")
+    cfg = json.loads((folder / "v10_d1_01_ifs_equal.json").read_text())
+    for key, value in [("local_wind_correction", False), ("local_wind_blend", "by_actual")]:
+        raw = json.loads(json.dumps(cfg))
+        raw["data"]["ifs_ens"][key] = value
+        with pytest.raises(ValueError, match="Local wind blending|local_wind_blend"):
+            parse_experiment_config(json.dumps(raw).encode())
+    del cfg["model"]["ensemble"]["frozen_weights"]
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(cfg).encode())
+
+
+def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    cfg = parse_experiment_config(Path("configs/experiments/v10_d1_02_ifs_power_ramp.json").read_bytes())
+    weather = np.arange(2 * 36 * 13).reshape(2, 36, 13)
+    seen = []
+
+    def fit(config, power, gfs, schedule, online, lead, sequence, spatial, ifs):
+        seen.append(ifs)
+        value = 2. if ifs.shape[-1] == 13 else 1.
+        return training.DayAheadForecast(np.full_like(power, value), None, [{}])
+
+    monkeypatch.setattr(training, "_fit_ensemble", fit)
+    schedule = (training.FitWindow(slice(0, 144), None, slice(144, 288)),)
+    power = np.full((288, 10), 10.)
+    power[144:] = 1.e8
+    result = training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=weather)
+    np.testing.assert_equal(seen[0], weather)
+    np.testing.assert_equal(seen[1], weather[..., :-1])
+    assert result.fits[0]["local_wind_blend"]["capacity_kw"] == 100.
+    np.testing.assert_equal(result.turbines_kw, 1.25)
