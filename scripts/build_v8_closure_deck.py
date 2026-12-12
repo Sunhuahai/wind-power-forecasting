@@ -329,17 +329,35 @@ ROLLING_STAGES = (
 )
 
 
-def chart_progress(w, h):
+# 保留逐日验证表均值的精度，避免对已舍入的分数作差。
+DAY_AHEAD_STAGES = (
+    ("单时次融合", 54.866081, "树模型与序列模型\n只用 18Z 预报"),
+    ("V1", 55.656098, "加入 12Z 预报\n比较两次预报变化"),
+    ("V2", 55.984123, "加入美国预报的\n邻域风况"),
+    ("V5", 58.980164, "加入欧洲集合预报\n估计风速分歧"),
+    ("V6", 59.556751, "加入欧洲预报的\n邻域风况"),
+)
+DAY_FOUR_STAGES = (
+    ("逐台树模型", 51.674835, "按提前日分别训练\nLightGBM"),
+    ("V1", 53.041974, "融合两次预报和\n整日序列模型"),
+    ("V2", 53.137447, "加入美国预报的\n邻域风况"),
+    ("V5", 56.357831, "加入欧洲集合预报\n估计风速分歧"),
+    ("V6 第一步", 56.505129, "加入欧洲预报的\n邻域风况"),
+    ("V6 第二步", 56.835107, "再加入美国\n集合预报"),
+)
+
+
+def chart_progress(w, h, stages, limits, ticks, uncertain):
     fig, ax = axes(w, h, (.055, .12, .935, .86))
     ax.grid(False)
-    versions, scores, actions = zip(*ROLLING_STAGES)
+    versions, scores, actions = zip(*stages)
     positions = range(len(scores))
-    ax.set(xlim=(-.57, 6.57), ylim=(58.7, 83.6), yticks=[60, 65, 70, 75, 80],
+    ax.set(xlim=(-.57, len(scores)-.43), ylim=limits, yticks=ticks,
            xticks=list(positions), xticklabels=versions)
     ax.plot(positions, scores, color=PURPLE, lw=2.6, marker="o", ms=8, mec=WHITE, mew=1.3)
     for i, (score, action) in enumerate(zip(scores, actions)):
         side = 1 if i % 2 == 0 else -1
-        color = GRAY if i in (0, len(scores)-1) else TEAL
+        color = GRAY if i == 0 or versions[i] in uncertain else TEAL
         ax.annotate(f"{score:.2f}%", (i, score), xytext=(0, -side*14),
                     textcoords="offset points", ha="center", va="center",
                     weight="bold", fontsize=12, color=PURPLE)
@@ -353,11 +371,29 @@ def chart_progress(w, h):
     return fig
 
 
+def progress_panel(slide, key, task, stages, limits, ticks, uncertain):
+    def draw(w, h):
+        return chart_progress(w, h, stages, limits, ticks, uncertain)
+
+    slide.card(LEFT, TOP, CONTENT, 4.94, f"{task}十机日均准确率（%）及相邻版本增幅（百分点）")
+    description = "，".join(f"{v} {a.replace(chr(10), '')} {s:.3f}%" for v, s, a in stages)
+    slide.plot(key, draw, LEFT+.13, TOP+.53, CONTENT-.26, 4.33, description)
+
+
 def progress(slide):
-    slide.card(LEFT, TOP, CONTENT, 4.94, "超短期十机日均准确率（%）及相邻版本增幅（百分点）")
-    slide.plot("progress", chart_progress, LEFT+.13, TOP+.53, CONTENT-.26, 4.33,
-               "，".join(f"{v} {a.replace(chr(10), '')} {s:.3f}%" for v, s, a in ROLLING_STAGES))
+    progress_panel(slide, "progress", "超短期", ROLLING_STAGES, (58.7, 83.6), range(60, 81, 5), {"V7"})
     caption(slide, "V5 沿用 V4，V8 沿用 V7。前五步增幅的 95% 置信区间均高于零，V7 的区间为 −0.239 至 +0.546 个百分点，增益仍不确定。")
+
+
+def day_ahead_progress(slide):
+    progress_panel(slide, "day-ahead", "日前", DAY_AHEAD_STAGES, (50.8, 63.8), range(52, 63, 2), {"V2", "V6"})
+    caption(slide, "绿色增幅的 95% 置信区间高于零，灰色增幅的区间包含零。V3、V4 沿用 V2，V7、V8 沿用 V6。")
+
+
+def day_four_progress(slide):
+    progress_panel(slide, "day-four", "中期第 4 日", DAY_FOUR_STAGES, (48.7, 60.8), range(50, 61, 2),
+                   {"V2", "V6 第一步"})
+    caption(slide, "绿色增幅的 95% 置信区间高于零，灰色增幅的区间包含零。V6 分两步展示，V7、V8 沿用 V6 的最终方案。")
 
 
 def chart_weather(w, h):
@@ -409,16 +445,22 @@ FRAMES = {
     7: ("日前和中期如何从风况预测全天功率？",
         "两种模型各自预测十台风机的功率，再按提前日加权。日前和中期第 4 日都更依赖整日序列模型。",
         "权重来自训练期的时间分折，验证时固定。双时次对照采用 162 个共同完整日，按十机求和的 10 分钟研究代理评分。"),
-    8: ("引入欧洲集合预报后，日前和中期达标日增幅最大",
+    8: ("日前准确率从 54.87% 升至 59.56%，哪一步提升最大？",
+        "加入欧洲集合预报后，日均准确率提高 2.996 个百分点，达标日从 68 天增至 82 天。再加入周边九个格点的风况，多达标 3 天。",
+        "验证集 162 个共同完整日，十机求和，广西 10 分钟研究代理评分。起点为单时次融合模型，W49 基线仅覆盖 144 天，见第 2 页。"),
+    9: ("中期第 4 日准确率从 51.67% 升至 56.84%",
+        "欧洲集合预报带来最大增幅，日均准确率提高 3.220 个百分点。加入邻域风况后，再引入美国集合预报又多达标 5 天。",
+        "验证集 162 个共同完整日，十机求和，广西 10 分钟研究代理评分。只比较第 4 日，增幅按舍入前的准确率计算。"),
+    10: ("引入欧洲集合预报后，日前和中期达标日增幅最大",
         "欧洲集合预报（IFS ENS）用 51 组模拟给出平均风况和风速分歧。加入这些信息后，日前多达标 14 天，第 4 日多达标 10 天。",
         "各步均在相同的 162 个完整日上比较，达标线为 60%。最后一步展示两项候选结果，日前保留前一步的配置。"),
-    9: ("V8 增加气象特征后，超短期和日前达标天数下降",
+    11: ("V8 增加气象特征后，超短期和日前达标天数下降",
         "超短期增加 GFS 邻域风场，日前增加风切变和阵风。两项试验都沿用原有训练参数和融合权重。",
         "超短期在 161 个共同完整日上比较，达标线为 65%。日前在 162 个共同完整日上比较，达标线为 60%。"),
-    10: ("中等出力时，日前低估 8.68 MW，中期低估 10.31 MW",
+    12: ("中等出力时，日前低估 8.68 MW，中期低估 10.31 MW",
         "按实测功率分组后，三类模型都在低出力时高估，在中等出力时低估。两种误差在总体平均值中部分抵消。",
         "出力按实测功率占训练期容量代理的比例分组。超短期有 25,212 个有效点，日前和中期各有 25,754 个。"),
-    11: ("下一步先查清中等出力时为什么低估",
+    13: ("下一步先查清中等出力时为什么低估",
         "固定当前入选模型，先区分风速预报偏差和风速到功率的转换误差，再决定是否修正模型。",
         "下一轮仍在验证集上选型。正式考核还需原生 15 分钟并网点实测、核定容量和对应报送版本。"),
 }
@@ -627,7 +669,8 @@ def closure(slide):
     caption(slide, "只有准确率提高，且达标天数和分段误差不恶化，才考虑替换当前模型。", size=12)
 
 
-PAGES = (overview, sample, inputs, horizon, progress, daily_models, weather, candidates, bias, closure)
+PAGES = (overview, sample, inputs, horizon, progress, daily_models, day_ahead_progress,
+         day_four_progress, weather, candidates, bias, closure)
 
 
 def template_examples(slide, index):
@@ -712,6 +755,18 @@ NOTES = (
         "我们还比较了只看一版预报和同时看两版预报。比如同一场大风，后一次预报可能把起风时间推迟。保留前一次预报，模型就能看到这次修订。日前准确率从 54.866% 提高到 55.656%，第 4 日从 52.980% 变为 53.042%。第 4 日的差异还不足以确认有稳定收益。下一页看另一种信息，同一次起报中不同模拟对风况的判断有多大差异。",
         (("权重更大是否说明单用 Transformer 更好？", "权重反映两路预测在训练期的互补关系。双时次日前融合比单用 Transformer 高 0.038 个百分点，95% 区间为负 0.497 至正 0.609 个百分点，无法确认融合本身有稳定优势。"),
          ("双时次对照和上面的权重来自同一轮吗？", "上方是入选 V6 的固定权重，取整展示。下方是早期融合模型的配对实验，日前比较 W4 的 05 和 07，中期比较 W5 的 18Z 和双时次方案，均以 60% 为达标线。")),
+    ),
+    (
+        "从上一页的单时次融合模型出发，第一步让模型同时看到两次天气预报，达标日从 63 天增至 68 天。加入美国全球预报系统周围九个格点的风况后，达标日仍是 68 天。\n"
+        "变化最大的是 V5。欧洲集合预报用 51 组模拟描述可能的风况。模型可以利用平均风速，也能看到各成员对风速的判断相差多大。准确率从 55.984% 提高到 58.980%，达标日增加 14 天。V6 加入欧洲邻域风况后又多达标 3 天，但准确率增幅仍有不确定性。",
+        (("为什么这里的起点与总览不同？", "W49 只有 144 个共同完整日。总览比较这 144 天，准确率从 53.975% 升至 60.316%。本页从覆盖 162 天的单时次融合模型开始，所有点都使用相同日期。"),
+         ("哪两步的增幅更有把握？", "7 天块重采样下，双时次预报的 95% 区间为 0.322 至 1.272 个百分点，欧洲集合预报为 1.875 至 4.189 个百分点。两次邻域试验的区间都包含零。")),
+    ),
+    (
+        "第 4 日从逐台训练的树模型起步。把两次天气预报和整日序列模型引入融合方案，达标日从 45 天增至 52 天。加入美国邻域风况后达到 54 天。欧洲集合预报带来的改善最大，达标日增加到 64 天。\n"
+        "最后两点属于同一版。先加入欧洲预报周围九个格点的风况，达标日增至 67 天。再加入美国集合预报，达标日达到 72 天。下面把这两步和日前结果放在一起，看看为什么两项任务最终选择了不同的天气输入。",
+        (("欧洲集合预报的增幅有多大把握？", "增幅按逐日准确率的未舍入均值计算，再保留三位小数。欧洲集合预报提高 3.220 个百分点，7 天块重采样的 95% 区间为 2.405 至 4.090 个百分点。"),
+         ("美国集合预报的收益能推广到整周吗？", "这里只验证第 4 日。相对已有欧洲邻域信息的方案，增幅为 0.330 个百分点，95% 区间为 0.029 至 0.661 个百分点。其余提前日需要单独比较。")),
     ),
     (
         "左端两条线都使用美国全球预报系统提供的气象信息。加入欧洲的 51 成员集合预报后，模型既能看到多种可能风况的平均水平，也能看到各成员的分歧。日前达标日由 68 天增加到 82 天，中期由 54 天增至 64 天。对应的准确率分别提高 2.996 和 3.220 个百分点。\n"
@@ -903,7 +958,7 @@ def build_report(originals, font):
         raise ValueError("汇报页数与讲稿不一致")
     for page, draw in enumerate(PAGES, 2):
         slide = new_body(originals, page, font, example=False)
-        section = 0 if page <= 3 else 1 if page <= 8 else 2
+        section = 0 if page <= 3 else 1 if page <= 10 else 2
         body_frame(slide, page, section, *FRAMES[page])
         draw(slide)
         save_page(parts, originals, slide, page, *NOTES[page - 1])
