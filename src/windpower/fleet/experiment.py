@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 import polars as pl
 
-from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
+from windpower.data.scada_grid import STEP, STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import (
     D1_CUTOFF, SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs, load_gfs_day_context,
     load_medium_gfs, read_scada_matrix, training_capacity_kw,
@@ -109,8 +109,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         snapshot = data.get(f"{source}_snapshot")
         if not snapshot:
             continue
-        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model,
-                                 backend=data.get("oper_12z_backend", "file"))
+        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model)
         # This source supplies only the target day, not the six-hour prefix and suffix.
         known = np.isfinite(oper[:, 6:30]).all(axis=-1)
         audit[f"{source}_coverage"] = _target_coverage(known)
@@ -129,7 +128,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         scada = data["scada"]
         wind, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
                                     ("nacelle_wind_speed_ms",), all_partitions=scada["partition"] is None,
-                                    observed_before=stop - timedelta(days=2) + timedelta(hours=D1_CUTOFF.hour))
+                                    scada_cutoff=stop - timedelta(days=2) + timedelta(hours=D1_CUTOFF.hour) - STEP)
         # The six ENS point statistics always precede the optional spatial channels.
         local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0])
         audit["ifs_local_wind_coverage"] = context_coverage(local)

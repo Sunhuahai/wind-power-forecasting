@@ -56,7 +56,7 @@ def test_gfs_variables_and_release_cutoff(monkeypatch):
         data.load_gfs("registered", grid, start, end, cycle=18, allow_missing=True)
 
 
-def test_scada_query_keeps_cutoff_inclusive_and_legacy_bound_exclusive(monkeypatch):
+def test_scada_query_keeps_cutoff_inclusive_and_window_end_exclusive(monkeypatch):
     start = datetime(2025, 10, 20, 8, 30)
     cutoff = start + STEP
     cursor = MagicMock()
@@ -75,11 +75,11 @@ def test_scada_query_keeps_cutoff_inclusive_and_legacy_bound_exclusive(monkeypat
     np.testing.assert_array_equal(result[:, 0, 0], [70., 80., np.nan])
 
     cursor.__iter__.return_value = [("F01", start, 70.)]
-    result, _ = data.read_scada_matrix(cfg, start, end, ["grid_active_power_kw"], observed_before=cutoff)
+    result, _ = data.read_scada_matrix(cfg, start, end, ["grid_active_power_kw"])
     query, params = cursor.execute.call_args.args
     assert "observed_at < %s" in query
     assert "observed_at <= %s" not in query
-    assert params[-2:] == (start, cutoff)
+    assert params[-2:] == (start, end)
     np.testing.assert_array_equal(result[:, 0, 0], [70., np.nan, np.nan])
 
 
@@ -260,21 +260,3 @@ def test_streamed_grid_accepts_unordered_identical_revisions_and_rejects_conflic
     for timestamp in [start - STEP, start + timedelta(seconds=1), start + 2 * STEP]:
         with pytest.raises(ValueError, match="outside"):
             data._fill_scada_grid(values, [("F01", timestamp, 2., 3.)], turbines, start)
-
-
-def test_legacy_lightgbm_preserves_inner_validation_and_weights(monkeypatch):
-    from windpower.fleet import models
-
-    class LegacyRegressor:
-        def fit(self, x, y, *, sample_weight, eval_set, callbacks, eval_sample_weight):
-            self.booster_ = (eval_set, eval_sample_weight)
-
-    monkeypatch.setattr(models, "LGBMRegressor", LegacyRegressor)
-    x = np.arange(12.).reshape(6, 2)
-    power = np.arange(1., 7.)
-    model = LightGBMFleetModel({}, capacity_kw=10., early_stopping_rounds=2)
-    model.fit(x[:4], power[:4], validation=(x[4:], power[4:]))
-    folds, weights = model.booster_
-    np.testing.assert_equal(folds[0][0], x[4:])
-    np.testing.assert_equal(folds[0][1], power[4:])
-    np.testing.assert_equal(weights[0], model._weights(power[4:]))

@@ -40,4 +40,4 @@ def test_score_uses_same_calendar_hours_and_paired_resamples():
 def test_wind_audit_rejects_dates_outside_validation_before_reading_data():
     for first, stop in [(date(2025, 10, 19), date(2025, 10, 21)), (date(2026, 4, 19), date(2026, 4, 21))]:
         with pytest.raises(ValueError, match="Only validation"):
-            audit_wind(first, stop, {}, "file")
+            audit_wind(first, stop, {})

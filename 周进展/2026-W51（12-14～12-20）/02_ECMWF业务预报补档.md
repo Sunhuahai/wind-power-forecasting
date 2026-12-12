@@ -31,7 +31,7 @@ uv run --with eccodes --with 'httpx[socks]' python -m windpower.fleet.ifs_oper_a
 uv run python -m windpower.fleet.ifs_oper_archive --freeze
 ```
 
-冻结命令在 `runs/ifs_oper_12z/snapshots/` 保存一份以内容 SHA-256 命名的本地快照。将返回的摘要写入新实验的 `data.ifs_oper_12z_snapshot`，保持其他模型和输入配置一致。加载时再次校验快照哈希、起报、时效、位置和对象时间。原始数据和快照不提交 Git。可将冻结结果[写入本机 TimescaleDB](../../docs/部署与工程/ECMWF-12Z存储与核验.md)，实验配置仍固定同一个摘要。
+冻结命令核对缓存，按目标日和时效排序，在[本机 TimescaleDB](../../docs/部署与工程/ECMWF-12Z存储与核验.md)登记不可变快照。将返回的摘要写入新实验的 `data.ifs_oper_12z_snapshot`，保持其他模型和输入配置一致。加载时再次校验快照哈希、起报、时效、位置和对象时间。原始数据和运行产物不提交 Git。
 
 ## 下一组实验证据
 

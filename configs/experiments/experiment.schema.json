@@ -47,7 +47,6 @@
             "allow_missing": {"type": "boolean"}
           }
         },
-        "oper_12z_backend": {"enum": ["file", "timescale"]},
         "aifs_single_12z_snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "ifs_oper_12z_snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "ifs_ens_rolling_snapshot": {"type": "string", "minLength": 1},

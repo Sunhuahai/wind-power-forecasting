@@ -658,7 +658,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.14" },
     { name = "joblib", specifier = ">=1.4" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
-    { name = "lightgbm", specifier = ">=4.6" },
+    { name = "lightgbm", specifier = ">=4.7" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "numpy", specifier = ">=2" },
     { name = "polars", specifier = ">=1.20" },

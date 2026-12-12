@@ -54,7 +54,7 @@ def wind_scores(observed, forecasts):
             "scores": scores}
 
 
-def audit_wind(first, stop, snapshots, backend):
+def audit_wind(first, stop, snapshots):
     cfg = parse_experiment_config(BASELINE.read_bytes())
     left, right = cfg.windows.splits(False)["validation"]
     if not left <= first < stop <= min(right, VALIDATION_STOP):
@@ -79,7 +79,7 @@ def audit_wind(first, stop, snapshots, backend):
         "gfs_18z": gfs.reshape(days, 24),
     }
     for model, snapshot in snapshots.items():
-        context = load_oper_context(snapshot, grid, first, stop, model, backend=backend)
+        context = load_oper_context(snapshot, grid, first, stop, model)
         forecasts[f"{model}_12z"] = context[:, 6:30, 2]
     return {"first": first.isoformat(), "stop_exclusive": stop.isoformat(),
             "baseline_config_sha256": cfg.sha256, "snapshots": snapshots,
@@ -90,12 +90,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--first", type=date.fromisoformat, default=date(2025, 10, 20))
     parser.add_argument("--stop", type=date.fromisoformat, default=VALIDATION_STOP)
-    parser.add_argument("--backend", choices=("file", "timescale"), default="timescale")
     parser.add_argument("--ifs", metavar="SHA256")
     parser.add_argument("--aifs-single", metavar="SHA256")
     args = parser.parse_args()
     snapshots = {k: v for k, v in (("ifs", args.ifs), ("aifs-single", args.aifs_single)) if v}
-    print(json.dumps(audit_wind(args.first, args.stop, snapshots, args.backend), indent=2, allow_nan=False))
+    print(json.dumps(audit_wind(args.first, args.stop, snapshots), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

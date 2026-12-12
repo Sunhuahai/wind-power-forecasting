@@ -200,11 +200,8 @@ def _fill_scada_grid(observations, rows, turbines, start):
         raise ValueError("SCADA query did not return all registered turbines")
 
 
-def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cutoff=None, all_partitions=False):
-    """Read a local-time SCADA grid with an optional inclusive observation cutoff.
-
-    observed_before is the legacy exclusive upper bound.
-    """
+def read_scada_matrix(cfg, start, end, fields, *, scada_cutoff=None, all_partitions=False):
+    """Read a local-time SCADA grid with an optional inclusive observation cutoff."""
     archive = cfg["archive_sha256"]
     partition = cfg["partition"]
     turbines = {turbine: i for i, turbine in enumerate(cfg["turbines"])}
@@ -225,7 +222,7 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
         partition_clause = "" if all_partitions else "AND f.partition_name = %s"
         params = (archive,) if all_partitions else (archive, partition)
         cutoff_clause = "" if scada_cutoff is None else "AND s.observed_at <= %s"
-        params += (list(turbines), start, min(end, observed_before or end))
+        params += (list(turbines), start, end)
         if scada_cutoff is not None:
             params += (scada_cutoff,)
         columns = ", ".join(f"{'m' if field in mechanical else 's'}.{field}" for field in fields)

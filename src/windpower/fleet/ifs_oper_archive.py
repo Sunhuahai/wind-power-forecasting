@@ -18,7 +18,7 @@ from time import sleep
 import numpy as np
 
 from windpower.fleet.data import DAY, GFS_CONTEXT_HOURS, day_times
-from windpower.fleet.ifs_oper_store import canonical_bytes, publish_snapshot, read_snapshot, verify_snapshot
+from windpower.fleet.ifs_oper_store import canonical_bytes, publish_snapshot, read_snapshot
 
 STORE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
 CACHE = Path("runs/ifs_oper_12z")
@@ -216,10 +216,10 @@ def audit_cache(first, stop, model):
 
 
 def freeze_archive(first, stop, model="ifs"):
-    """Pin a sparse archive so new downloads cannot silently change previous runs."""
+    """Validate completed tiles and register their immutable snapshot in TimescaleDB."""
     if not TRAIN_START <= first < stop <= VALIDATION_STOP:
         raise ValueError("Invalid ECMWF archive period")
-    cache, leads = archive_settings(model)
+    _, leads = archive_settings(model)
     rows = []
     for i in range((stop - first).days):
         target = first + i * DAY
@@ -229,51 +229,21 @@ def freeze_archive(first, stop, model="ifs"):
                 rows.append([target.isoformat(), lead, row])
     if not rows:
         raise ValueError("No ECMWF 12Z tiles to freeze")
-    payload = canonical_bytes(rows)
-    digest = hashlib.sha256(payload).hexdigest()
-    path = cache / "snapshots" / f"{digest}.json"
-    path.parent.mkdir(exist_ok=True)
-    if path.exists():
-        verify_snapshot(path.read_bytes(), digest)
-    else:
-        tmp = path.with_suffix(".part")
-        tmp.write_bytes(payload)
-        tmp.replace(path)
-    return digest, len(rows)
+    digest = hashlib.sha256(canonical_bytes(rows)).hexdigest()
+    inserted = publish_snapshot(model, digest, rows)
+    return {"snapshot": digest, "tiles": len(rows), "inserted": inserted}
 
 
-def snapshot_rows(snapshot, model, backend="file"):
-    cache, _ = archive_settings(model)
-    if not re.fullmatch("[0-9a-f]{64}", snapshot):
-        raise ValueError("Invalid ECMWF 12Z snapshot ID")
-    if backend == "timescale":
-        rows = read_snapshot(model, snapshot)
-    elif backend == "file":
-        payload = (cache / "snapshots" / f"{snapshot}.json").read_bytes()
-        verify_snapshot(payload, snapshot)
-        rows = json.loads(payload)
-    else:
-        raise ValueError("Unknown ECMWF 12Z backend")
-    previous = None
-    for stamp, lead, row in rows:
-        target = date.fromisoformat(stamp)
-        checked_wind(row, target, lead, model)
-        if previous is not None and (target, lead) <= previous:
-            raise ValueError("Duplicate or unordered ECMWF 12Z target and lead")
-        previous = target, lead
-    return rows
-
-
-def load_oper_context(snapshot, grid, first, stop, model="ifs", *, backend="file"):
+def load_oper_context(snapshot, grid, first, stop, model="ifs"):
     """Return 12Z central U, V, speed. Missing leads never borrow another cycle."""
     if tuple(grid) != GRID or not TRAIN_START <= first < stop <= VALIDATION_STOP:
         raise ValueError("ECMWF 12Z only supports the registered validation grid and period")
     _, leads = archive_settings(model)
     native = np.full(((stop - first).days, len(leads), 2), np.nan)
-    for stamp, lead, row in snapshot_rows(snapshot, model, backend):
+    for stamp, lead, row in read_snapshot(model, snapshot):
         target = date.fromisoformat(stamp)
         if first <= target < stop:
-            native[(target - first).days, leads.index(lead)] = row["wind"][1][1]
+            native[(target - first).days, leads.index(lead)] = checked_wind(row, target, lead, model)[1, 1]
     if not np.isfinite(native).any():
         raise ValueError("No overlapping ECMWF 12Z forecast data")
     # Local 00:00–23:00 = f028–051. Keep non-target context masked.
@@ -295,20 +265,13 @@ def main():
     parser.add_argument("--workers", type=int, default=3)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit", action="store_true", help="Report cache coverage without network or database")
-    mode.add_argument("--freeze", action="store_true", help="Pin available tiles without network access")
-    mode.add_argument("--publish", metavar="SHA256", help="Import a frozen snapshot into local TimescaleDB")
+    mode.add_argument("--freeze", action="store_true", help="Register cached tiles in local TimescaleDB")
     args = parser.parse_args()
     args.first = args.first or SOURCES[args.model]
     if not TRAIN_START <= args.first < args.stop <= VALIDATION_STOP or not 1 <= args.workers <= 12:
         parser.error("Require training/validation target days only and 1–12 workers")
-    if args.publish is not None:
-        rows = snapshot_rows(args.publish, args.model)
-        inserted = publish_snapshot(args.model, args.publish, rows)
-        print(json.dumps({"snapshot": args.publish, "tiles": len(rows), "inserted": inserted}))
-        return
     if args.freeze:
-        digest, count = freeze_archive(args.first, args.stop, args.model)
-        print(json.dumps({"snapshot": digest, "tiles": count}))
+        print(json.dumps(freeze_archive(args.first, args.stop, args.model)))
         return
     jobs, report = audit_cache(args.first, args.stop, args.model)
     if args.audit:

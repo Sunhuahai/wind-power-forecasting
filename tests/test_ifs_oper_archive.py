@@ -51,12 +51,26 @@ def test_ifs_oper_rejects_wrong_grid_issue_and_late_objects():
             oper.checked_wind(row | bad, TARGET, 30)
 
 
-def test_ifs_oper_interpolation_respects_missing_leads_and_snapshot(monkeypatch, tmp_path):
+@pytest.fixture
+def snapshots(monkeypatch):
+    saved = {}
+
+    def publish(model, digest, rows):
+        saved[model, digest] = rows
+        return len(rows)
+
+    monkeypatch.setattr(oper, "publish_snapshot", publish)
+    monkeypatch.setattr(oper, "read_snapshot", lambda model, digest: saved[model, digest])
+    return saved
+
+
+def test_ifs_oper_interpolation_respects_missing_leads_and_snapshot(monkeypatch, tmp_path, snapshots):
     monkeypatch.setattr(oper, "CACHE", tmp_path)
     for lead in (27, 30, 36, 51):
         _cache(lead)
-    digest, count = oper.freeze_archive(TARGET, STOP)
-    assert count == 4
+    frozen = oper.freeze_archive(TARGET, STOP)
+    digest = frozen["snapshot"]
+    assert frozen["tiles"] == 4
     _cache(33)
     data = oper.load_oper_context(digest, oper.GRID, TARGET, STOP)
     assert data.shape == (1, 36, 3)
@@ -64,13 +78,12 @@ def test_ifs_oper_interpolation_respects_missing_leads_and_snapshot(monkeypatch,
     assert np.isnan(data[0, 9:14]).all()
     assert data[0, 14, 2] == 36. and data[0, 29, 2] == 51.
     assert np.isnan(data[0, :6]).all() and np.isnan(data[0, 30:]).all()
-    latest, count = oper.freeze_archive(TARGET, STOP)
-    assert latest != digest and count == 5
+    frozen = oper.freeze_archive(TARGET, STOP)
+    latest = frozen["snapshot"]
+    assert latest != digest and frozen["tiles"] == 5
     updated = oper.load_oper_context(latest, oper.GRID, TARGET, STOP)
     np.testing.assert_equal(updated[0, 9:14, 0], np.arange(31., 36.))
-    (tmp_path / "snapshots" / f"{digest}.json").write_text("[]")
-    with pytest.raises(ValueError, match="checksum"):
-        oper.load_oper_context(digest, oper.GRID, TARGET, STOP)
+    np.testing.assert_equal(oper.load_oper_context(digest, oper.GRID, TARGET, STOP), data)
     with pytest.raises(ValueError, match="period"):
         oper.freeze_archive(TARGET, oper.VALIDATION_STOP + timedelta(days=1))
 
@@ -113,14 +126,14 @@ def test_fetch_rejects_changed_object_between_u_and_v(monkeypatch):
         oper.fetch_tile(client, TARGET, 27)
 
 
-def test_oper_context_disables_only_unavailable_target_hours(monkeypatch, tmp_path):
+def test_oper_context_disables_only_unavailable_target_hours(monkeypatch, tmp_path, snapshots):
     from datetime import datetime
     from windpower.fleet import experiment
 
     monkeypatch.setattr(oper, "CACHE", tmp_path)
     for lead in oper.LEADS:
         _cache(lead)
-    digest, _ = oper.freeze_archive(TARGET, STOP)
+    digest = oper.freeze_archive(TARGET, STOP)["snapshot"]
     source = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
     data = json.loads(source.read_text())["data"] | {"ifs_oper_12z_snapshot": digest}
     existing = np.ones((2, 36, 12))
@@ -139,7 +152,7 @@ def test_oper_context_disables_only_unavailable_target_hours(monkeypatch, tmp_pa
     }}
 
 
-def test_aifs_uses_six_hour_vectors_and_separate_provenance(tmp_path, monkeypatch):
+def test_aifs_uses_six_hour_vectors_and_separate_provenance(tmp_path, monkeypatch, snapshots):
     monkeypatch.setattr(oper, "AIFS_CACHE", tmp_path)
     for lead in oper.AIFS_LEADS:
         row = _row(lead)
@@ -149,8 +162,9 @@ def test_aifs_uses_six_hour_vectors_and_separate_provenance(tmp_path, monkeypatc
         path = oper.tile_path(TARGET, lead, "aifs-single")
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(row))
-    digest, count = oper.freeze_archive(TARGET, STOP, "aifs-single")
-    assert count == 6
+    frozen = oper.freeze_archive(TARGET, STOP, "aifs-single")
+    digest = frozen["snapshot"]
+    assert frozen["tiles"] == 6
     data = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single")
     np.testing.assert_allclose(data[0, 6:30, 2], np.arange(28., 52.))
 
@@ -184,35 +198,16 @@ def test_bad_provenance_ranges_are_not_accepted(ranges):
         oper.checked_wind(_row(27) | {"ranges": ranges}, TARGET, 27)
 
 
-def test_timescale_backend_requires_snapshot_and_never_falls_back(monkeypatch, tmp_path):
-    src = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
-    cfg = json.loads(src.read_text())
-    cfg["data"]["oper_12z_backend"] = "timescale"
-    with pytest.raises(ValueError, match="pinned snapshot"):
-        parse_experiment_config(json.dumps(cfg).encode())
+def test_12z_reads_only_registered_snapshots(monkeypatch, tmp_path):
     monkeypatch.setattr(oper, "CACHE", tmp_path)
     _cache(30)
-    digest, _ = oper.freeze_archive(TARGET, STOP)
-    cfg["data"]["ifs_oper_12z_snapshot"] = digest
-    parse_experiment_config(json.dumps(cfg).encode())
 
     def missing(model, snapshot):
-        assert model == "ifs" and snapshot == digest
+        assert model == "ifs" and snapshot == "a" * 64
         raise ValueError("No registered snapshot")
 
     monkeypatch.setattr(oper, "read_snapshot", missing)
     with pytest.raises(ValueError, match="No registered"):
-        oper.load_oper_context(digest, oper.GRID, TARGET, STOP, backend="timescale")
-    with pytest.raises(ValueError, match="snapshot ID"):
-        oper.snapshot_rows("../bad", "ifs")
+        oper.load_oper_context("a" * 64, oper.GRID, TARGET, STOP)
     with pytest.raises(ValueError, match="period"):
         oper.audit_cache(TARGET, oper.VALIDATION_STOP + timedelta(days=1), "ifs")
-
-
-def test_freeze_detects_corruption_of_existing_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setattr(oper, "CACHE", tmp_path)
-    _cache(30)
-    digest, _ = oper.freeze_archive(TARGET, STOP)
-    (tmp_path / "snapshots" / f"{digest}.json").write_bytes(b"[]")
-    with pytest.raises(ValueError, match="checksum"):
-        oper.freeze_archive(TARGET, STOP)

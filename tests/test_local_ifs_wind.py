@@ -62,7 +62,7 @@ def test_local_ifs_wind_is_d1_only_and_disabled_by_default(monkeypatch):
 
     def read(cfg, left, right, fields, **kwargs):
         assert (left, right, fields) == (start, end, ("nacelle_wind_speed_ms",))
-        assert kwargs["observed_before"] == datetime(2025, 1, 1, 8)
+        assert kwargs["scada_cutoff"] == datetime(2025, 1, 1, 7, 50)
         return np.full((288, 10, 1), 8.), (0., 0.)
 
     monkeypatch.setattr(experiment, "read_scada_matrix", read)

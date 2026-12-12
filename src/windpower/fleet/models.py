@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from inspect import signature
 from itertools import product
 import json
 import os
@@ -179,11 +178,10 @@ class LightGBMFleetModel(BaseFleetModel):
             if self.early_stopping_rounds <= 0 or validation is None:
                 raise ValueError("Early stopping needs positive rounds and an inner validation fold")
             validation_x, validation_y = validation
-            options["callbacks"] = [early_stopping(self.early_stopping_rounds, verbose=False)]
-            if "eval_X" in signature(LGBMRegressor.fit).parameters:
-                options.update(eval_X=validation_x, eval_y=validation_y)
-            else:  # The supported LightGBM 4.6 API accepts only paired folds.
-                options["eval_set"] = [(validation_x, validation_y)]
+            options = {
+                "eval_X": validation_x, "eval_y": validation_y,
+                "callbacks": [early_stopping(self.early_stopping_rounds, verbose=False)],
+            }
             if self.weighted:
                 options["eval_sample_weight"] = [self._weights(validation_y)]
             if validation_metric is not None:
