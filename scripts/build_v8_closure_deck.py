@@ -317,6 +317,49 @@ def chart_horizon(w, h):
     return fig
 
 
+# 研究台账 §13.3，逐步核对各版本 compare-exp 的十机求和行。
+ROLLING_STAGES = (
+    ("持续法", 61.564, "沿用最近一次\n实测功率"),
+    ("V1", 68.280, "按提前量\n切换模型"),
+    ("V2", 71.124, "滚动更新天气\n定期重训模型"),
+    ("V3", 72.514, "十机联合训练\n按提前量加权"),
+    ("V4", 73.830, "限制功率变化幅度\n引入机舱风速"),
+    ("V6", 75.050, "加入欧洲\n集合预报"),
+    ("V7", 75.219, "加入周边九个\n格点的风况"),
+)
+
+
+def chart_progress(w, h):
+    fig, ax = axes(w, h, (.055, .12, .935, .86))
+    ax.grid(False)
+    versions, scores, actions = zip(*ROLLING_STAGES)
+    positions = range(len(scores))
+    ax.set(xlim=(-.57, 6.57), ylim=(58.7, 83.6), yticks=[60, 65, 70, 75, 80],
+           xticks=list(positions), xticklabels=versions)
+    ax.plot(positions, scores, color=PURPLE, lw=2.6, marker="o", ms=8, mec=WHITE, mew=1.3)
+    for i, (score, action) in enumerate(zip(scores, actions)):
+        side = 1 if i % 2 == 0 else -1
+        color = GRAY if i in (0, len(scores)-1) else TEAL
+        ax.annotate(f"{score:.2f}%", (i, score), xytext=(0, -side*14),
+                    textcoords="offset points", ha="center", va="center",
+                    weight="bold", fontsize=12, color=PURPLE)
+        ax.annotate(action, (i, score), xytext=(0, side*43), textcoords="offset points",
+                    ha="center", va="center", fontsize=11.5, linespacing=1.25,
+                    arrowprops=dict(arrowstyle="-|>", color=color, lw=1.25, shrinkB=5))
+        if i:
+            ax.annotate(f"+{score-scores[i-1]:.3f}", (i, score), xytext=(0, side*67),
+                        textcoords="offset points", ha="center", va="center",
+                        color=color, weight="bold", fontsize=13)
+    return fig
+
+
+def progress(slide):
+    slide.card(LEFT, TOP, CONTENT, 4.94, "超短期十机日均准确率（%）及相邻版本增幅（百分点）")
+    slide.plot("progress", chart_progress, LEFT+.13, TOP+.53, CONTENT-.26, 4.33,
+               "，".join(f"{v} {a.replace(chr(10), '')} {s:.3f}%" for v, s, a in ROLLING_STAGES))
+    caption(slide, "V5 沿用 V4，V8 沿用 V7。前五步增幅的 95% 置信区间均高于零，V7 的区间为 −0.239 至 +0.546 个百分点，增益仍不确定。")
+
+
 def chart_weather(w, h):
     # 台账 §10–11，最后一点为增加 GEFS 的候选，日前未采用。
     fig, ax = axes(w, h, (.08, .18, .86, .77))
@@ -360,19 +403,22 @@ FRAMES = {
     5: ("提前 4 小时，滚动模型比持续法高 28.86 个百分点",
         "持续法沿用最近实测功率。十机联合网络预测功率变化，提前 10 分钟只采用预测变化的 3.5%，到 4 小时则全部采用。",
         "左图按提前量分别评分，10–150 分钟有 162 个共同完整日，160–240 分钟有 161 个。右侧按 24 次预测均值评分，共 161 天。"),
-    6: ("日前和中期如何从风况预测全天功率？",
+    6: ("哪些优化真正有效？超短期准确率从 61.56% 升至 75.22%",
+        "提升最大的一步是按提前量选择模型。前 30 分钟沿用实测功率，之后融合树模型和神经网络，日均准确率提高 6.72 个百分点。",
+        "验证集 161 个共同完整日，十机求和。每个目标时刻先平均 24 次预测，再按广西原生 10 分钟研究代理口径评分。"),
+    7: ("日前和中期如何从风况预测全天功率？",
         "两种模型各自预测十台风机的功率，再按提前日加权。日前和中期第 4 日都更依赖整日序列模型。",
         "权重来自训练期的时间分折，验证时固定。双时次对照采用 162 个共同完整日，按十机求和的 10 分钟研究代理评分。"),
-    7: ("引入欧洲集合预报后，日前和中期达标日增幅最大",
+    8: ("引入欧洲集合预报后，日前和中期达标日增幅最大",
         "欧洲集合预报（IFS ENS）用 51 组模拟给出平均风况和风速分歧。加入这些信息后，日前多达标 14 天，第 4 日多达标 10 天。",
         "各步均在相同的 162 个完整日上比较，达标线为 60%。最后一步展示两项候选结果，日前保留前一步的配置。"),
-    8: ("V8 增加气象特征后，超短期和日前达标天数下降",
+    9: ("V8 增加气象特征后，超短期和日前达标天数下降",
         "超短期增加 GFS 邻域风场，日前增加风切变和阵风。两项试验都沿用原有训练参数和融合权重。",
         "超短期在 161 个共同完整日上比较，达标线为 65%。日前在 162 个共同完整日上比较，达标线为 60%。"),
-    9: ("中等出力时，日前低估 8.68 MW，中期低估 10.31 MW",
+    10: ("中等出力时，日前低估 8.68 MW，中期低估 10.31 MW",
         "按实测功率分组后，三类模型都在低出力时高估，在中等出力时低估。两种误差在总体平均值中部分抵消。",
         "出力按实测功率占训练期容量代理的比例分组。超短期有 25,212 个有效点，日前和中期各有 25,754 个。"),
-    10: ("下一步先查清中等出力时为什么低估",
+    11: ("下一步先查清中等出力时为什么低估",
         "固定当前入选模型，先区分风速预报偏差和风速到功率的转换误差，再决定是否修正模型。",
         "下一轮仍在验证集上选型。正式考核还需原生 15 分钟并网点实测、核定容量和对应报送版本。"),
 }
@@ -581,7 +627,7 @@ def closure(slide):
     caption(slide, "只有准确率提高，且达标天数和分段误差不恶化，才考虑替换当前模型。", size=12)
 
 
-PAGES = (overview, sample, inputs, horizon, daily_models, weather, candidates, bias, closure)
+PAGES = (overview, sample, inputs, horizon, progress, daily_models, weather, candidates, bias, closure)
 
 
 def template_examples(slide, index):
@@ -654,6 +700,12 @@ NOTES = (
         "模型对每个提前量分别确定融合权重。短时间内更多保留最近功率，时间越长，越依靠网络根据观测和预报估计接下来的变化。右侧单独比较两次改动。第一步把每台机组的上调幅度限制在剩余容量内，下调幅度限制在当前出力内，同时让网络看到机舱风速和预报的差异。两项合计提高 0.754 个百分点，其中在已有幅度限制时加入风速信息提高 0.461 个百分点。第二步只追加欧洲集合预报，提高 1.220 个百分点。两步的 95% 置信区间分别为 0.409 至 1.104 和 0.733 至 1.669 个百分点。",
         (("为什么提前四小时的 64.82% 低于 65%？", "65% 是每日的达标线，64.82% 是固定四小时提前量的跨日平均分。判断哪几天达标，需要逐日评分，不能用平均分代替。"),
          ("不同提前量的权重是怎样得到的？", "在训练期内部按时间划分的样本上估计，验证时固定。网络权重在十分钟时约为 3.5%，两小时时约为 97.1%，从 190 分钟起为 100%。")),
+    ),
+    (
+        "上一页比较单个提前量。这一页把同一时刻的 24 次预测取平均，沿着曲线看每一版比上一版多了多少。持续法起点是 61.564%。第一步保留最近半小时内的持续法预测，提前 40 分钟到 4 小时改用 LightGBM 和神经网络融合，达标日从 66 天增至 102 天。\n"
+        "接下来滚动更新天气预报，每 30 天用扩展后的历史数据重新训练。第三步让十台风机联合学习，同时约束总功率误差。第四步限制功率上下调幅度，并利用机舱实测风速与预报的偏差。加入欧洲集合预报后，准确率达到 75.050%。最后增加邻域风况，只多了一个达标日。全程累计提高 13.655 个百分点，达标日从 66 天增至 139 天。",
+        (("为什么这里 V4 提高 1.316 个百分点，上一页只有 0.754？", "这里从 V3 换到完整的 V4，还调整了学习率和总功率损失权重。上一页固定这两项，只比较 V4 内的两项改动。各点标的是整版差异。"),
+         ("最后一步是否有效？", "按 7 天块重采样，V7 相对 V6 的准确率增幅区间跨零。验证集上平均绝对误差从 2885.91 降至 2830.69 千瓦，达标日从 138 增至 139，准确率增益仍需复核。")),
     ),
     (
         "以明天上午十点为例。LightGBM 为每台风机单独建模，学习这台机组在相似风速、风向和历史出力下通常能发多少电。Transformer 还会看九点到十一点风况如何变化，把十点放进全天曲线里预测。两路结果按固定比例合成，再把十台机组相加。\n"
@@ -851,7 +903,7 @@ def build_report(originals, font):
         raise ValueError("汇报页数与讲稿不一致")
     for page, draw in enumerate(PAGES, 2):
         slide = new_body(originals, page, font, example=False)
-        section = 0 if page <= 3 else 1 if page <= 7 else 2
+        section = 0 if page <= 3 else 1 if page <= 8 else 2
         body_frame(slide, page, section, *FRAMES[page])
         draw(slide)
         save_page(parts, originals, slide, page, *NOTES[page - 1])
