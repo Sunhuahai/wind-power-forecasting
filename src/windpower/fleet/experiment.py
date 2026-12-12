@@ -16,8 +16,8 @@ import polars as pl
 
 from windpower.data.scada_grid import STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import (
-    SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix,
-    training_capacity_kw,
+    D1_CUTOFF, SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs, load_gfs_day_context,
+    load_medium_gfs, read_scada_matrix, training_capacity_kw,
 )
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
@@ -26,7 +26,7 @@ from windpower.fleet.experiment_evaluation import (
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
 from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead, training_oof_schedule
-from windpower.fleet.features import cross_source_wind, rolling_scada_physics
+from windpower.fleet.features import cross_source_wind, local_ifs_wind, rolling_scada_physics
 from windpower.fleet.gefs_ens_archive import load_gefs_context
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
@@ -99,6 +99,17 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
     ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash,
                                                                gfs_context=context)
+    if data.get("ifs_ens", {}).get("local_wind_correction", False):
+        scada = data["scada"]
+        wind, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
+                                    ("nacelle_wind_speed_ms",), all_partitions=scada["partition"] is None,
+                                    observed_before=stop - timedelta(days=2) + timedelta(hours=D1_CUTOFF.hour))
+        # The six ENS point statistics always precede the optional spatial channels.
+        local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0])
+        audit["ifs_local_wind_coverage"] = context_coverage(local)
+        audit["nacelle_sha256"] = _numeric_digest(wind)
+        weather_hash = hashlib.sha256((weather_hash + audit["nacelle_sha256"]).encode()).hexdigest()
+        ensemble_weather = np.concatenate((ensemble_weather, local), axis=-1)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit
 
 

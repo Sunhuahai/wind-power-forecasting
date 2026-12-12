@@ -109,6 +109,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or not any(model["type"] == "day_transformer" for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
     if ifs := document["data"].get("ifs_ens"):
+        if ifs.get("local_wind_correction", False) and task != "day_ahead":
+            raise ValueError("Local IFS wind correction requires D+1 forecasts")
         expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)
         if (ifs["context_leads"] != expected_lead or document["model"]["type"] != "lightgbm"
                 or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))

@@ -59,6 +59,34 @@ def day_context_padding(raw: np.ndarray) -> np.ndarray:
     return missing
 
 
+def local_ifs_wind(ifs, nacelle):
+    """Adjust D+1 ENS speed with prior fleet wind errors under similar forecast vectors.
+
+    Use only the 24 target hours of each historical forecast, never its
+    overlapping context. Each local day gets one fixed history at issue time.
+    """
+    days = len(ifs)
+    if ifs.shape != (days, len(GFS_CONTEXT_HOURS), 6) or len(nacelle) != days * STEPS_PER_DAY:
+        raise ValueError("Expected aligned daily IFS contexts and 10-minute nacelle winds")
+    observed = physical_interval(nacelle, RULES["wind_speed_physical_ms"])
+    # Require complete fleet hours so turbine outages cannot change the spatial average.
+    hourly = observed.reshape(days * 24, STEPS_PER_HOUR, -1).mean(axis=(1, 2))
+    history = ifs[:, 6:30, :3].reshape(-1, 3)
+    residual = hourly - history[:, 2]
+    corrected = np.full((*ifs.shape[:2], 1), np.nan)
+    for day in range(1, days):
+        # [07:00, 08:00) is the last full hour before D-1 08:45 local.
+        end = (day - 1) * 24 + D1_CUTOFF.hour
+        past = slice(max(0, end - 28 * 24), end)
+        delta = ifs[day, :, None, :2] - history[None, past, :2]
+        similar = (np.square(delta).sum(axis=-1) <= 2.0 ** 2) & np.isfinite(residual[past])
+        count = similar.sum(axis=1)
+        total = np.where(similar, residual[past], 0.).sum(axis=1)
+        bias = np.divide(total, count, out=np.full(total.shape, np.nan), where=count >= 6)
+        corrected[day, :, 0] = np.maximum(0., ifs[day, :, 2] + bias)
+    return corrected
+
+
 def cross_source_wind(gfs, ifs, gefs=None):
     """Physical interactions of aligned 100 m winds on the same target hours."""
     def direction(u, v):
