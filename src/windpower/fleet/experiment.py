@@ -87,6 +87,11 @@ def _ensemble_context(data, grid, first, stop, lead, digest, *, gfs_context=None
     return (np.concatenate(channels, axis=-1) if channels else None), digest, audit
 
 
+def _target_coverage(known):
+    return {"expected_days": len(known), "complete_days": int(known.all(axis=1).sum()),
+            "expected_target_hours": known.size, "covered_target_hours": int(known.sum())}
+
+
 def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     gfs = data["gfs"]
@@ -104,13 +109,20 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         snapshot = data.get(f"{source}_snapshot")
         if not snapshot:
             continue
-        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model)
+        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model,
+                                 backend=data.get("oper_12z_backend", "file"))
         # This source supplies only the target day, not the six-hour prefix and suffix.
         known = np.isfinite(oper[:, 6:30]).all(axis=-1)
-        audit[f"{source}_coverage"] = {
-            "expected_days": len(known), "complete_days": int(known.all(axis=1).sum()),
-            "expected_target_hours": known.size, "covered_target_hours": int(known.sum()),
-        }
+        audit[f"{source}_coverage"] = _target_coverage(known)
+        # Keep the gap day out of both denominators and expose sparse training history.
+        windows = data["windows"]
+        by_split = {}
+        for split in ("train", "validation"):
+            left = max(start, datetime.fromisoformat(windows[f"{split}_start"]))
+            right = min(stop, datetime.fromisoformat(windows[f"{split}_end_exclusive"]))
+            if left < right:
+                by_split[split] = _target_coverage(known[(left - start).days:(right - start).days])
+        audit[f"{source}_coverage_by_split"] = by_split
         weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
         ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):

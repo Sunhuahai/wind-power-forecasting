@@ -17,6 +17,7 @@ def _row(lead):
     issued, _, cutoff = day_times(TARGET, 12)
     return {"key": oper.object_key(TARGET, lead), "grid": oper.GRID,
             "issued": issued.isoformat(), "modified": cutoff.isoformat(),
+            "ranges": {"100u": [0, 19], "100v": [20, 39]},
             "etag": "etag", "sha256": {"100u": "a"*64, "100v": "b"*64},
             "wind": np.tile([float(lead), 0.], (3, 3, 1)).tolist()}
 
@@ -133,6 +134,9 @@ def test_oper_context_disables_only_unavailable_target_hours(monkeypatch, tmp_pa
     assert output[7]["ifs_oper_12z_coverage"] == {
         "expected_days": 2, "complete_days": 1, "expected_target_hours": 48, "covered_target_hours": 24,
     }
+    assert output[7]["ifs_oper_12z_coverage_by_split"] == {"validation": {
+        "expected_days": 1, "complete_days": 1, "expected_target_hours": 24, "covered_target_hours": 24,
+    }}
 
 
 def test_aifs_uses_six_hour_vectors_and_separate_provenance(tmp_path, monkeypatch):
@@ -149,3 +153,66 @@ def test_aifs_uses_six_hour_vectors_and_separate_provenance(tmp_path, monkeypatc
     assert count == 6
     data = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single")
     np.testing.assert_allclose(data[0, 6:30, 2], np.arange(28., 52.))
+
+
+def test_resume_rechecks_completed_tiles_and_ignores_partial_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(oper, "CACHE", tmp_path)
+    for lead in oper.LEADS:
+        _cache(lead)
+    path = oper.tile_path(TARGET, 27)
+    path.rename(path.with_suffix(".part"))
+    oper.tile_path(TARGET, 30).write_bytes(b"{")
+    bad = _row(33) | {"sha256": {"100u": "", "100v": "v"}}
+    oper.tile_path(TARGET, 33).write_text(json.dumps(bad))
+    jobs, report = oper.audit_cache(TARGET, STOP, "ifs")
+    assert jobs == [(TARGET, 27), (TARGET, 30), (TARGET, 33)]
+    assert report["complete_days"] == 0 and report["valid_tiles"] == 6
+    assert report["missing_tiles"] == 1 and report["invalid_tiles"] == 2
+    with pytest.raises(ValueError, match="030.json"):
+        oper.freeze_archive(TARGET, STOP)
+    for target, lead in jobs:
+        _cache(lead)
+    jobs, report = oper.audit_cache(TARGET, STOP, "ifs")
+    assert not jobs and report["complete_days"] == 1
+
+
+@pytest.mark.parametrize("ranges", [None, {}, {"100u": [1, 2], "100v": [2, 3]},
+                                    {"100u": [-1, 2], "100v": [3, 4]},
+                                    {"100u": [0, 8_000_000], "100v": [9_000_000, 9_000_001]}])
+def test_bad_provenance_ranges_are_not_accepted(ranges):
+    with pytest.raises(ValueError, match="provenance"):
+        oper.checked_wind(_row(27) | {"ranges": ranges}, TARGET, 27)
+
+
+def test_timescale_backend_requires_snapshot_and_never_falls_back(monkeypatch, tmp_path):
+    src = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
+    cfg = json.loads(src.read_text())
+    cfg["data"]["oper_12z_backend"] = "timescale"
+    with pytest.raises(ValueError, match="pinned snapshot"):
+        parse_experiment_config(json.dumps(cfg).encode())
+    monkeypatch.setattr(oper, "CACHE", tmp_path)
+    _cache(30)
+    digest, _ = oper.freeze_archive(TARGET, STOP)
+    cfg["data"]["ifs_oper_12z_snapshot"] = digest
+    parse_experiment_config(json.dumps(cfg).encode())
+
+    def missing(model, snapshot):
+        assert model == "ifs" and snapshot == digest
+        raise ValueError("No registered snapshot")
+
+    monkeypatch.setattr(oper, "read_snapshot", missing)
+    with pytest.raises(ValueError, match="No registered"):
+        oper.load_oper_context(digest, oper.GRID, TARGET, STOP, backend="timescale")
+    with pytest.raises(ValueError, match="snapshot ID"):
+        oper.snapshot_rows("../bad", "ifs")
+    with pytest.raises(ValueError, match="period"):
+        oper.audit_cache(TARGET, oper.VALIDATION_STOP + timedelta(days=1), "ifs")
+
+
+def test_freeze_detects_corruption_of_existing_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(oper, "CACHE", tmp_path)
+    _cache(30)
+    digest, _ = oper.freeze_archive(TARGET, STOP)
+    (tmp_path / "snapshots" / f"{digest}.json").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="checksum"):
+        oper.freeze_archive(TARGET, STOP)

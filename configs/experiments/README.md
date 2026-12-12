@@ -13,6 +13,8 @@ uv run windpower compare-exp runs/d1_gfs18z_lgbm_baseline runs/<candidate_exp_id
 |---|---|
 | `task`、`retrain_mode` | 可运行 `day_ahead`、`ultra_short` 和 `medium_term`。`static` 为固定训练窗，`expanding` 按 `retrain_schedule.step_days` 扩展。Schema 为定长 `rolling` 留有登记字段。 |
 | `data` | 登记 SCADA 档案哈希、机组、GFS 快照、UTC 批次及气象字段。SCADA 的 `partition: null` 表示使用该档案的全部分区。日期按北京时间，所有结束日期均不含当天。日前训练期与验证期之间至少留出一天。 |
+| `data.ifs_oper_12z_snapshot`、`data.aifs_single_12z_snapshot` | 仅限日前 IFS ENS 对照。各自填写冻结快照的 64 位小写 SHA-256。可分别启用或同时启用。 |
+| `data.oper_12z_backend` | 仅在指定上述快照时可选。默认 `file`，改为 `timescale` 前先[导入相同快照](../../docs/部署与工程/ECMWF-12Z存储与核验.md)。读取失败即停止。 |
 | `features` | 布尔开关控制 100 米风速、风向分量、48 小时单点功率和日内时刻。可另选气象上下文和发布截止前的 SCADA 状态。`drop_any_nan` 逐行剔除缺失特征。`allow_feature_nan` 筛选已发布的有效天气，并允许支持缺失处理的模型使用含缺口的 SCADA 历史。 |
 | `model` | 独立模型使用 `per_turbine`。共享模型使用 `pooled` 或按单机训练容量归一化的 `pooled_normalized`。模型支持 LightGBM、曲线、异构树、整日网络和非负集成。超短期通过 `persistence` 注册持续法。 |
 | `model.early_stopping` | 可选。LightGBM 从注册训练期末尾截取 `inner_validation_days`，用 `gap_days` 隔开拟合期，按 `rounds` 早停。 |

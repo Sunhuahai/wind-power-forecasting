@@ -12,11 +12,13 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import json
 from pathlib import Path
+import re
 from time import sleep
 
 import numpy as np
 
 from windpower.fleet.data import DAY, GFS_CONTEXT_HOURS, day_times
+from windpower.fleet.ifs_oper_store import canonical_bytes, publish_snapshot, read_snapshot, verify_snapshot
 
 STORE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
 CACHE = Path("runs/ifs_oper_12z")
@@ -26,6 +28,7 @@ GRID = (24.75, 109.75)
 LEADS = tuple(range(27, 52, 3))
 AIFS_LEADS = tuple(range(24, 55, 6))
 SOURCES = {"ifs": date(2024, 3, 7), "aifs-single": date(2025, 2, 27)}
+TRAIN_START = date(2023, 12, 11)
 VALIDATION_STOP = date(2026, 4, 20)
 
 
@@ -60,8 +63,8 @@ def wind_ranges(index, target, lead, model="ifs"):
         if start < 0 or not 0 < size <= 8_000_000:
             raise ValueError("Unexpected ECMWF range size")
         fields[name] = (start, start + size - 1)
-    if len(fields) != 2:
-        raise ValueError("Missing ECMWF 100 m wind")
+    if not _valid_ranges(fields):
+        raise ValueError("Missing or overlapping ECMWF 100 m wind")
     return fields
 
 
@@ -138,67 +141,139 @@ def download(client, target, lead, model="ifs"):
                 raise
             sleep(3 * 2 ** attempt)
     path.parent.mkdir(parents=True, exist_ok=True)
+    checked_wind(row, target, lead, model)
     tmp = path.with_suffix(".part")
     tmp.write_text(json.dumps(row, allow_nan=False))
     tmp.replace(path)
 
 
+def _valid_ranges(ranges):
+    if not isinstance(ranges, dict) or set(ranges) != {"100u", "100v"}:
+        return False
+    for span in ranges.values():
+        if (not isinstance(span, (list, tuple)) or len(span) != 2
+                or any(type(offset) is not int for offset in span)
+                or not 0 <= span[0] <= span[1] < span[0] + 8_000_000):
+            return False
+    first, second = sorted(ranges.values(), key=lambda span: span[0])
+    return first[1] < second[0]
+
+
 def checked_wind(row, target, lead, model="ifs"):
     issued, _, cutoff = day_times(target, 12)
-    if (row["key"] != object_key(target, lead, model) or tuple(row["grid"]) != GRID
+    _, leads = archive_settings(model)
+    if (not TRAIN_START <= target < VALIDATION_STOP or type(lead) is not int or lead not in leads
+            or row["key"] != object_key(target, lead, model) or tuple(row["grid"]) != GRID
             or row["issued"] != issued.isoformat() or not row["etag"]
             or not issued <= datetime.fromisoformat(row["modified"]) <= cutoff
-            or set(row["sha256"]) != {"100u", "100v"}):
+            or set(row["sha256"]) != {"100u", "100v"}
+            or any(not re.fullmatch("[0-9a-f]{64}", v) for v in row["sha256"].values())
+            or not _valid_ranges(row.get("ranges"))):
         raise ValueError(f"Invalid ECMWF 12Z provenance for {target} f{lead:03d}")
-    tile = np.asarray(row["wind"], dtype=float)
-    if tile.shape != (3, 3, 2) or not np.isfinite(tile).all() or np.max(abs(tile)) > 150:
+    tile = np.asarray(row["wind"])
+    if (tile.shape != (3, 3, 2) or tile.dtype.kind not in "fiu"
+            or not np.isfinite(tile).all() or np.max(abs(tile.astype(float))) > 150):
         raise ValueError("Invalid ECMWF 12Z tile")
     return tile
 
 
+def _cached_tile(target, lead, model):
+    path = tile_path(target, lead, model)
+    try:
+        row = json.loads(path.read_bytes())
+        checked_wind(row, target, lead, model)
+    except FileNotFoundError:
+        return None
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
+        raise ValueError(f"Invalid ECMWF tile {path}: {exc}") from exc
+    return row
+
+
+def audit_cache(first, stop, model):
+    """Read only completed files. Return newest-first gaps for resumable downloads."""
+    if not TRAIN_START <= first < stop <= VALIDATION_STOP:
+        raise ValueError("Invalid ECMWF archive period")
+    _, leads = archive_settings(model)
+    jobs, invalid = [], []
+    complete = 0
+    days = (stop - first).days
+    for i in range(1, days + 1):
+        target = stop - i * DAY
+        before = len(jobs)
+        for lead in leads:
+            try:
+                if _cached_tile(target, lead, model) is not None:
+                    continue
+            except ValueError as exc:
+                invalid.append(str(exc))
+            jobs.append((target, lead))
+        complete += len(jobs) == before
+    expected = days * len(leads)
+    return jobs, {"model": model, "first": first.isoformat(), "stop": stop.isoformat(),
+                  "expected_days": days, "complete_days": complete, "expected_tiles": expected,
+                  "valid_tiles": expected - len(jobs), "missing_tiles": len(jobs) - len(invalid),
+                  "invalid_tiles": len(invalid), "errors": invalid}
+
+
 def freeze_archive(first, stop, model="ifs"):
     """Pin a sparse archive so new downloads cannot silently change previous runs."""
-    if not first < stop <= VALIDATION_STOP:
+    if not TRAIN_START <= first < stop <= VALIDATION_STOP:
         raise ValueError("Invalid ECMWF archive period")
     cache, leads = archive_settings(model)
     rows = []
     for i in range((stop - first).days):
         target = first + i * DAY
         for lead in leads:
-            path = tile_path(target, lead, model)
-            if path.is_file():
-                row = json.loads(path.read_bytes())
-                checked_wind(row, target, lead, model)
+            row = _cached_tile(target, lead, model)
+            if row is not None:
                 rows.append([target.isoformat(), lead, row])
     if not rows:
         raise ValueError("No ECMWF 12Z tiles to freeze")
-    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    payload = canonical_bytes(rows)
     digest = hashlib.sha256(payload).hexdigest()
     path = cache / "snapshots" / f"{digest}.json"
     path.parent.mkdir(exist_ok=True)
-    if not path.exists():
+    if path.exists():
+        verify_snapshot(path.read_bytes(), digest)
+    else:
         tmp = path.with_suffix(".part")
         tmp.write_bytes(payload)
         tmp.replace(path)
     return digest, len(rows)
 
 
-def load_oper_context(snapshot, grid, first, stop, model="ifs"):
+def snapshot_rows(snapshot, model, backend="file"):
+    cache, _ = archive_settings(model)
+    if not re.fullmatch("[0-9a-f]{64}", snapshot):
+        raise ValueError("Invalid ECMWF 12Z snapshot ID")
+    if backend == "timescale":
+        rows = read_snapshot(model, snapshot)
+    elif backend == "file":
+        payload = (cache / "snapshots" / f"{snapshot}.json").read_bytes()
+        verify_snapshot(payload, snapshot)
+        rows = json.loads(payload)
+    else:
+        raise ValueError("Unknown ECMWF 12Z backend")
+    previous = None
+    for stamp, lead, row in rows:
+        target = date.fromisoformat(stamp)
+        checked_wind(row, target, lead, model)
+        if previous is not None and (target, lead) <= previous:
+            raise ValueError("Duplicate or unordered ECMWF 12Z target and lead")
+        previous = target, lead
+    return rows
+
+
+def load_oper_context(snapshot, grid, first, stop, model="ifs", *, backend="file"):
     """Return 12Z central U, V, speed. Missing leads never borrow another cycle."""
-    if tuple(grid) != GRID or not first < stop <= VALIDATION_STOP:
+    if tuple(grid) != GRID or not TRAIN_START <= first < stop <= VALIDATION_STOP:
         raise ValueError("ECMWF 12Z only supports the registered validation grid and period")
-    cache, leads = archive_settings(model)
-    payload = (cache / "snapshots" / f"{snapshot}.json").read_bytes()
-    if hashlib.sha256(payload).hexdigest() != snapshot:
-        raise ValueError("ECMWF 12Z snapshot checksum mismatch")
+    _, leads = archive_settings(model)
     native = np.full(((stop - first).days, len(leads), 2), np.nan)
-    for stamp, lead, row in json.loads(payload):
+    for stamp, lead, row in snapshot_rows(snapshot, model, backend):
         target = date.fromisoformat(stamp)
         if first <= target < stop:
-            index = (target - first).days, leads.index(lead)
-            if np.isfinite(native[index]).any():
-                raise ValueError("Duplicate ECMWF 12Z target and lead")
-            native[index] = checked_wind(row, target, lead, model)[1, 1]
+            native[(target - first).days, leads.index(lead)] = row["wind"][1][1]
     if not np.isfinite(native).any():
         raise ValueError("No overlapping ECMWF 12Z forecast data")
     # Local 00:00–23:00 = f028–051. Keep non-target context masked.
@@ -218,21 +293,34 @@ def main():
     parser.add_argument("--first", type=date.fromisoformat)
     parser.add_argument("--stop", type=date.fromisoformat, default=VALIDATION_STOP)
     parser.add_argument("--workers", type=int, default=3)
-    parser.add_argument("--freeze", action="store_true", help="Pin available tiles without network access")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--audit", action="store_true", help="Report cache coverage without network or database")
+    mode.add_argument("--freeze", action="store_true", help="Pin available tiles without network access")
+    mode.add_argument("--publish", metavar="SHA256", help="Import a frozen snapshot into local TimescaleDB")
     args = parser.parse_args()
     args.first = args.first or SOURCES[args.model]
-    _, leads = archive_settings(args.model)
-    if not date(2023, 12, 11) <= args.first < args.stop <= VALIDATION_STOP or not 1 <= args.workers <= 12:
+    if not TRAIN_START <= args.first < args.stop <= VALIDATION_STOP or not 1 <= args.workers <= 12:
         parser.error("Require training/validation target days only and 1–12 workers")
+    if args.publish is not None:
+        rows = snapshot_rows(args.publish, args.model)
+        inserted = publish_snapshot(args.model, args.publish, rows)
+        print(json.dumps({"snapshot": args.publish, "tiles": len(rows), "inserted": inserted}))
+        return
     if args.freeze:
         digest, count = freeze_archive(args.first, args.stop, args.model)
         print(json.dumps({"snapshot": digest, "tiles": count}))
         return
+    jobs, report = audit_cache(args.first, args.stop, args.model)
+    if args.audit:
+        print(json.dumps(report))
+        return
+    for error in report["errors"]:
+        print("Retrying", error, flush=True)
+    print(f"Pending tiles: {len(jobs)}", flush=True)
+    if not jobs:
+        return
     import httpx
 
-    jobs = [(args.stop - i * DAY, lead) for i in range(1, (args.stop - args.first).days + 1)
-            for lead in leads if not tile_path(args.stop - i * DAY, lead, args.model).exists()]
-    print(f"Pending tiles: {len(jobs)}", flush=True)
     failures = 0
     with httpx.Client(timeout=45) as client, ThreadPoolExecutor(args.workers) as pool:
         pending = {pool.submit(download, client, *job, args.model): job for job in jobs}

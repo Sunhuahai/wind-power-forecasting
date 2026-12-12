@@ -63,7 +63,7 @@ def test_scada_query_keeps_cutoff_inclusive_and_legacy_bound_exclusive(monkeypat
     cursor.execute.return_value.fetchone.return_value = (24.75, 109.25)
     cursor.__iter__.return_value = [("F01", start, 70.), ("F01", cutoff, 80.)]
     connection = SimpleNamespace(connection=SimpleNamespace(
-        driver_connection=SimpleNamespace(cursor=lambda: nullcontext(cursor)),
+        driver_connection=SimpleNamespace(cursor=lambda **kwargs: nullcontext(cursor)),
     ))
     monkeypatch.setattr(data, "local_database", lambda: SimpleNamespace(connect=lambda: nullcontext(connection)))
     cfg = dict(turbines=["F01"], archive_sha256="registered", partition="validation")
@@ -241,3 +241,40 @@ def test_registered_runner_default_stops_before_test_observations(monkeypatch):
     monkeypatch.setattr(d1_gfs_turbines, "read_scada_matrix", check_query)
     with pytest.raises(StopIteration):
         d1_gfs_turbines.run()
+
+
+def test_streamed_grid_accepts_unordered_identical_revisions_and_rejects_conflicts():
+    start = datetime(2026, 1, 10)
+    turbines = {"F02": 0, "F01": 1}
+    rows = [("F01", start + STEP, 1., None), ("F02", start, None, None),
+            ("F01", start, 2., 3.), ("F01", start + STEP, 1., None)]
+    values = np.full((2, 2, 2), np.nan)
+    data._fill_scada_grid(values, rows, turbines, start)
+    np.testing.assert_equal(values[:, 1], [[2., 3.], [1., np.nan]])
+    assert np.isnan(values[:, 0]).all()
+    for changed in [("F01", start + STEP, 1., 1.), ("F02", start, 0., None)]:
+        with pytest.raises(ValueError, match="Conflicting"):
+            data._fill_scada_grid(values, [*rows, changed], turbines, start)
+    with pytest.raises(ValueError, match="all registered"):
+        data._fill_scada_grid(values, rows[:1], turbines, start)
+    for timestamp in [start - STEP, start + timedelta(seconds=1), start + 2 * STEP]:
+        with pytest.raises(ValueError, match="outside"):
+            data._fill_scada_grid(values, [("F01", timestamp, 2., 3.)], turbines, start)
+
+
+def test_legacy_lightgbm_preserves_inner_validation_and_weights(monkeypatch):
+    from windpower.fleet import models
+
+    class LegacyRegressor:
+        def fit(self, x, y, *, sample_weight, eval_set, callbacks, eval_sample_weight):
+            self.booster_ = (eval_set, eval_sample_weight)
+
+    monkeypatch.setattr(models, "LGBMRegressor", LegacyRegressor)
+    x = np.arange(12.).reshape(6, 2)
+    power = np.arange(1., 7.)
+    model = LightGBMFleetModel({}, capacity_kw=10., early_stopping_rounds=2)
+    model.fit(x[:4], power[:4], validation=(x[4:], power[4:]))
+    folds, weights = model.booster_
+    np.testing.assert_equal(folds[0][0], x[4:])
+    np.testing.assert_equal(folds[0][1], power[4:])
+    np.testing.assert_equal(weights[0], model._weights(power[4:]))

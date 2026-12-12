@@ -10,15 +10,15 @@
 
 ## 当前研究状态
 
-截至 2026-12-09，三类任务已完成 V1 独立验收和 V2、V3 验证选型。下表为验证集十机日均准确率，使用原生 10 分钟广西研究代理。 [V1 验收台账](研究记录/d1-algorithm-optimization-plan.md#5-三类独立测试验收) · [V3 选型台账](研究记录/d1-algorithm-optimization-plan.md#7-v3-验证集迭代台账)
+截至 2026-12-12，三类任务的验证基线如下。表中为 2025-10-20 至 2026-04-19 的十机求和结果，按原生 10 分钟广西研究代理计分。正式场站评分仍需并网点数据、核定容量和调度记录。
 
-| 任务 | 当前选用配置 | 验证准确率 | 达标日（共同完整日） |
+| 任务 | 当前基线 | 验证准确率 | 达标日 / 完整日 |
 |---|---|---:|---:|
-| 超短期 10–240 分钟 | [十机联合网络、场站锚定与软融合](../configs/experiments/v3_us_03b_expanding_fleet_anchor_10.json) | 72.514% | 125/161 |
-| 日前 D+1 | [双批次 GFS 与 3×3 空间特征](../configs/experiments/v2_d1_02_spatial_3x3_gfs.json) | 55.984% | 68/162 |
-| 中期 D+4（73–96 小时） | [D+4 空间风场迁移](../configs/experiments/v2_med_01_d4_upgrade.json) | 53.137% | 54/162 |
+| 超短期 10–240 分钟 | [V7，IFS ENS 3×3 滚动风场](../configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json) | 75.219% | 139/161 |
+| 日前 D+1 | [V6，IFS ENS 3×3 空间特征](../configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json) | 59.557% | 85/162 |
+| 中期 D+4（73–96 小时） | [V6，IFS ENS 与 GEFS](../configs/experiments/v6_med_02_d4_gefs_ens.json) | 56.835% | 72/162 |
 
-超短期采用 1.0 场站锚定权重后，中出力 RMSE 从无锚定扩展重训的 6.834 降至 6.426 MW，Bias 从 −4.495 收窄至 −3.791 MW，达标日增加 2 天。正式场站评分待并网点数据、核定容量和调度记录齐备。 [超短期偏置修补](研究记录/d1-algorithm-optimization-plan.md#超短期偏置修补收官) · [W50 总览](../周进展/2026-W50（12-07～12-13）/00_本周总览.md) · [场站数据契约](部署与工程/guangxi-operational-storage.md)
+日前 V10 等权融合在共同完整日多达标 2 天，日均准确率差的七天块区间跨零，保留为候选。IFS 与 AIFS Single 12Z 尚在补档，未计入上表。[历轮选型](研究记录/d1-algorithm-optimization-plan.md) · [W51 验证](../周进展/2026-W51（12-14～12-20）/00_本周总览.md) · [12Z 存储与核验](部署与工程/ECMWF-12Z存储与核验.md) · [场站数据契约](部署与工程/guangxi-operational-storage.md)
 
 ## 三类预测的早期实验计划
 

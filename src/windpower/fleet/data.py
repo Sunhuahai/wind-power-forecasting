@@ -182,6 +182,24 @@ def shared_vendor_weather(weather):
     return first
 
 
+def _fill_scada_grid(observations, rows, turbines, start):
+    # An all-NULL source row is still a revision. NaN alone cannot mark empty slots.
+    filled = np.zeros(observations.shape[:2], dtype=bool)
+    for turbine, timestamp, *row in rows:
+        index, offset = divmod(timestamp - start, STEP)
+        if offset or not 0 <= index < len(observations) or turbine not in turbines:
+            raise ValueError("SCADA row is outside the registered turbine or time grid")
+        column = turbines[turbine]
+        if filled[index, column]:
+            if not np.array_equal(observations[index, column], np.asarray(row, dtype=float), equal_nan=True):
+                raise ValueError(f"Conflicting SCADA revisions for {turbine} at {timestamp}")
+            continue
+        observations[index, column] = row
+        filled[index, column] = True
+    if not filled.any(axis=0).all():
+        raise ValueError("SCADA query did not return all registered turbines")
+
+
 def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cutoff=None, all_partitions=False):
     """Read a local-time SCADA grid with an optional inclusive observation cutoff.
 
@@ -204,7 +222,6 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
         ).fetchone()
         if grid is None:
             raise ValueError("The registered SCADA delivery must be imported before prediction")
-        seen = set()
         partition_clause = "" if all_partitions else "AND f.partition_name = %s"
         params = (archive,) if all_partitions else (archive, partition)
         cutoff_clause = "" if scada_cutoff is None else "AND s.observed_at <= %s"
@@ -214,29 +231,21 @@ def read_scada_matrix(cfg, start, end, fields, *, observed_before=None, scada_cu
         columns = ", ".join(f"{'m' if field in mechanical else 's'}.{field}" for field in fields)
         mechanics_join = ("LEFT JOIN research_scada.fleet_mechanics_10m m USING (file_id, observed_at)"
                           if mechanical else "")
-        cursor.execute(
-            f"""SELECT DISTINCT f.turbine, s.observed_at, {columns}
-            FROM research_scada.fleet_files f
-            JOIN research_scada.fleet_scada_10m s USING (file_id)
-            {mechanics_join}
-            WHERE f.archive_sha256 = %s {partition_clause}
-              AND f.turbine = ANY(%s)
-              AND s.observed_at >= %s AND s.observed_at < %s {cutoff_clause}
-            ORDER BY f.turbine, s.observed_at
-            """, params,
-        )
-        previous = None
-        for turbine, timestamp, *row in cursor:
-            index, offset = divmod(timestamp - start, STEP)
-            if offset or turbine not in turbines:
-                raise ValueError("SCADA row is outside the registered turbine or time grid")
-            if previous == (turbine, timestamp):
-                raise ValueError(f"Conflicting SCADA revisions for {turbine} at {timestamp}")
-            previous = (turbine, timestamp)
-            observations[index, turbines[turbine]] = row
-            seen.add(turbine)
-    if seen != turbines.keys():
-        raise ValueError("SCADA query did not return all registered turbines")
+        # A named binary cursor bounds client memory. Place rows by time and turbine
+        # so PostgreSQL need not sort or deduplicate the entire training window.
+        with conn.connection.driver_connection.cursor(name="fleet_scada_grid", binary=True) as rows:
+            rows.itersize = 8192
+            rows.execute(
+                f"""SELECT f.turbine, s.observed_at, {columns}
+                FROM research_scada.fleet_files f
+                JOIN research_scada.fleet_scada_10m s USING (file_id)
+                {mechanics_join}
+                WHERE f.archive_sha256 = %s {partition_clause}
+                  AND f.turbine = ANY(%s)
+                  AND s.observed_at >= %s AND s.observed_at < %s {cutoff_clause}
+                """, params,
+            )
+            _fill_scada_grid(observations, rows, turbines, start)
     return observations, grid
 
 

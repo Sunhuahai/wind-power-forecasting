@@ -59,6 +59,14 @@ def day_context_padding(raw: np.ndarray) -> np.ndarray:
     return missing
 
 
+def fleet_hourly_wind(nacelle):
+    """Keep a fleet hour only when every turbine has all six physical observations."""
+    if nacelle.ndim != 2 or len(nacelle) % STEPS_PER_DAY or not nacelle.shape[1]:
+        raise ValueError("Expected complete daily grids of ten-minute turbine observations")
+    observed = physical_interval(nacelle, RULES["wind_speed_physical_ms"])
+    return observed.reshape(-1, 24, STEPS_PER_HOUR, nacelle.shape[1]).mean(axis=(2, 3))
+
+
 def local_ifs_wind(ifs, nacelle):
     """Adjust D+1 ENS speed with prior fleet wind errors under similar forecast vectors.
 
@@ -68,9 +76,7 @@ def local_ifs_wind(ifs, nacelle):
     days = len(ifs)
     if ifs.shape != (days, len(GFS_CONTEXT_HOURS), 6) or len(nacelle) != days * STEPS_PER_DAY:
         raise ValueError("Expected aligned daily IFS contexts and 10-minute nacelle winds")
-    observed = physical_interval(nacelle, RULES["wind_speed_physical_ms"])
-    # Require complete fleet hours so turbine outages cannot change the spatial average.
-    hourly = observed.reshape(days * 24, STEPS_PER_HOUR, -1).mean(axis=(1, 2))
+    hourly = fleet_hourly_wind(nacelle).ravel()
     history = ifs[:, 6:30, :3].reshape(-1, 3)
     residual = hourly - history[:, 2]
     corrected = np.full((*ifs.shape[:2], 1), np.nan)

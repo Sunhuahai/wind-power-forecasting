@@ -109,6 +109,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or not any(model["type"] == "day_transformer" for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
     operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys()
+    if "oper_12z_backend" in document["data"] and not operational:
+        raise ValueError("Operational 12Z backend requires a pinned snapshot")
     if operational and (task != "day_ahead" or "ifs_ens" not in document["data"]):
         raise ValueError("Operational 12Z wind requires a D+1 IFS ENS baseline")
     if ifs := document["data"].get("ifs_ens"):

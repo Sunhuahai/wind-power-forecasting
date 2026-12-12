@@ -2,15 +2,15 @@
 
 [周进展](周进展/README.md) · [文档索引](docs/README.md)
 
-十机研究已完成 10–240 分钟滚动基线和逐台日前预测对照。日前模型从开发库读取 NOAA GFS 18Z 预报和对应机组的历史 SCADA，输出次日每十分钟的网侧有功功率。十台风机分别拟合，验证和测试各半年。[十机研究记录](docs/研究记录/fleet-scada-delivery-and-baseline.md)
+广西十机研究覆盖超短期 10–240 分钟、日前 D+1 和中期 D+1 至 D+7。当前验证基线分别为 V7、V6 和 V6。日常选型只用验证集，十分钟研究代理与正式场站考核分开记录。[当前研究状态](docs/README.md#当前研究状态) · [W51 进展](周进展/2026-W51（12-14～12-20）/00_本周总览.md)
 
-后续将分别回测超短期、日前 D+1 和中期，并按各自的验证结果选型。七天 GFS 12Z/18Z 气象输入已准备好，中期功率回测待运行。[当前研究状态](docs/README.md#当前研究状态) · [三类预测实验计划](docs/README.md#后续三类预测实验) · [七天 GFS 数据与复算](docs/部署与工程/GFS七天预报下载入库与复算.md)
+训练数据来自本机 PostgreSQL。已有 GFS 和集合预报按快照读取，新补档的 IFS 与 AIFS Single 12Z 可以从同一份冻结文件或 TimescaleDB 读取。[七天 GFS 复算](docs/部署与工程/GFS七天预报下载入库与复算.md) · [12Z 入库与核验](docs/部署与工程/ECMWF-12Z存储与核验.md)
 
 ## 快速开始
 
 ### 十机日前预测研究
 
-在项目根目录运行。默认从本机开发库读取训练期和验证期的十机实测与 GFS 18Z 快照。
+以下命令复现 W49 单点基线，用来核对环境和数据。请在项目根目录运行，已有同名产物时用 `--out-dir` 指定空目录。
 
 ```sh
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run windpower run-exp configs/experiments/d1_gfs18z_lgbm_baseline.json
