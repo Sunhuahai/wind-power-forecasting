@@ -25,17 +25,20 @@ from windpower.fleet.experiment_evaluation import (
     ARTIFACT_VERSION, FLEET_KEY, SCORE_SCOPE, prediction_grid, score_experiment_split,
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_ultra_short
-from windpower.fleet.experiment_training import DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead, training_oof_schedule
+from windpower.fleet.experiment_training import (
+    DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead, site_wind_schedule, training_oof_schedule,
+)
 from windpower.fleet.features import cross_source_wind, local_ifs_wind, rolling_scada_physics
 from windpower.fleet.gefs_ens_archive import load_gefs_context
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
 from windpower.fleet.gfs_spatial import load_spatial_context
-from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_spatial_context
+from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_graph_context, load_ifs_spatial_context
 from windpower.fleet.ifs_oper_archive import load_oper_context
 from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
 from windpower.fleet.rolling_weather import load_rolling_gfs_spatial, load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
 from windpower.fleet.runners import source_commit
+from windpower.fleet.site_wind import fit_site_wind
 from windpower.fleet.ultra_joint import turbine_displacements_km
 
 def _load_power(data, start, stop, use_online):
@@ -92,7 +95,7 @@ def _target_coverage(known):
             "expected_target_hours": known.size, "covered_target_hours": int(known.sum())}
 
 
-def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False):
+def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False, site_windows=()):
     power, grid, online = _load_power(data, start, stop, use_online)
     gfs = data["gfs"]
     weather, weather_hash = load_gfs(gfs["snapshot"], grid, start, stop, cycle=gfs["cycle_utc"],
@@ -131,6 +134,15 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                                     scada_cutoff=stop - timedelta(days=2) + timedelta(hours=D1_CUTOFF.hour) - STEP)
         # The six ENS point statistics always precede the optional spatial channels.
         local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0])
+        if settings := data["ifs_ens"].get("site_wind_model"):
+            tile = None
+            if settings["type"] == "graph":
+                tile, tile_hash = load_ifs_graph_context(data["ifs_ens"]["snapshot"], grid, start.date(), stop.date())
+                weather_hash = hashlib.sha256((weather_hash + tile_hash).encode()).hexdigest()
+            local, records = fit_site_wind(ensemble_weather, local, wind[..., 0], site_windows, settings, wind_grid=tile, power=power)
+            audit["site_wind_folds"] = records
+            audit["site_wind_sha256"] = _numeric_digest(local)
+            weather_hash = hashlib.sha256((weather_hash + audit["site_wind_sha256"]).encode()).hexdigest()
         audit["ifs_local_wind_coverage"] = context_coverage(local)
         audit["nacelle_sha256"] = _numeric_digest(wind)
         weather_hash = hashlib.sha256((weather_hash + audit["nacelle_sha256"]).encode()).hexdigest()
@@ -352,14 +364,15 @@ def _product_forecasts(cfg, read_end, directory):
     use_context = any(estimator["type"] == "day_transformer" or estimator.get("cycle_evolution")
                       for estimator in estimators)
     if task == "day_ahead":
+        schedule = make_schedule(cfg, read_end)
         power, weather, weather_hash, online, context, spatial, ensemble_weather, audit = _load_day_ahead(
-            data, left, right, use_online=use_online, use_context=use_context,
+            data, left, right, use_online=use_online, use_context=use_context, site_windows=site_wind_schedule(cfg, schedule),
         )
         _shape_guard(power, weather, cfg, read_days)
         if source := config["evaluation"].get("replay_from"):
             forecast, replay = _replay_forecast(cfg, directory / source, power, _numeric_digest(power), weather_hash)
         else:
-            forecast = fit_day_ahead(cfg, power, weather, make_schedule(cfg, read_end), online=online,
+            forecast = fit_day_ahead(cfg, power, weather, schedule, online=online,
                                      sequence_weather=context, spatial_weather=spatial, ifs_weather=ensemble_weather)
         if audit:
             forecast.fits[0].update(audit)

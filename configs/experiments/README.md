@@ -22,6 +22,15 @@ uv run windpower compare-exp runs/d1_gfs18z_lgbm_baseline runs/<candidate_exp_id
 | `model.prediction_bounds_kw` | 可选。设置 `min`、`max` 中的一项或两项，对预测值裁剪。 |
 | `evaluation` | 主指标可选原生广西 D+1 代理准确率或 MAE、RMSE、Bias。日评分使用共同完整日。块 Bootstrap 使用 7 天日历块，通过 `replicates` 和 `seed` 固定抽样。 |
 
+### 日前场内模型
+
+`data.ifs_ens.site_wind_model` 选择场内风速残差模型。输入固定为 IFS ENS 点统计、空间统计和相似风况订正，需要 `spatial_context` 和 `local_wind_correction`。训练特征由 `folds` 个向前时间折生成，每折宽度和外层扩展重训步长一致。配置、参数与样本范围见[场内风速验证](../../周进展/2026-W51（12-14～12-20）/05_场内风速模型与图网络.md)。
+
+- `type=lightgbm` 为小树模型。`type=graph` 额外使用同一快照中九个格点的 U、V 和时间卷积。图网络可指定 `params.ablation=centre_only` 关闭邻点消息，可指定 `params.low_power_risk=true` 增加低出力风险监督。
+- `windpower compare-exp` 在日前表中按实际出力分解日均得分差。各段贡献以所有共同完整日为分母，可以直接相加。分段误差则使用全部共同有效点，样本数可能不同。
+- 在项目根目录运行 `uv run python -m windpower.fleet.wind_audit --site-config configs/experiments/v13_d1_01_site_graph.json` 可独立核验风速。需支持配置所选设备的 PyTorch 环境。
+- 在上条命令追加 `--power-runs runs`，可将风速订正和逐小时功率变化配对。需事先完成 V6 和所选方案的 validation 运行，输出目录名与实验 ID 一致。省略 `--site-config` 时配对 V6 与 V9。命令核验配置摘要、SCADA 一致性和预测时刻，仅使用实测及各路预测齐全的小时。
+
 如需 15 分钟参照，在确认研究所用区间起点假设后同时设置 `compare_15m: true` 和 `assume_10m_interval_start: true`。15 分钟重采样使用区间重叠权重。重采样后出现负功率的日会在逐日 CSV 标记，仍保留其原生 10 分钟结果。正式场站准确率记录为 `null`。
 
 `evaluation.replay_from` 指定同一输出根目录中已生成的验证运行。Runner 核对建模配置、数据库摘要及配对实测后，用冻结预测进行评分。

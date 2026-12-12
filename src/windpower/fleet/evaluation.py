@@ -168,14 +168,34 @@ def compare_days(report, comparator, settings=None, *, candidate="curve_selected
     )
 
 
-def power_bands(actual, predictions, scale_kw):
-    """Descriptive raw errors for the same paired targets as overall MAE/RMSE."""
-    paired = paired_rows(actual, predictions)
-    bands = {
+def _power_band_masks(actual, scale_kw):
+    return {
         "below_20pct": actual < 0.2 * scale_kw,
         "20_to_below_80pct": (actual >= 0.2 * scale_kw) & (actual < 0.8 * scale_kw),
         "at_least_80pct": actual >= 0.8 * scale_kw,
     }
+
+
+def score_contributions_pp(actual, baseline, candidate, scale_kw):
+    """Split the change in mean daily accuracy by actual output on paired complete days."""
+    common = paired_rows(actual, {"baseline": baseline, "candidate": candidate})
+    complete = common.reshape(-1, STEPS_PER_DAY).all(axis=1)
+    if not complete.any():
+        return None
+    observed, old, new = (x.reshape(-1, STEPS_PER_DAY)[complete] for x in (actual, baseline, candidate))
+    scale = np.maximum(observed, guangxi.CAPACITY_FLOOR_FRACTION * scale_kw)
+    before, after = ((x - observed)**2 / scale**2 for x in (old, new))
+    # Difference of square roots. Two perfect predictions contribute zero.
+    total = (np.sqrt(before.mean(axis=1)) + np.sqrt(after.mean(axis=1)))[:, None]
+    points = np.divide(before - after, total, out=np.zeros_like(before), where=total > 0)
+    return {name: float(100 * np.where(mask, points, 0.).mean())
+            for name, mask in _power_band_masks(observed, scale_kw).items()}
+
+
+def power_bands(actual, predictions, scale_kw):
+    """Descriptive raw errors for the same paired targets as overall MAE/RMSE."""
+    paired = paired_rows(actual, predictions)
+    bands = _power_band_masks(actual, scale_kw)
     result = {}
     for name, band in bands.items():
         mask = paired & band

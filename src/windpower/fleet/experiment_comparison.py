@@ -10,12 +10,13 @@ import polars as pl
 
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet.data import SITE_TZ
-from windpower.fleet.evaluation import GX_RULE, compare_days, paired_rows
+from windpower.fleet.evaluation import GX_RULE, compare_days, paired_rows, score_contributions_pp
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_evaluation import (
     ARTIFACT_VERSION, FLEET_KEY, compare_resampled_fleet, native_metrics, prediction_grid,
 )
 from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS
+from windpower.fleet.features import STEPS_PER_HOUR
 
 KEYS = ["turbine", "valid_at", "issued_at"]
 POWER = ["actual_kw", "prediction_kw"]
@@ -84,6 +85,31 @@ def _fleet_forecast(directory, manifest, panel_actual, panel_forecast, split, fi
     return forecast[:, 0]
 
 
+def hourly_power_errors(root, configs, first, stop):
+    """Read complete fleet hours only, with the exact validation runs used by the wind audit."""
+    turbines = configs[0].document["data"]["turbines"]
+    grid = prediction_grid(turbines, first, stop)
+    errors = []
+    for config in configs:
+        left, right = config.windows.splits(False)["validation"]
+        if (config.document["task"] != "day_ahead" or not left <= first < stop <= right
+                or config.document["data"]["turbines"] != turbines):
+            raise ValueError("Expected identical day-ahead turbines and validation dates")
+        directory = root / config.document["experiment_id"]
+        manifest, logged = _load_manifest(directory)
+        if logged.sha256 != config.sha256 or manifest["scored_splits"] != ["validation"]:
+            raise ValueError(f"Expected matching validation-only run in {directory}")
+        actual, pred = _align(directory, "validation", grid, first, stop, len(turbines))
+        if errors:
+            if manifest["data_sha256"] != digest or not np.array_equal(actual, reference, equal_nan=True):
+                raise ValueError("Wind audit power runs must share SCADA actuals")
+        else:
+            digest, reference = manifest["data_sha256"], actual
+        fleet = _fleet_forecast(directory, manifest, actual, pred, "validation", first, stop)
+        errors.append((fleet - actual.sum(axis=1)).reshape(-1, 24, STEPS_PER_HOUR).mean(axis=2))
+    return errors
+
+
 def _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast,
              site_base, site_cand, start, capacity, bootstrap, task):
     common = np.isfinite(base_actual) & np.isfinite(cand_actual)
@@ -96,6 +122,9 @@ def _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast,
     }
     fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1), site_base, site_cand,
                             start, capacity["fleet_sum_kw"], bootstrap, task=task)
+    if task == "day_ahead":
+        shared = np.where(common, base_actual, np.nan).sum(axis=1)
+        fleet["score_contributions_pp"] = score_contributions_pp(shared, site_base, site_cand, capacity["fleet_sum_kw"])
     return {"fleet_sum": fleet, "per_turbine": per_turbine}
 
 
@@ -225,9 +254,12 @@ def comparison_markdown(comparison: dict) -> str:
             lines.append(f"| {name} | {b['paired_points']}/{b['expected_points']} | {' | '.join(deltas)} "
                          f"| {points} | {days} | {joint} |")
 
+        labels = {"below_20pct": "<20%", "20_to_below_80pct": "20%–<80%", "at_least_80pct": "≥80%"}
+        if contributions := period["fleet_sum"].get("score_contributions_pp"):
+            pieces = "，".join(f"{label} 为 {contributions[band]:+.4f}" for band, label in labels.items())
+            lines += ["", f"{fleet_label}在共同完整日的准确率差按实测出力分解（百分点），{pieces}。"]
         lines += ["", "| 机组 | 出力段（占训练容量） | 共同点数 | Δ MAE MW | Δ RMSE MW | Δ Bias MW | 样本提示 |",
                   "|---|---|---:|---:|---:|---:|---|"]
-        labels = {"below_20pct": "<20%", "20_to_below_80pct": "20%–<80%", "at_least_80pct": "≥80%"}
         for name, row in cohorts:
             for band, label in labels.items():
                 b = row["baseline"]["power_bands_mw"][band]

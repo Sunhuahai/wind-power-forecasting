@@ -260,3 +260,21 @@ def test_streamed_grid_accepts_unordered_identical_revisions_and_rejects_conflic
     for timestamp in [start - STEP, start + timedelta(seconds=1), start + 2 * STEP]:
         with pytest.raises(ValueError, match="outside"):
             data._fill_scada_grid(values, [("F01", timestamp, 2., 3.)], turbines, start)
+
+
+def test_day_score_contributions_sum_over_complete_days_only():
+    from windpower.fleet.evaluation import score_contributions_pp
+
+    observed = np.tile([0., 20., 80.], STEPS_PER_DAY).astype(float)
+    baseline = observed.copy()
+    candidate = observed.copy()
+    day = STEPS_PER_DAY
+    baseline[:day:3] += 10.
+    candidate[1:day:3] += 2.
+    candidate[2 * day:] += 500.
+    candidate[-1] = np.nan
+    contributions = score_contributions_pp(observed, baseline, candidate, 100.)
+    assert contributions["below_20pct"] > 0 > contributions["20_to_below_80pct"]
+    assert contributions["at_least_80pct"] == 0.
+    assert sum(contributions.values()) == pytest.approx(100 * (.5 - .1) / np.sqrt(3) / 2)
+    assert score_contributions_pp(observed[-day:], baseline[-day:], candidate[-day:], 100.) is None

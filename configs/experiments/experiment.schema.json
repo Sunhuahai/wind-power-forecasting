@@ -58,6 +58,41 @@
           "properties": {
             "snapshot": {"type": "string", "minLength": 1},
             "spatial_context": {"type": "boolean", "default": false},
+            "site_wind_model": {
+              "type": "object", "additionalProperties": false,
+              "required": ["type", "folds", "params"],
+              "properties": {
+                "type": {"enum": ["lightgbm", "graph"]},
+                "folds": {"type": "integer", "minimum": 1},
+                "params": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["learning_rate", "random_state"],
+                  "properties": {
+                    "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+                    "random_state": {"type": "integer", "minimum": 0},
+                    "n_estimators": {"type": "integer", "minimum": 1},
+                    "num_leaves": {"type": "integer", "minimum": 2},
+                    "min_child_samples": {"type": "integer", "minimum": 1},
+                    "n_jobs": {"const": 1}, "verbosity": {"type": "integer"},
+                    "hidden_size": {"type": "integer", "minimum": 1},
+                    "epochs": {"type": "integer", "minimum": 1},
+                    "batch_days": {"type": "integer", "minimum": 1},
+                    "device": {"enum": ["cpu", "cuda"]},
+                    "ablation": {"const": "centre_only"},
+                    "low_power_risk": {"const": true}
+                  }
+                }
+              },
+              "if": {"properties": {"type": {"const": "graph"}}},
+              "then": {"properties": {"params": {
+                "required": ["hidden_size", "epochs", "batch_days", "device"],
+                "propertyNames": {"enum": ["hidden_size", "epochs", "batch_days", "device", "learning_rate", "random_state", "ablation", "low_power_risk"]}
+              }}},
+              "else": {"properties": {"params": {
+                "required": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity"],
+                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state"]}
+              }}}
+            },
             "local_wind_blend": {"enum": ["equal", "power_ramp"]},
             "local_wind_correction": {"type": "boolean", "default": false},
             "cross_source_physics": {"type": "boolean", "default": false},

@@ -13,7 +13,7 @@ from windpower.cli import app
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import experiment, experiment_products
 from windpower.fleet.data import SITE_TZ
-from windpower.fleet.experiment_comparison import compare_experiments, comparison_markdown
+from windpower.fleet.experiment_comparison import compare_experiments, comparison_markdown, hourly_power_errors
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.experiment_training import _day_ahead_panel, _expanding_schedule, _fit_model
 
@@ -123,6 +123,30 @@ def test_run_exp_test_gate_and_artifact_roundtrip(synthetic_experiment, tmp_path
     existing = runner.invoke(app, ["run-exp", str(config_path), "--out-dir", str(locked), "--unlock-test"])
     assert existing.exit_code == 1 and "Output already exists" in existing.output
     assert pl.read_parquet(locked / "predictions.parquet").equals(frame)
+
+
+def test_hourly_power_errors_match_validation_runs_and_skip_incomplete_hours(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    configs = []
+    for name in ("reference", "local"):
+        config["experiment_id"] = name
+        directory = tmp_path / name
+        frame = _invoke_run(config, path, directory)
+        configs.append(parse_experiment_config(path.read_bytes()))
+        frame.reverse().with_columns((pl.col("actual_kw") + 3).alias("prediction_kw")).write_parquet(
+            directory / "predictions.parquet")
+    first, second = hourly_power_errors(tmp_path, configs, VALIDATION_START, VALIDATION_END)
+    assert first.shape == (3, 24) and np.isnan(first[1, 1])
+    np.testing.assert_allclose(first[np.isfinite(first)], 6.)
+    np.testing.assert_equal(first, second)
+    with pytest.raises(ValueError, match="validation dates"):
+        hourly_power_errors(tmp_path, configs, VALIDATION_START, VALIDATION_END + timedelta(days=1))
+    frame.with_columns((pl.col("actual_kw") + 1).alias("actual_kw")).write_parquet(directory / "predictions.parquet")
+    with pytest.raises(ValueError, match="SCADA actuals"):
+        hourly_power_errors(tmp_path, configs, VALIDATION_START, VALIDATION_END)
+    with pytest.raises(ValueError, match="matching validation-only"):
+        hourly_power_errors(tmp_path, [parse_experiment_config(path.read_bytes() + b" ")],
+                            VALIDATION_START, VALIDATION_END)
 
 
 def test_compare_pairs_native_keys_and_uses_common_complete_days(synthetic_experiment, tmp_path):

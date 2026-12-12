@@ -96,6 +96,15 @@ def training_oof_schedule(config: ExperimentConfig, block_days: int, folds: int,
     return result
 
 
+def site_wind_schedule(config, outer):
+    """Build out-of-fold training features before the outer prediction blocks."""
+    site = config.document["data"].get("ifs_ens", {}).get("site_wind_model")
+    if not site:
+        return ()
+    step = config.document["retrain_schedule"]["step_days"]
+    return training_oof_schedule(config, step, site["folds"]) + outer
+
+
 @dataclass(frozen=True)
 class FeaturePanel:
     base: np.ndarray
@@ -412,12 +421,14 @@ def fit_day_ahead(
     if settings.get("ensemble"):
         result = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
                                spatial_weather, ifs_weather)
-        mode = document["data"].get("ifs_ens", {}).get("local_wind_blend")
+        ifs = document["data"].get("ifs_ens", {})
+        mode = ifs.get("local_wind_blend")
         if not mode:
             return result
-        # _load_day_ahead appends exactly one local speed channel, after all common weather.
+        # Remove both site outputs for a clean reference when the risk head is enabled.
+        channels = 2 if ifs.get("site_wind_model", {}).get("params", {}).get("low_power_risk") else 1
         reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
-                                  spatial_weather, ifs_weather[..., :-1])
+                                  spatial_weather, ifs_weather[..., :-channels])
         if reference.fleet_kw is not None or result.fleet_kw is not None:
             raise ValueError("Local wind blending requires turbine-sum forecasts")
         capacity = training_capacity_kw(power[schedule[0].training].sum(axis=1))

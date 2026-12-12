@@ -56,6 +56,15 @@ def load_ifs_spatial_context(snapshot, grid, first, stop, lead_day):
     return features, digest
 
 
+def load_ifs_graph_context(snapshot, grid, first, stop):
+    """Interpolate both mean wind components at each of the nine native 00Z grid points."""
+    rows, digest = context_rows(SPATIAL_TABLE, "wind", snapshot, grid, first, stop, 1)
+    if not rows:
+        raise ValueError("No 3×3 IFS wind graph for the requested dates")
+    raw = context_grid(rows, first, stop, 1, channels=18)
+    return raw.reshape(*raw.shape[:2], 9, 2), digest
+
+
 def context_coverage(features):
     known = np.isfinite(features).all(axis=-1)
     return {"expected_days": len(known), "complete_days": int(known.all(axis=1).sum()),

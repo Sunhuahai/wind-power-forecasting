@@ -129,10 +129,10 @@ def context_hours(lead_day):
     return 16 + 24 * lead_day + np.asarray(GFS_CONTEXT_HOURS)
 
 
-def context_grid(rows, first, stop, lead_day):
-    """Interpolate six native channels within each admissible 00Z run."""
+def context_grid(rows, first, stop, lead_day, *, channels=len(STATISTICS)):
+    """Interpolate native channels within each admissible 00Z run."""
     hours = context_hours(lead_day)
-    native = np.full(((stop - first).days, len(NATIVE_LEADS), len(STATISTICS)), np.nan)
+    native = np.full(((stop - first).days, len(NATIVE_LEADS), channels), np.nan)
     for issued, lead, fields in rows:
         utc = issued.astimezone(UTC)
         target = utc.date() + (lead_day + 1) * DAY

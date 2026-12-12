@@ -102,16 +102,20 @@ def test_local_blend_is_strictly_frozen_and_requires_correction():
         parse_experiment_config(json.dumps(cfg).encode())
 
 
-def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(monkeypatch):
+@pytest.mark.parametrize("name,channels,expected", [
+    ("v10_d1_02_ifs_power_ramp", 13, 1.25),
+    ("v14_d1_03_centre_risk_equal", 14, 1.5),
+])
+def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(monkeypatch, name, channels, expected):
     from windpower.fleet import experiment_training as training
 
-    cfg = parse_experiment_config(Path("configs/experiments/v10_d1_02_ifs_power_ramp.json").read_bytes())
-    weather = np.arange(2 * 36 * 13).reshape(2, 36, 13)
+    cfg = parse_experiment_config(Path(f"configs/experiments/{name}.json").read_bytes())
+    weather = np.arange(2 * 36 * channels).reshape(2, 36, channels)
     seen = []
 
     def fit(config, power, gfs, schedule, online, lead, sequence, spatial, ifs):
         seen.append(ifs)
-        value = 2. if ifs.shape[-1] == 13 else 1.
+        value = 2. if ifs.shape[-1] == channels else 1.
         return training.DayAheadForecast(np.full_like(power, value), None, [{}])
 
     monkeypatch.setattr(training, "_fit_ensemble", fit)
@@ -120,6 +124,6 @@ def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(m
     power[144:] = 1.e8
     result = training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=weather)
     np.testing.assert_equal(seen[0], weather)
-    np.testing.assert_equal(seen[1], weather[..., :-1])
+    np.testing.assert_equal(seen[1], weather[..., :12])
     assert result.fits[0]["local_wind_blend"]["capacity_kw"] == 100.
-    np.testing.assert_equal(result.turbines_kw, 1.25)
+    np.testing.assert_equal(result.turbines_kw, expected)

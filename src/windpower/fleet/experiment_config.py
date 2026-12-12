@@ -114,6 +114,13 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task != "day_ahead":
             raise ValueError("Local IFS wind correction requires D+1 forecasts")
+        if "site_wind_model" in ifs and (
+            task != "day_ahead" or document["retrain_mode"] != "expanding"
+            or not ifs.get("local_wind_correction") or not ifs.get("spatial_context")
+            or ifs.get("cross_source_physics") or operational
+            or "gefs_ens" in document["data"] or windows.gap_days < 1
+        ):
+            raise ValueError("Site wind model requires expanding D+1 IFS spatial and analogue inputs only")
         if "local_wind_blend" in ifs and (
             not ifs.get("local_wind_correction") or "frozen_weights" not in ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))

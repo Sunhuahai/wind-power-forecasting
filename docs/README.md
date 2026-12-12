@@ -18,7 +18,7 @@
 | 日前 D+1 | [V6，IFS ENS 3×3 空间特征](../configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json) | 59.557% | 85/162 |
 | 中期 D+4（73–96 小时） | [V6，IFS ENS 与 GEFS](../configs/experiments/v6_med_02_d4_gefs_ens.json) | 56.835% | 72/162 |
 
-日前 V10 等权融合在共同完整日多达标 2 天，日均准确率差的七天块区间跨零，保留为候选。IFS 与 AIFS Single 12Z 尚在补档，未计入上表。[历轮选型](研究记录/d1-algorithm-optimization-plan.md) · [W51 验证](../周进展/2026-W51（12-14～12-20）/00_本周总览.md) · [12Z 存储与核验](部署与工程/ECMWF-12Z存储与核验.md) · [场站数据契约](部署与工程/guangxi-operational-storage.md)
+日前 V10 等权融合在共同完整日多达标 2 天，日均准确率差的七天块区间跨零，保留为候选。IFS 与 AIFS Single 12Z 已覆盖验证期，训练历史仍在补档。[场内时空图网络](../周进展/2026-W51（12-14～12-20）/05_场内风速模型与图网络.md)降低了机舱风速误差，低出力高估仍限制日前得分。[历轮选型](研究记录/d1-algorithm-optimization-plan.md) · [W51 验证](../周进展/2026-W51（12-14～12-20）/00_本周总览.md) · [12Z 存储与核验](部署与工程/ECMWF-12Z存储与核验.md) · [场站数据契约](部署与工程/guangxi-operational-storage.md)
 
 ## 三类预测的早期实验计划
 
