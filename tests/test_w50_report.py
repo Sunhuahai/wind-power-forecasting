@@ -55,7 +55,7 @@ def test_w50_optimization_notes_explain_each_plotted_step():
             assert "达标" in paragraph
 
 
-def test_published_policy_thresholds_and_rolling_versions():
+def test_published_thresholds_and_rolling_diagrams():
     with ZipFile(deck.OUTPUT) as archive:
         overview = _paragraphs(archive, "ppt/slides/slide13.xml")
         assert "141 / 162" in overview
@@ -68,7 +68,11 @@ def test_published_policy_thresholds_and_rolling_versions():
         assert inventory.count("2023-12-11") == 4
         assert {"2025-07-21", "2025-10-20", "截至 2026-04-19"} <= set(inventory)
         flow = _paragraphs(archive, "ppt/slides/slide6.xml")
-        assert {"现场观测", "天气预报", "十机联合网络", "按提前量融合"} <= set(flow)
-        text = _paragraphs(archive, "ppt/slides/slide4.xml")
-        assert {"16 次对 10:00 的预测", "24 次对 10:00 的预测", "09:45", "09:50"} <= set(text)
+        assert {"F01 单机特征", "共享特征", "十机平均", "10:00 天气特征", "功率调整比例"} <= set(flow)
+        assert {"有功", "机舱", "U、V", "均值", "标准差", "分位数", "九点"} <= set(inventory)
+        assert len(deck.CASE_ACTUAL) == len(deck.CASE_V7) == 24
+        assert "ppt/media/closure-ultra-case.png" in archive.namelist()
+        for page in range(1, 10):
+            visible = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
+            assert not any("？" in line or "?" in line or "细则" in line for line in visible)
         assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
