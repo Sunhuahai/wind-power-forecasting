@@ -32,7 +32,7 @@ def test_w50_report_matches_validation_script(output, pages, notes_by_page, fram
                 assert extent is not None and min(int(extent.get(k)) for k in ("cx", "cy")) > 0
             assert "讲稿" in notes and "可能提问" in notes
             assert all(line in notes for line in script.splitlines())
-            assert len(questions) == 2
+            assert len(questions) == (8 if output == deck.SHORT_OUTPUT and page == 1 else 2)
             for question, answer in questions:
                 assert f"问：{question}" in notes and f"答：{answer}" in notes
             if page > 1:
@@ -83,9 +83,11 @@ def test_published_thresholds_and_rolling_diagrams():
         results = _paragraphs(archive, "ppt/slides/slide9.xml")
         assert {"75.219%", "75.218%", "2.831", "2.972", "LightGBM + 十机统计"} <= set(results)
         summary = _paragraphs(archive, "ppt/slides/slide10.xml")
-        assert {"+0.562 个百分点", "−0.002 个百分点"} <= set(summary)
-        assert len(deck.BLEND_GAINS) == 24 and min(deck.BLEND_GAINS) > 0
-        assert round(sum(deck.BLEND_GAINS) / 24, 3) == .562
+        assert {"后续计划", "分析误差", "分配模型权重", "对比三种方案"} <= set(summary)
+        cover = _paragraphs(archive, "ppt/notesSlides/notesSlide1.xml")
+        questions = [line for line in cover[cover.index("可能提问"):] if line.startswith("问：")]
+        for source in ("SCADA", "美国 GFS", "IFS ENS", "GEFS", "欧洲 IFS 12Z", "AIFS Single 12Z"):
+            assert any(source in question for question in questions)
         for page in range(1, 11):
             visible = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
             assert not any("？" in line or "?" in line or "细则" in line for line in visible)
