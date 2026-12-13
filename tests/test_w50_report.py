@@ -61,7 +61,7 @@ def test_published_thresholds_and_rolling_diagrams():
         assert "141 / 162" in overview
         assert any("65%、60%、40%" in line for line in overview)
     with ZipFile(deck.SHORT_OUTPUT) as archive:
-        assert len(deck.SHORT_NOTES) == 9
+        assert len(deck.SHORT_NOTES) == 10
         inventory = _paragraphs(archive, "ppt/slides/slide2.xml")
         for source in ("SCADA", "GFS", "IFS ENS", "GEFS", "AIFS Single"):
             assert any(source in line for line in inventory)
@@ -80,7 +80,13 @@ def test_published_thresholds_and_rolling_diagrams():
         assert {"有功", "机舱", "U、V", "均值", "标准差", "分位数", "九点"} <= set(inventory)
         assert len(deck.CASE_ACTUAL) == len(deck.CASE_V7) == 24
         assert "ppt/media/closure-ultra-case.png" in archive.namelist()
-        for page in range(1, 10):
+        results = _paragraphs(archive, "ppt/slides/slide9.xml")
+        assert {"75.219%", "75.218%", "2.831", "2.972", "LightGBM + 十机统计"} <= set(results)
+        summary = _paragraphs(archive, "ppt/slides/slide10.xml")
+        assert {"+0.562 个百分点", "−0.002 个百分点"} <= set(summary)
+        assert len(deck.BLEND_GAINS) == 24 and min(deck.BLEND_GAINS) > 0
+        assert round(sum(deck.BLEND_GAINS) / 24, 3) == .562
+        for page in range(1, 11):
             visible = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
             assert not any("？" in line or "?" in line or "细则" in line for line in visible)
         assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
