@@ -6,6 +6,7 @@
 
 import argparse
 from copy import deepcopy
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -898,9 +899,9 @@ SHORT_OUTPUT = OUTPUT.with_name("W50_孙华海_风电功率预测_超短期滚�
 SHORT_SECTIONS = ("数据与评分", "模型如何预测", "验证结果")
 SHORT_TITLE = "超短期滚动预测与评分"
 SHORT_FRAMES = {
-    2: ("我们收集了哪些数据？",
-        "超短期 V7 用十台风机的实测记录判断当前出力，用美国和欧洲的天气预报估计未来四小时的风况。",
-        "V7 初始训练期为 2023 年 12 月 11 日至 2025 年 10 月 18 日，验证期为 2025 年 10 月 20 日至 2026 年 4 月 19 日。"),
+    2: ("已入库数据覆盖哪些时段？",
+        "超短期 V7 使用十机实测、美国 GFS 和欧洲 IFS ENS，研究窗口从 2023 年 12 月至 2026 年 4 月。",
+        "按训练和验证窗口内的目标日期展示，首尾日期均计入。时间跨度不代表每天的实测和预测都完整。"),
     3: ("一轮预测要报出未来四小时的功率",
         "以 09:50 起报为例，先读取已到达的观测和天气预报，再预测 10:00 到 13:50 每隔十分钟的十机总功率。",
         "研究采用北京时间和原生 10 分钟记录。每次起报只用已经完成的观测时段与当时可用的天气预报。"),
@@ -910,7 +911,9 @@ SHORT_FRAMES = {
     5: ("只沿用最近实测，提前四小时会差多少？",
         "持续法把最近一次实测功率原样报到未来。提前十分钟，两种方法几乎一样。提前四小时，滚动模型高出 28.86 个百分点。",
         "验证集按提前量分别评分。10–150 分钟有 162 个共同完整日，160–240 分钟有 161 个。这里没有对不同提前量取平均。"),
-    6: FRAMES[6],
+    6: ("如何把现场观测和天气预报结合起来？",
+        "先用两路信息预测功率变化，再按提前量决定采用多少变化。",
+        "超短期 V7 每 10 分钟更新一次。十台机组分别预测，再按同一目标时刻求和。"),
     7: ("同一台风机，十分钟后和四小时后怎么报？",
         "假设最近实测为 7 MW，容量上限为 10 MW。为了单独看融合权重的作用，假设网络在两个时点都建议用掉一半上调空间。",
         "教学算例，功率与容量均为假设值。网络权重取自 V7 训练期标定结果，10 分钟权重取近似值。"),
@@ -924,24 +927,54 @@ SHORT_FRAMES = {
 
 
 def datasets(slide):
-    slide.card(LEFT, TOP, CONTENT, 4.94)
-    columns = ((.93, 3.29), (4.36, 4.43), (9.02, 3.35))
-    for (x, width), heading in zip(columns, ("数据来源", "已整理的记录", "在项目中的用途"), strict=True):
-        slide.box(x, 1.89, width, .34, heading, size=14, bold=True, color=GRAY)
+    # 统一比较研究目标日，避免把 UTC 起报日或尚未完整入库的缓存当成可用窗口。
+    first, last = date(2023, 12, 11), date(2026, 4, 19)
     rows = (
-        ("风机监控系统 SCADA", "10 台风机每 10 分钟的有功功率、机舱风速", "V7 用来判断当前状态"),
-        ("美国全球预报 GFS", "逐小时的百米风速、风向和预报发布时间", "V7 跟踪未来风况变化"),
-        ("欧洲集合预报 IFS ENS", "51 个成员的风速统计量、3 × 3 格点风场", "V7 判断预报分歧和周边风况"),
-        ("美国集合预报 GEFS", "31 个成员的风速分布和风矢量均值", "用于其他预测任务的对照"),
-        ("欧洲 IFS 与 AIFS Single", "12Z 起报的数值预报和人工智能预报", "用于对比两种预报的风速误差"),
+        ("十机实测 SCADA", first),
+        ("美国 GFS", first),
+        ("欧洲 IFS ENS", first),
+        ("美国 GEFS", first),
+        ("欧洲 IFS 12Z", date(2025, 7, 21)),
+        ("欧洲 AIFS Single 12Z", date(2025, 10, 20)),
     )
-    for i, row in enumerate(rows):
-        y = 2.40 + i * .81
-        slide.box(.92, y, 11.46, .012, fill=GRID)
-        for j, ((x, width), value) in enumerate(zip(columns, row, strict=True)):
-            color = PURPLE if j == 0 and i < 3 else INK if j == 0 else AXIS
-            slide.box(x, y+.09, width, .60, value, size=14.3 if j == 0 else 13.2, bold=j == 0, color=color)
-    caption(slide, "紫色三项进入超短期 V7。其余两行已归档供对照使用。12Z 指世界时 12 时起报。")
+    slide.card(LEFT, TOP, CONTENT, 4.94)
+    x0, x1 = 5.55, 12.15
+    slide.box(.97, 1.94, 2.45, .31, "数据源", size=13, bold=True, color=GRAY)
+    slide.box(3.61, 1.94, 1.63, .31, "起始日期", size=13, bold=True, color=GRAY)
+    slide.box(x0, 1.94, 3.32, .31, "覆盖时段", size=13, color=GRAY, bold=True)
+    slide.box(x1-2.56, 1.94, 2.56, .31, f"截至 {last}", size=13, color=INK, bold=True, align="r")
+    slide.box(x1, 2.44, .014, 3.78, fill=MUTED)
+    for i, (label, start) in enumerate(rows):
+        color = PURPLE if i < 3 else GRAY
+        y = 2.72 + i * .62 + (.13 if i >= 3 else 0)
+        slide.box(.97, y-.18, 2.58, .36, label, size=15, color=color, bold=True)
+        slide.box(3.61, y-.18, 1.74, .36, str(start), size=14, color=AXIS)
+        left = x0 + (x1-x0) * (start-first).days / ((last-first).days+1)
+        slide.box(x0, y-.016, x1-x0, .032, fill=GRID)
+        slide.box(left, y-.093, x1-left, .186, fill=color, radius=3, name=f"{label} 覆盖时段")
+    slide.box(.97, 4.335, 11.18, .012, fill=GRID)
+    caption(slide, "紫色为 V7 输入，灰色为对照资料。12Z 指世界时 12 时起报。")
+
+
+def rolling_flow(slide):
+    slide.card(LEFT, TOP, CONTENT, 4.94)
+    for y, label, detail, color in (
+        (2.91, "现场观测", "历史功率、机舱风速", PURPLE),
+        (5.28, "天气预报", "未来风速、风向和预报分歧", TEAL),
+    ):
+        slide.box(.99, y-.47, 2.95, .42, label, size=20, bold=True, color=color, align="ctr")
+        slide.box(.99, y+.11, 2.95, .36, detail, size=14, color=AXIS, align="ctr")
+        slide.box(4.04, y-.013, .61, .026, fill=color)
+        slide.box(4.63, min(y, 4.095)-.013, .026, abs(y-4.095)+.026, fill=color)
+    slide.box(4.55, 4.005, .18, .18, fill=INK, radius=7)
+    slide.box(4.78, 3.77, .62, .60, "→", size=26, color=GRAY, align="ctr")
+    slide.box(5.52, 3.17, 3.04, 1.84, fill="#F5EFF7", radius=7)
+    slide.box(5.52, 3.56, 3.04, .43, "十机联合网络", size=19, color=PURPLE, bold=True, align="ctr")
+    slide.box(5.52, 4.19, 3.04, .36, "逐台估计功率增减", size=14.5, align="ctr")
+    slide.box(8.70, 3.77, .62, .60, "→", size=26, color=GRAY, align="ctr")
+    slide.box(9.46, 3.56, 2.88, .43, "按提前量融合", size=19, bold=True, align="ctr")
+    slide.box(9.46, 4.19, 2.88, .36, "与最近实测加权", size=14.5, color=AXIS, align="ctr")
+    caption(slide, "提前 10 分钟，网络预测占约 3.5%。提前 4 小时，网络预测占 100%。", size=12)
 
 
 def issuance(slide):
@@ -1023,7 +1056,7 @@ def rolling_summary(slide):
     caption(slide, "V8 增加美国预报的九点风场后，达标日从 139 天降至 137 天，保留 V7。中等出力指实测为容量代理的 20% 至不足 80%。")
 
 
-SHORT_PAGES = (datasets, issuance, averaging, lead_effect, rolling_model, worked_example, progress, rolling_summary)
+SHORT_PAGES = (datasets, issuance, averaging, lead_effect, rolling_flow, worked_example, progress, rolling_summary)
 SHORT_NOTES = (
     (
         "现在是早上九点五十。如果只问十点风机发多少电，最简单的办法就是把刚测到的功率照搬过去。如果问下午一点五十还能发多少电，照搬就很可能出错。这两道题只差了一个提前量，却需要不同程度地依赖天气预报。\n"
@@ -1033,10 +1066,10 @@ SHORT_NOTES = (
          ("四小时是预测的时间长度吗？", "是。每轮都给出接下来四小时内多个时点的功率，最后一个值对应四小时后。")),
     ),
     (
-        "先看紫色的前三行。要回答十点能发多少电，我们需要知道两件事，风机现在发多少电，以及接下来风会怎么变。第一件事由风机监控系统记录，后两行天气预报帮助我们判断第二件事。\n"
+        "先看紫色的前三行。三类输入的研究窗口从 2023 年 12 月 11 日到 2026 年 4 月 19 日。要回答十点能发多少电，我们需要知道两件事，风机现在发多少电，以及接下来风会怎么变。第一件事由风机监控系统记录，第二件事要看美国和欧洲的天气预报。\n"
         "第一行是十台风机每十分钟的记录。我们保留每台机组自己的有功功率和机舱风速。功率告诉我们机组当前发了多少电，机舱风速可以和同期预报对照，看看现场的风比预报更强还是更弱。目标时刻的实测功率要等预测结束后才能用于评分。\n"
         "第二行是美国全球预报系统 GFS。我们提取一百米高度的逐小时风速和风向，同时保存发布时间，这样回看历史时就能选出当时已经拿得到的那一版。第三行是欧洲集合预报 IFS ENS。同一个位置有五十一组模拟，模型能看到平均风速，也能看到各组结果相差多大。再看周围九个格点，就可以判断强风是否出现在场站附近。\n"
-        "最后两行是已经整理的对照资料。美国集合预报有三十一个成员。欧洲还收集了传统数值模式和人工智能模式的两套预报。这些都没有进入本次 V7 的预测。现在把时间定在九点五十，看看这一刻哪些记录可以用。",
+        "灰色三行是对照资料。美国集合预报有三十一个成员。欧洲两套 12Z 预报的可用历史更短，IFS 从 2025 年 7 月 21 日开始，AIFS Single 从 10 月 20 日开始。有些更早的文件已经下载，但还没完整入库，所以图上只标已入库的研究时段。这些都没有进入本次 V7 的预测。现在把时间定在九点五十，看看这一刻哪些记录可以用。",
         (("为什么天气预报是逐小时的，模型却能每十分钟更新？", "风机每十分钟提供新观测。GFS 按目标所在小时取值，欧洲集合预报在同一批次内按时效插值。更新预测不要求每十分钟都有新天气预报。"),
          ("数据是否已经齐全？", "验证窗口有 182 天，两种超短期方案共同完整的有 161 天。正式评分还需要完整的十五分钟场站参考功率、当月装机容量和实际报送记录。")),
     ),

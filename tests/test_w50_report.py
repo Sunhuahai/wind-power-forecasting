@@ -65,6 +65,10 @@ def test_published_policy_thresholds_and_rolling_versions():
         inventory = _paragraphs(archive, "ppt/slides/slide2.xml")
         for source in ("SCADA", "GFS", "IFS ENS", "GEFS", "AIFS Single"):
             assert any(source in line for line in inventory)
+        assert inventory.count("2023-12-11") == 4
+        assert {"2025-07-21", "2025-10-20", "截至 2026-04-19"} <= set(inventory)
+        flow = _paragraphs(archive, "ppt/slides/slide6.xml")
+        assert {"现场观测", "天气预报", "十机联合网络", "按提前量融合"} <= set(flow)
         text = _paragraphs(archive, "ppt/slides/slide4.xml")
         assert {"16 次对 10:00 的预测", "24 次对 10:00 的预测", "09:45", "09:50"} <= set(text)
         assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
