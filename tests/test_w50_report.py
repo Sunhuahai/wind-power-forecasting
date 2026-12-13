@@ -68,7 +68,15 @@ def test_published_thresholds_and_rolling_diagrams():
         assert inventory.count("2023-12-11") == 4
         assert {"2025-07-21", "2025-10-20", "截至 2026-04-19"} <= set(inventory)
         flow = _paragraphs(archive, "ppt/slides/slide6.xml")
-        assert {"F01 单机特征", "共享特征", "十机平均", "10:00 天气特征", "功率调整比例"} <= set(flow)
+        assert {"共享编码器", "单机特征直连", "共享特征", "10 × 64", "24 × 64",
+                "10 × 24 × 64", "10 × 24", "预测头", "调整比例"} <= set(flow)
+        assert flow.count("+") == 4
+        assert ET.fromstring(archive.read("ppt/slides/slide6.xml")).findall(".//p:cxnSp", deck.NS)
+        case = _paragraphs(archive, "ppt/slides/slide4.xml")
+        for predictions in ([deck.CASE_BASELINE] * 24, deck.CASE_V7):
+            mae = sum(abs(a - b) for a, b in zip(deck.CASE_ACTUAL, predictions, strict=True)) / 24
+            assert f"{mae:.2f} MW" in case
+        assert any("优选案例" in line and "91 批" in line for line in case)
         assert {"有功", "机舱", "U、V", "均值", "标准差", "分位数", "九点"} <= set(inventory)
         assert len(deck.CASE_ACTUAL) == len(deck.CASE_V7) == 24
         assert "ppt/media/closure-ultra-case.png" in archive.namelist()

@@ -905,15 +905,15 @@ SHORT_FRAMES = {
     3: ("超短期滚动预测窗口",
         "以 09:50 起报为例，先读取已到达的观测和天气预报，再预测 10:00 到 13:50 每隔十分钟的十机总功率。",
         "研究采用北京时间和原生 10 分钟记录。每次起报只用已经完成的观测时段与当时可用的天气预报。"),
-    4: ("验证首日的预测与实测对比",
-        "验证首日，十机功率在上午骤降。持续法和滚动模型都未能提前捕捉到这次变化。",
-        "验证集首日，北京时间。每个点为同一批次、同一目标时刻的十机功率之和，保留原始负读数。"),
+    4: ("功率下降过程的预测与实测对比",
+        "实测功率从 9.19 MW 降至 0.63 MW。滚动模型跟上了下降趋势，但在 11:00 仍高估约 1.95 MW。",
+        "验证集优选案例。在 171 个完整的 09:50 起报批次中，筛出首尾实测相差至少 4 MW 的 91 批，展示 V7 平均绝对误差最小的一批。"),
     5: ("分提前量预测准确率",
         "持续法把最近一次实测功率原样报到未来。提前十分钟，两种方法几乎一样。提前四小时，滚动模型高出 28.86 个百分点。",
         "验证集按提前量分别评分。10–150 分钟有 162 个共同完整日，160–240 分钟有 161 个。这里没有对不同提前量取平均。"),
     6: ("十机联合网络结构",
-        "每台风机保留自身特征，同时接收十机共享特征和目标时刻的天气信息。",
-        "V7 用同一套网络并行计算全部机组和提前量。十机平均只作用于特征，十机总功率按逐台预测求和。"),
+        "紫色路径保留单机状态，绿色路径汇总十机信息，蓝色路径提供未来 24 个时点的风况。",
+        "V7 前向计算示意。矩阵标注为实际维度，格子与神经元数量仅作示意。预测头采用层归一化、两层全连接和双曲正切函数。"),
     7: ("功率约束与分提前量融合",
         "假设最近实测为 7 MW，容量上限为 10 MW。为了单独看融合权重的作用，假设网络在两个时点都建议用掉一半上调空间。",
         "教学算例，功率与容量均为假设值。网络权重取自 V7 训练期标定结果，10 分钟权重取近似值。"),
@@ -964,37 +964,119 @@ def datasets(slide):
 
 
 def rolling_flow(slide):
+    """V7 forward pass, omitting the batch dimension. All components are editable."""
     slide.card(LEFT, TOP, CONTENT, 4.94)
+    blue, lilac, mint = "#2563A5", "#F5EAF7", "#E4F5F1"
 
-    def block(x, y, width, title, detail, color=INK, bg=CANVAS):
-        slide.box(x, y, width, 1.06, fill=bg, radius=6, name=title)
-        slide.box(x, y+.12, width, .36, title, size=15.5, color=color, bold=True, align="ctr")
-        slide.box(x, y+.57, width, .30, detail, size=12.2, color=AXIS, align="ctr")
+    def label(x, y, value, size=12, color=INK, bold=False, width=2.3):
+        slide.box(x-width/2, y-.16, width, .32, value, size=size, color=color, bold=bold, align="ctr")
 
-    def symbol(x, y, value):
-        slide.box(x, y, .55, .50, value, size=21, bold=True, color=GRAY, align="ctr")
+    def link(x, y, u, v, color=AXIS, *, arrow=True, weight=1.25):
+        connector = add(slide.tree, "p:cxnSp")
+        nv = add(connector, "p:nvCxnSpPr")
+        slide._name(nv, "特征传递" if arrow else "连接线")
+        add(nv, "p:cNvCxnSpPr")
+        add(nv, "p:nvPr")
+        props = add(connector, "p:spPr")
+        transform(props, min(x, u), min(y, v), abs(u-x), abs(v-y))
+        xf = props.find("a:xfrm", NS)
+        if v < y:
+            xf.set("flipV", "1")
+        add(add(props, "a:prstGeom", prst="line"), "a:avLst")
+        line = add(props, "a:ln", w=round(weight * 12700))
+        solid(line, color)
+        if arrow:
+            add(line, "a:tailEnd", type="triangle", w="med", len="med")
 
-    # 上排显示每次起报只做一次的跨机汇总，下排展开一台机组与一个时点。
-    lilac = "#F5EFF7"
-    slide.box(.95, 1.90, 10.9, .32, "①   十台机组共用一套编码器", size=15, bold=True)
-    block(.96, 2.43, 2.42, "逐机历史观测", "功率、风速、时刻")
-    symbol(3.39, 2.70, "→")
-    block(3.96, 2.43, 2.53, "单机特征", "两层全连接 + 机组编号", PURPLE, lilac)
-    symbol(6.50, 2.70, "→")
-    block(7.08, 2.43, 2.39, "十机平均", "逐维求均值")
-    symbol(9.48, 2.70, "→")
-    block(10.06, 2.43, 2.30, "共享特征", "线性变换后分给十台", TEAL, "#EAF7F5")
-    slide.box(.95, 3.79, 10.9, .32, "②   以 F01 预测 10:00 的功率为例", size=15, bold=True)
-    block(.96, 4.31, 2.42, "F01 单机特征", "保留本机状态", PURPLE, lilac)
-    symbol(3.39, 4.58, "+")
-    block(3.96, 4.31, 2.53, "共享特征", "来自全部十台机组", TEAL, "#EAF7F5")
-    symbol(6.50, 4.58, "+")
-    block(7.08, 4.31, 2.39, "10:00 天气特征", "风况编码 + 提前量编码")
-    symbol(9.48, 4.58, "→")
-    block(10.06, 4.31, 2.30, "功率调整比例", "按可调空间折算功率")
-    slide.box(.98, 5.78, 11.36, .42, "10 台风机 × 24 个时点  →  240 个单机功率预测  →  24 个十机总功率预测",
-              size=16, color=PURPLE, bold=True, align="ctr")
-    caption(slide, "三组特征均为 64 维，逐维相加。输出功率与最近实测按提前量加权后，再按目标时刻求和。")
+    def plus(x, y):
+        slide.box(x-.16, y-.16, .32, .32, "+", size=15, bold=True, align="ctr",
+                  fill=WHITE, stroke=AXIS, radius=12, name="逐维相加")
+
+    def matrix(x, y, color, rows, columns, dx=.098, dy=.084):
+        # Schematic cells indicate shape only, never activation magnitudes.
+        for i in range(rows):
+            for j in range(columns):
+                slide.box(x+(j-columns/2)*dx, y+(i-rows/2)*dy, dx-.012, dy-.012,
+                          fill=color, name="特征矩阵")
+
+    def dense(x, y, counts, color):
+        layers = [[(x+(k-1)*.42, y+(i-(n-1)/2)*.22) for i in range(n)]
+                  for k, n in enumerate(counts)]
+        for left, right in zip(layers, layers[1:]):
+            for a in left:
+                for b in right:
+                    link(*a, *b, "#B3A8BE", arrow=False, weight=.52)
+        for layer in layers:
+            for u, v in layer:
+                slide.box(u-.056, v-.056, .112, .112, fill=color, radius=5, name="神经元示意")
+
+    # The individual features bypass fleet pooling through the horizontal residual path.
+    y = 3.66
+    label(1.52, 2.93, "十机历史", 14, PURPLE, True)
+    matrix(1.52, y, PURPLE, 10, 7)
+    label(1.52, 4.31, "功率与测风", 11.5, AXIS)
+    link(1.98, y, 2.41, y, PURPLE)
+    dense(2.99, y, (4, 5, 3), PURPLE)
+    label(2.99, 2.93, "共享编码器", 14, PURPLE, True)
+    label(2.99, 4.31, "两层全连接", 11.5, AXIS)
+    link(3.55, y, 3.94, y, PURPLE)
+    plus(4.11, y)
+    label(4.11, 2.19, "机组嵌入", 12.5, PURPLE, True)
+    link(4.11, 2.43, 4.11, y-.17, PURPLE)
+    link(4.28, y, 4.67, y, PURPLE)
+    matrix(5.13, y, PURPLE, 10, 8)
+    label(5.13, 4.31, "10 × 64", 12, PURPLE, True)
+    link(5.61, y, 7.48, y, PURPLE)
+    label(6.53, 3.40, "单机特征直连", 12, PURPLE, True)
+    link(5.77, y, 5.77, 2.36, TEAL, arrow=False)
+    slide.box(5.72, y-.05, .1, .1, fill=TEAL, radius=4)
+    link(5.77, 2.36, 6.10, 2.36, TEAL)
+    slide.box(6.13, 2.02, 1.22, .68, "十机均值\n线性变换", size=12, color=TEAL, bold=True,
+              fill=mint, stroke="#A3D8CD", radius=4, align="ctr")
+    link(7.35, 2.36, 7.65, 2.36, TEAL, arrow=False)
+    link(7.65, 2.36, 7.65, y-.17, TEAL)
+    label(8.53, 2.31, "共享特征", 12, TEAL, True, 1.44)
+    label(8.53, 2.64, "1 × 64", 11.5, TEAL, width=1.44)
+    plus(7.65, y)
+    link(7.82, y, 8.46, y)
+    plus(8.63, y)
+
+    # Weather and lead embeddings supply a distinct vector for each forecast horizon.
+    t = 5.44
+    label(1.52, 5.02, "天气预报", 14, blue, True)
+    matrix(1.52, t+.10, blue, 5, 8, .104, .087)
+    label(1.52, 6.05, "GFS 与 IFS", 11, AXIS)
+    link(2.02, t+.1, 2.40, t+.1, blue)
+    slide.box(2.43, t-.17, 1.13, .54, "线性映射", size=12, color=blue, fill="#EAF2FC",
+              stroke="#AAC8E6", align="ctr", radius=4, bold=True)
+    link(3.56, t+.1, 3.94, t+.1, blue)
+    plus(4.11, t+.1)
+    label(4.11, 4.81, "提前量嵌入", 12, blue, True)
+    link(4.11, 5.01, 4.11, t-.07, blue)
+    link(4.28, t+.1, 4.67, t+.1, blue)
+    matrix(5.13, t+.1, blue, 8, 8, .098, .077)
+    label(5.13, 6.10, "24 × 64", 12, blue, True)
+    link(5.61, t+.1, 8.63, t+.1, blue, arrow=False)
+    link(8.63, t+.1, 8.63, y+.17, blue)
+    label(7.03, 5.23, "每个提前量一组天气特征", 12, blue, True, 2.9)
+
+    link(8.80, y, 9.10, y)
+    for k in (2, 1, 0):
+        slide.box(9.14+k*.07, 3.29-k*.07, .65, .86, fill=lilac, stroke=PURPLE, radius=2)
+    label(9.54, 2.87, "融合特征", 12.5, PURPLE, True)
+    label(9.54, 4.41, "10 × 24 × 64", 11.5, PURPLE, True)
+    link(9.97, y, 10.28, y)
+    dense(10.85, y, (4, 5, 1), PURPLE)
+    label(10.85, 2.87, "预测头", 12.5, PURPLE, True)
+    label(10.85, 4.41, "MLP + tanh", 11, AXIS)
+    link(11.40, y, 11.67, y)
+    matrix(12.02, y, TEAL, 10, 7, .085, .085)
+    label(11.99, 2.87, "调整比例", 12.5, TEAL, True, 1.32)
+    label(11.99, 4.41, "10 × 24", 11.5, TEAL, True, 1.32)
+    slide.box(9.13, 5.03, 3.24, 1.05, fill=CANVAS, radius=5)
+    label(10.75, 5.33, "10 台机组 × 24 个时点", 13, INK, True, 3.12)
+    label(10.75, 5.77, "每个组合输出一个调整比例", 11.6, AXIS, width=3.20)
+    caption(slide, "圆圈中的加号表示逐维相加。单机特征在 24 个时点复用，天气特征由 10 台机组共享。")
 
 
 def issuance(slide):
@@ -1018,34 +1100,44 @@ def issuance(slide):
     caption(slide, "各时刻按事件顺序排列，间距不代表时长。每轮输出十台机组各 24 个值，再按目标时刻逐台求和。")
 
 
-# 验证首日北京时间 09:50 的同批次十机求和，按提前量排序，单位 MW。
-# 来自 w5_02_ultra_short_baseline 与 v7_us_01_ifs_spatial_3x3_rolling 的 predictions.parquet。
-CASE_ACTUAL = (.17454, -.001, -.029, -.060, -.066, -.060, -.059, -.059, -.056, -.070, -.071, -.073,
-               -.069, -.078, 1.339, 8.584, 3.908, 5.623, 18.183, 10.112, 2.635, 1.270, 5.069, 5.919)
-CASE_V7 = (16.811, 16.790, 16.753, 16.705, 16.726, 16.687, 16.701, 16.646, 16.450, 16.015, 15.619, 16.171,
-           15.437, 15.334, 15.146, 14.799, 14.875, 14.327, 14.571, 14.049, 13.906, 13.525, 13.216, 12.686)
+# 2026-03-10 09:50 北京时间，validation 的 24 个目标，十机求和后换算为 MW。
+# w5_02_ultra_short_baseline 与 v7_us_01_ifs_spatial_3x3_rolling 的 predictions.parquet。
+CASE_ACTUAL = (9.18917, 9.88895, 9.10384, 8.19420, 8.60396, 3.91266, 2.99691, 3.97868,
+               3.55679, 3.81994, 3.26047, 2.46980, 2.40620, 1.87683, 1.63755, .58907,
+               .70582, .60317, .48854, .31680, .60421, .68959, .70545, .63140)
+CASE_V7 = (9.02260, 8.81094, 8.37691, 7.62769, 6.70815, 5.73748, 4.94495, 4.12084,
+           3.50982, 2.86320, 2.36285, 1.84288, 1.67526, 1.56993, 1.32517, 1.19455,
+           1.19078, .97888, .82216, .77259, .70069, .68631, .69175, .69970)
+CASE_BASELINE = 9.10842
 
 
 def rolling_case(slide):
     def draw(w, h):
-        fig, ax = axes(w, h, (.075, .16, .88, .805))
+        fig, ax = axes(w, h, (.092, .16, .875, .82))
         x = np.arange(24)
         ticks = (0, 3, 6, 9, 12, 15, 18, 21, 23)
-        ax.set(xlim=(-.35, 23.5), ylim=(-1.5, 23), yticks=range(0, 21, 5), xticks=ticks,
+        ax.set(xlim=(-.35, 23.5), ylim=(-.35, 12), yticks=range(0, 11, 2), xticks=ticks,
                xticklabels=[f"{10+i//6:02d}:{i%6*10:02d}" for i in ticks])
         ax.set_ylabel("十机功率（MW）", fontsize=12)
-        ax.plot(x, np.full(24, 16.832), "--", color=GRAY, lw=1.8, label="持续法")
+        ax.axhline(CASE_BASELINE, ls="--", color=GRAY, lw=1.8, label="持续法")
+        ax.fill_between(x, CASE_V7, CASE_ACTUAL, color=PURPLE, alpha=.08)
         for vals, label, color in ((CASE_V7, "滚动模型 V7", PURPLE), (CASE_ACTUAL, "实测", TEAL)):
             ax.plot(x, vals, color=color, lw=2.3, marker="o", ms=4, label=label)
-            for k in (0, 23):
-                point_label(ax, k, vals[k], f"{vals[k]:.2f}", color, (0, -10 if color == PURPLE else 9),
-                            size=12, align="left" if k == 0 else "right", background=WHITE)
-        ax.legend(loc="upper center", ncol=3, frameon=False, fontsize=12)
+            point_label(ax, 6, vals[6], f"{vals[6]:.2f}", color, (7, 6 if color == PURPLE else -9),
+                        size=12, align="left", background=WHITE)
+        ax.legend(loc="upper right", ncol=3, frameon=False, fontsize=11.5)
         return fig
 
-    slide.card(LEFT, TOP, CONTENT, 4.94, "2025 年 10 月 20 日 09:50 起报的十机功率曲线")
-    slide.plot("ultra-case", draw, .87, 2.26, 11.50, 4.08, "持续法、V7 与实测在 24 个目标时刻的十机总功率")
-    caption(slide, "10:00 实测只有 0.17 MW，V7 仍报 16.81 MW。仅凭这条曲线无法区分风速骤变、限电和机组停运。")
+    slide.card(LEFT, TOP, 8.55, 4.94, "2026 年 3 月 10 日 09:50 起报的十机功率曲线")
+    slide.plot("ultra-case", draw, .78, 2.28, 8.26, 4.08, "同一批次的持续法、V7 与实测，保留 24 个目标时刻")
+    slide.card(9.40, TOP, 3.29, 4.94, "四小时平均绝对误差")
+    for i, (name, values, color) in enumerate((("持续法", CASE_BASELINE, GRAY), ("滚动模型 V7", CASE_V7, PURPLE))):
+        y = 2.72 + i*1.90
+        mae = np.mean(np.abs(np.asarray(CASE_ACTUAL) - values))
+        slide.box(9.69, y, 2.70, .36, name, size=15, color=AXIS, bold=True)
+        slide.box(9.66, y+.47, 2.78, .64, f"{mae:.2f} MW", size=28, color=color, bold=True)
+    slide.box(9.68, 4.22, 2.72, .012, fill=GRID)
+    caption(slide, "本例展示模型跟随功率下降的能力。验证期内 171 次完整的同一时刻起报中，V7 四小时平均绝对误差的中位数为 1.75 MW。")
 
 
 def lead_effect(slide):
@@ -1105,17 +1197,16 @@ SHORT_NOTES = (
         "先固定起报时刻，也就是我们交出这轮预测的时间。九点五十起报时，为了保证数据已经采完，我们只能看到九点四十及更早的机组记录。天气也有同样的限制，标着更早时间却还没有发布的那批预报不能用。\n"
         "从九点五十往后，第一格是十点，第二格是十点十分，依次排到十三点五十。一共四小时，每小时六格，所以一台风机要给出二十四个数。十台机组分别算完，再把同一时刻的十个数相加，就得到一条有二十四个点的总功率曲线。\n"
         "十分钟后，新观测到了，我们再报一条从十点十分开始的曲线。两条曲线大部分时间重叠。比如十点十分这个目标，九点五十已经报过一次，十点又报了一次。两次看到的信息不同，给出的数也可以不同。\n"
-        "现在就拿验证第一天九点五十分发出的这条曲线，与后面四小时的实际记录逐点对齐。",
+        "下面看一次九点五十分起报的实例。请留意在功率持续下降时，沿用原值和更新预测的差距有多大。",
         (("为什么起报时刻和最新实测差十分钟？", "本项目保留一个完整采样间隔，避免把还没有采完的数据当作已知观测。"),
          ("每十分钟都训练一次吗？", "每十分钟用新输入重新预测，模型参数每三十天用扩展后的历史数据重训。")),
     ),
     (
-        "这一页只看验证首日九点五十发出的这一轮预测。横轴是接下来四小时的二十四个目标时刻。绿色是十台机组的合计实测，紫色是 V7 的预测，灰色虚线是把九点四十的十机实测一直报到下午一点五十的持续法。\n"
-        "先看左边。持续法给出约十六点八三兆瓦，滚动模型对十点的预测也接近这个数，但十点的实测已经降到零点一七兆瓦。接下来的两个多小时，实测一直在零附近，两种方法都明显报高。\n"
-        "再看右边。十二点二十之后实测开始回升，十三点一度超过十八兆瓦，随后又降下来。模型给出的是缓慢下降的曲线，没有跟上这段快速波动。单看功率读数还不能判断这是风突然变小、机组停运还是受到出力限制。\n"
-        "这次预测暴露了模型对突变的局限。但要评价整体表现，仍然需要回到全部日期，分别看提前十分钟和四小时的结果。",
-        (("为什么选这轮预测？", "沿用上一页的九点五十，取验证期第一天。持续法和 V7 各有十台机组、二十四个时点的完整预测与实测。"),
-         ("实测为什么有少量负值？", "使用的是网侧有功功率原始读数，保留零附近的小幅负值。单凭这些记录无法认定设备状态。")),
+        "这次选的是三月十日九点五十起报的一个表现较好的例子。每条曲线都对应同一轮预测的二十四个时点。灰色虚线把九点四十实测的九点一一兆瓦沿用四小时，紫色是滚动模型，绿色是事后取得的十机实测。\n"
+        "从十点到十点四十，实测仍在八到十兆瓦附近。模型已经开始下调，下降报得偏早。接着十分钟内实测从八点六零降到三点九一兆瓦，模型又没能跟上这一下降速度。到十一点，模型报四点九四兆瓦，实测三点零零兆瓦。最后一个时点，预测是零点七零兆瓦，实测是零点六三兆瓦。\n"
+        "把二十四个点的误差逐个取绝对值再平均，持续法是五点八四兆瓦，V7 是零点六一兆瓦。这轮展示的是模型能跟上下降趋势时的表现。同一时间起报的完整样本中，V7 的误差中位数为一点七五兆瓦。下一页回到全部验证日期。",
+        (("这个例子是怎么选的？", "固定九点五十起报，两种方法和十台实测均完整的有 171 批。首尾功率相差至少 4 MW 的有 91 批，其中 79 批 V7 优于持续法。图中选取这 91 批里 V7 误差最小的一批。"),
+         ("有没有严重漏报？", "有。2025 年 10 月 20 日同一时刻起报，10:00 实测 0.17 MW，V7 报 16.81 MW，整轮平均绝对误差 13.13 MW，在 171 批中排第 3 高。起报时只看到 09:40 的 16.83 MW，骤降原因还要核查现场记录。")),
     ),
     (
         "刚才只看了一次起报。现在用整个验证窗口，把不同提前量分开比较。读这张图时，先把手指放到最左端。这里对每个目标只取提前十分钟的那一次预测，按天评分后再跨日平均。往右移动到两小时，就只看提前两小时的预测。\n"
@@ -1125,10 +1216,10 @@ SHORT_NOTES = (
     ),
     (
         "先看上排，十台风机都经过同一套编码器。以 F01 为例，输入包括八个历史时刻的功率和有效标记、四个历史时刻的机舱风速、最近测风与两套预报的差值，以及表示起报时刻的正弦和余弦。两层全连接网络提取六十四维特征，再加上代表机组编号的可学习向量。十台风机各有一个向量。\n"
-        "联合建模发生在右上角。对十个向量的第一维求平均，接着对第二维求平均，一直算到第六十四维。把得到的平均向量做一次线性变换，生成一份共享特征，送回每台机组。大家收到的共享信息相同，各自的原始向量仍然保留。\n"
-        "看下排。九点五十起报，F01 要预测十点。把十点对应的预报通过线性层映射到六十四维，再加上提前十分钟的编码。现在把紫色的 F01 特征、绿色的共享特征和这份天气特征逐维相加，得到 F01 在十点的状态。换成 F02，只需换掉单机特征。换成十一点，天气和提前量编码随之改变。\n"
+        "看上方的绿色支路。对十个向量的第一维求平均，接着对第二维求平均，一直算到第六十四维。把得到的平均向量做一次线性变换，生成一份共享特征，送回每台机组。大家收到的共享信息相同，各自的原始向量仍然保留。\n"
+        "回到紫色直连路径。第一个加号把机组编号嵌入加到单机编码上，第二个加号把共享特征加回来。再沿蓝色路径看最后一个加号。九点五十起报，F01 要预测十点。把十点对应的预报通过线性层映射到六十四维，再加上提前十分钟的编码。现在把紫色的 F01 特征、绿色的共享特征和这份天气特征逐维相加，得到 F01 在十点的状态。换成 F02，只需换掉单机特征。换成十一点，天气和提前量编码随之改变。\n"
         "最后，预测层经过归一化、两层全连接和双曲正切函数，给出负一到正一之间的调整比例。十台机组和二十四个时点可以一次并行算完。下一页把这个比例换算成实际功率。",
-        (("十机平均会抹掉单台风机的差异吗？", "单机特征直接进入下排求和。即使十台机组共享同一份风场信息，机组自己的历史、编号和最近出力也会影响输出。"),
+        (("十机平均会抹掉单台风机的差异吗？", "紫色直连保留了单机特征。即使十台机组共享同一份风场信息，机组自己的历史、编号和最近出力也会影响输出。"),
          ("这是图神经网络吗？", "V7 按机组维度做均值汇总，没有按距离或风向为邻机分配权重。训练时同时考虑单机误差和总功率误差。")),
     ),
     (
