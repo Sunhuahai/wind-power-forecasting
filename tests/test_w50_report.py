@@ -34,3 +34,16 @@ def test_w50_report_matches_validation_script():
                 assert all(label in text for label in deck.SECTIONS)
             assert not any(marker in line for line in text + notes
                            for marker in ("〔填写", "http://", "https://", "封存测试", "独立测试"))
+
+
+def test_w50_optimization_notes_explain_each_plotted_step():
+    for draw, stages in (
+        (deck.progress, deck.ROLLING_STAGES),
+        (deck.day_ahead_progress, deck.DAY_AHEAD_STAGES),
+        (deck.day_four_progress, deck.DAY_FOUR_STAGES),
+    ):
+        script, _ = deck.NOTES[deck.PAGES.index(draw) + 1]
+        for (_, previous, _), (version, score, _) in zip(stages, stages[1:]):
+            paragraph = next(line for line in script.splitlines() if version in line)
+            assert f"{score - previous:.3f} 个百分点" in paragraph
+            assert "达标" in paragraph
