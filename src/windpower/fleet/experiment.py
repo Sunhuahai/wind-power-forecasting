@@ -473,7 +473,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
             predicted = forecast.turbines_kw[period]
             fleet_estimate = forecast.fleet_kw[period] if forecast.fleet_kw is not None else None
             score, daily = score_experiment_split(actual, predicted, turbines, first, split, capacities,
-                                                 config["evaluation"], cycle, fleet_forecast=fleet_estimate, task=task)
+                                                 config["evaluation"], cycle, fleet_forecast=fleet_estimate, task=task, lead=lead)
             days.extend(daily if task == "day_ahead" else [row | {"lead": lead} for row in daily])
             grid = prediction_grid(turbines, first, stop, task=task, lead=lead)
             prediction_frames.append(_series_frame(grid, split, actual.T.ravel(), predicted.T.ravel(), lead, task))

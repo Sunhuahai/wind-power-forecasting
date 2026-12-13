@@ -172,3 +172,31 @@ def test_d1_lead_diagnostics_use_actual_issue_clock():
     assert len(result["lead_valid_pairs"]) == 96
     assert result["lead_valid_pairs"]["915"] == 1  # 08:45 至次日 00:00
     assert result["lead_RMSE_mw_diagnostic"]["2340"] == 8
+
+
+def test_medium_day_four_threshold_and_curtailment_reference():
+    issue = ISSUED - timedelta(days=3)
+    forecasts = [Forecast(issue, t, 20) for t in business_day_targets(DAY)]
+    actual = obs(10, available=50, curtailed=True)
+    result = score_day(DAY, "medium", 100, actual, forecasts)
+    assert result["GX_policy_accuracy"] == result["GX_policy_threshold"] == .40
+    assert result["GX_policy_pass"] is True
+    draft = score_day(DAY, "medium", 100, actual, forecasts, rule_version="GX_WIND_DRAFT_202608")
+    assert draft["GX_policy_threshold"] == .50
+    assert draft["GX_policy_pass"] is False
+    assert score_day(DAY, "medium", 100, actual, forecasts[:-1])["GX_policy_pass"] is None
+
+
+@pytest.mark.parametrize("issue", [ISSUED, ISSUED - timedelta(days=3) + STEP])
+def test_medium_requires_four_days_prior_before_nine(issue):
+    forecasts = [Forecast(issue, t, 20) for t in business_day_targets(DAY)]
+    result = score_day(DAY, "medium", 100, obs(), forecasts)
+    assert result["GX_policy_accuracy"] is None
+    assert result["incomplete_reasons"] == ["issuance_outside_d_minus_four_before_0900"]
+
+
+def test_ultra_average_groups_versions_by_target_before_scoring():
+    actual = [Observation(t, 20 + i % 2 * 20) for i, t in enumerate(business_day_targets(DAY))]
+    forecasts = ultra(lambda j, i: actual[i].actual_mw + (5 if j <= 8 else -5))
+    assert score_day(DAY, "ultra_short", 100, actual, forecasts)["GX_policy_accuracy"] == 1
+    assert score_day(DAY, "ultra_short", 100, actual, forecasts[1:])["GX_policy_pass"] is None

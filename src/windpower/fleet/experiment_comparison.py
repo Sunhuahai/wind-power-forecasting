@@ -63,9 +63,9 @@ def _coverage(actual, predictions) -> dict:
             "complete_days": int(complete.sum()), "complete_day_coverage": float(complete.mean())}
 
 
-def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, bootstrap, *, task="day_ahead") -> dict:
+def _compare_cohort(base_actual, cand_actual, base, cand, start, capacity, bootstrap, *, task="day_ahead", lead=0) -> dict:
     actual = np.where(np.isfinite(base_actual) & np.isfinite(cand_actual), base_actual, np.nan)
-    report, metrics = native_metrics(actual, {"baseline": base, "candidate": cand}, start, capacity, task=task)
+    report, metrics = native_metrics(actual, {"baseline": base, "candidate": cand}, start, capacity, task=task, lead=lead)
     return {
         **metrics,
         "paired_daily_comparison": compare_days(report, "baseline", bootstrap, candidate="candidate"),
@@ -111,17 +111,17 @@ def hourly_power_errors(root, configs, first, stop):
 
 
 def _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast,
-             site_base, site_cand, start, capacity, bootstrap, task):
+             site_base, site_cand, start, capacity, bootstrap, task, lead=0):
     common = np.isfinite(base_actual) & np.isfinite(cand_actual)
     if not np.array_equal(base_actual[common], cand_actual[common]):
         raise ValueError("SCADA actuals disagree on shared forecast keys")
     per_turbine = {
         turbine: _compare_cohort(base_actual[:, i], cand_actual[:, i], base_forecast[:, i], cand_forecast[:, i],
-                                 start, capacity["per_turbine"][turbine], bootstrap, task=task)
+                                 start, capacity["per_turbine"][turbine], bootstrap, task=task, lead=lead)
         for i, turbine in enumerate(turbines)
     }
     fleet = _compare_cohort(base_actual.sum(axis=1), cand_actual.sum(axis=1), site_base, site_cand,
-                            start, capacity["fleet_sum_kw"], bootstrap, task=task)
+                            start, capacity["fleet_sum_kw"], bootstrap, task=task, lead=lead)
     if task == "day_ahead":
         shared = np.where(common, base_actual, np.nan).sum(axis=1)
         fleet["score_contributions_pp"] = score_contributions_pp(shared, site_base, site_cand, capacity["fleet_sum_kw"])
@@ -163,7 +163,7 @@ def compare_experiments(baseline_dir: Path, candidate_dir: Path, *, unlock_test:
             site_candidate = _fleet_forecast(candidate_dir, candidate, cand_actual, cand_forecast, split, start, end,
                                             task=task, lead=lead)
             by_lead[lead] = _cohorts(turbines, base_actual, cand_actual, base_forecast, cand_forecast, site_base,
-                                     site_candidate, start, capacity, bootstrap, task)
+                                     site_candidate, start, capacity, bootstrap, task, lead)
             if task == "ultra_short":
                 base_versions.append(base_forecast)
                 cand_versions.append(cand_forecast)
@@ -220,7 +220,7 @@ def comparison_markdown(comparison: dict) -> str:
     if comparison["task"] == "ultra_short":
         lines.append("主表以每个目标的 24 次预测均值计分，采用原生 10 分钟研究代理与 65% 达标线。")
     elif comparison["task"] == "medium_term":
-        lines.append("主表对应中期 D+4（第 73–96 个商业提前小时），日评分沿用日前研究代理公式。")
+        lines.append("主表对应中期 D+4（第 73–96 小时），按公开细则的 40% 门槛统计。其余提前日的 60% 仅为研究参照线。")
     for split, period in comparison["periods"].items():
         turbines = period["per_turbine"]
         fleet_label = "十机求和" if len(turbines) == 10 else f"{len(turbines)} 台求和"

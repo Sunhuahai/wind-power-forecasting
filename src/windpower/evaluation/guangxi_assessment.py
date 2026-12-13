@@ -13,7 +13,7 @@ def assessment_component(item: str, recognized_percent: Decimal, capacity_mw: De
         raise ValueError("Expected a finite recognized percentage at most 100")
     if item in POLICIES[PUBLIC]["thresholds"]:
         threshold = Decimal(str(POLICIES[PUBLIC]["thresholds"][item])) * 100
-        # 公开细则第22条及附表1：广西 A3=A4=2。
+        # 公开细则第22条及附表1：广西 A2=A3=A4=2。
         hours_per_point = Decimal("0.2") * 2
     elif item in ("reporting", "data_quality"):
         if recognized_percent < 0:
@@ -21,7 +21,7 @@ def assessment_component(item: str, recognized_percent: Decimal, capacity_mw: De
         threshold = Decimal(100 if item == "reporting" else 95)
         hours_per_point = Decimal("0.5")
     else:
-        raise ValueError("Expected day_ahead, ultra_short, reporting or data_quality")
+        raise ValueError("Expected day_ahead, medium, ultra_short, reporting or data_quality")
     gap = max(Decimal(0), threshold - recognized_percent)
     points = int(gap.to_integral_value(rounding=ROUND_CEILING))
     return dict(rule_version=PUBLIC, item=item, threshold_percent=str(threshold),

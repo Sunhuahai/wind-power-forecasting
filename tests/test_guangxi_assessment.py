@@ -5,6 +5,7 @@ from windpower.evaluation.guangxi_assessment import assessment_component
 
 
 @pytest.mark.parametrize('item,percent,points,mwh', [
+    ('medium', '40', 0, 0), ('medium', '39.9', 1, 40),
     ('day_ahead', '58.4', 2, 80), ('day_ahead', '59', 1, 40),
     ('day_ahead', '58.9999999999', 2, 80), ('day_ahead', '60', 0, 0),
     ('ultra_short', '64.99', 1, 40), ('ultra_short', '-1', 66, 2640),

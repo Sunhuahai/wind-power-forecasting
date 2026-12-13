@@ -49,3 +49,8 @@ def test_historical_capacity_and_exemptions_use_recorded_at(monkeypatch):
                                 "WHERE evaluation_id=:id"), {'id': score['evaluation_id']}) == '96'
         with pytest.raises(ValueError, match='capacity interval'):
             guangxi_db.score_from_database(**args, as_of=later)
+
+
+def test_medium_requires_frozen_issuance_before_database_access():
+    with pytest.raises(ValueError, match="issuance-id"):
+        guangxi_db.score_from_database(farm_id=1, target_date=DAY, product="medium")

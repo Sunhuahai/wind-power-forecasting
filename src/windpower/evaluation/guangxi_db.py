@@ -30,11 +30,11 @@ def score_from_database(
 ) -> dict:
     """按场站日计算，写入历史评分表须显式 save=True。
 
-    day_ahead 必须指定已冻结的单一发行 ID；
+    day_ahead 和 medium（第 4 日）必须指定已冻结的单一发行 ID；
     ultra_short 必须指定 model_version + series_id，避免混合多模型/重跑。
     """
-    if product == "day_ahead" and not issuance_id:
-        raise ValueError("Day-ahead requires --issuance-id for an immutable published version")
+    if product in ("day_ahead", "medium") and not issuance_id:
+        raise ValueError("Daily forecast requires --issuance-id for an immutable published version")
     if product == "ultra_short" and (not model_version or not series_id):
         raise ValueError("Ultra-short requires --model-version and --series-id")
     if not power_source:
@@ -47,7 +47,7 @@ def score_from_database(
     start = targets[0]
     end = targets[-1] + timedelta(minutes=15)
     selector = (
-        "AND i.issuance_id = :issuance_id" if product == "day_ahead"
+        "AND i.issuance_id = :issuance_id" if product in ("day_ahead", "medium")
         else "AND i.model_version = :model_version AND i.series_id = :series_id"
     )
     params = dict(farm_id=farm_id, start=start, end=end, as_of=cutoff,
@@ -120,7 +120,7 @@ def score_from_database(
         farm_id=farm_id,
         model_version=model_version if product == "ultra_short" else None,
         series_id=series_id if product == "ultra_short" else None,
-        issuance_id=issuance_id if product == "day_ahead" else None,
+        issuance_id=issuance_id if product in ("day_ahead", "medium") else None,
         observation_as_of=cutoff.isoformat(),
         capacity_source=capacity_rows[0]["source"],
         reference_source=power_source,

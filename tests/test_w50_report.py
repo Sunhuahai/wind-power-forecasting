@@ -3,6 +3,8 @@
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+import pytest
+
 from scripts import build_v8_closure_deck as deck
 
 
@@ -11,11 +13,15 @@ def _paragraphs(archive, part):
     return ["".join(p.itertext()) for p in root.findall(".//a:p", deck.NS)]
 
 
-def test_w50_report_matches_validation_script():
-    with ZipFile(deck.OUTPUT) as archive:
+@pytest.mark.parametrize("output,pages,notes_by_page,frames,sections", [
+    (deck.OUTPUT, deck.PAGES, deck.NOTES, deck.FRAMES, deck.SECTIONS),
+    (deck.SHORT_OUTPUT, deck.SHORT_PAGES, deck.SHORT_NOTES, deck.SHORT_FRAMES, deck.SHORT_SECTIONS),
+])
+def test_w50_report_matches_validation_script(output, pages, notes_by_page, frames, sections):
+    with ZipFile(output) as archive:
         slides = ET.fromstring(archive.read("ppt/presentation.xml")).find("p:sldIdLst", deck.NS)
-        assert len(slides) == len(deck.NOTES) == len(deck.PAGES) + 1
-        for page, (script, questions) in enumerate(deck.NOTES, 1):
+        assert len(slides) == len(notes_by_page) == len(pages) + 1
+        for page, (script, questions) in enumerate(notes_by_page, 1):
             text = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
             notes = _paragraphs(archive, f"ppt/notesSlides/notesSlide{page}.xml")
             root = ET.fromstring(archive.read(f"ppt/notesSlides/notesSlide{page}.xml"))
@@ -30,8 +36,8 @@ def test_w50_report_matches_validation_script():
             for question, answer in questions:
                 assert f"问：{question}" in notes and f"答：{answer}" in notes
             if page > 1:
-                assert deck.FRAMES[page][0] in text
-                assert all(label in text for label in deck.SECTIONS)
+                assert frames[page][0] in text
+                assert all(label in text for label in sections)
             assert not any(marker in line for line in text + notes
                            for marker in ("〔填写", "http://", "https://", "封存测试", "独立测试"))
 
@@ -47,3 +53,14 @@ def test_w50_optimization_notes_explain_each_plotted_step():
             paragraph = next(line for line in script.splitlines() if version in line)
             assert f"{score - previous:.3f} 个百分点" in paragraph
             assert "达标" in paragraph
+
+
+def test_published_policy_thresholds_and_rolling_versions():
+    with ZipFile(deck.OUTPUT) as archive:
+        overview = _paragraphs(archive, "ppt/slides/slide13.xml")
+        assert "141 / 162" in overview
+        assert any("65%、60%、40%" in line for line in overview)
+    with ZipFile(deck.SHORT_OUTPUT) as archive:
+        text = _paragraphs(archive, "ppt/slides/slide3.xml")
+        assert {"16 次对 10:00 的预测", "24 次对 10:00 的预测", "09:45", "09:50"} <= set(text)
+        assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)

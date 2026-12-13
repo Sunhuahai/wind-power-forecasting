@@ -136,8 +136,8 @@ def physics_experiment(site:int=1,all_sites:bool=False,experiment_id:str|None=No
 def evaluate_guangxi(
     farm_id: int = typer.Option(..., help='实际场站 ID'),
     target_day: str = typer.Option(..., help='北京时间业务日 YYYY-MM-DD'),
-    product: str = typer.Option(..., help='day_ahead 或 ultra_short'),
-    issuance_id: str | None = typer.Option(None, help='日前指定的冻结发布批次 ID'),
+    product: str = typer.Option(..., help='day_ahead、medium（中期第 4 日）或 ultra_short'),
+    issuance_id: str | None = typer.Option(None, help='日前或中期第 4 日指定的冻结发布批次 ID'),
     model_version: str | None = typer.Option(None, help='超短期指定模型版本'),
     series_id: str | None = typer.Option(None, help='超短期指定连续预测序列'),
     power_source: str = typer.Option('scada', help='参考功率的指定数据源（须经场站确认）'),

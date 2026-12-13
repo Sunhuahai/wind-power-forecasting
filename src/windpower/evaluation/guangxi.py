@@ -19,13 +19,13 @@ CAPACITY_FLOOR_FRACTION = 0.2
 POLICIES = {
     PUBLIC_RULE: {
         "status": "published_rule",
-        "thresholds": {"day_ahead": 0.60, "ultra_short": 0.65},
+        "thresholds": {"medium": 0.40, "day_ahead": 0.60, "ultra_short": 0.65},
         "ultra_short_mode": "mean_then_daily_rmse",
         "ultra_short_reference": "actual_unless_curtailed",
     },
     "GX_WIND_DRAFT_202608": {
         "status": "consultation_draft_not_confirmed_effective",
-        "thresholds": {"day_ahead": 0.65, "ultra_short": 0.75},
+        "thresholds": {"medium": 0.50, "day_ahead": 0.65, "ultra_short": 0.75},
         "ultra_short_mode": "weighted_per_target_rmse_then_daily_mean",
         "ultra_short_reference": "available",
     },
@@ -91,15 +91,15 @@ def score_day(
 ) -> dict:
     """按完整 96 点日返回模型评估结果，不把不完整日当作正式成绩。
 
-    day_ahead: 96 点必须来自唯一发布批次。
+    day_ahead / medium: 96 点分别来自前一天 / 四天前 09:00 前的唯一发布批次。
     ultra_short: 每个目标时刻必须具备前 15 ... 240 分钟的全部 16 次发布。
     不推断有效的调度豁免、不自动修补缺报。保留没有裁零的准确率。
     """
     if rule_version not in POLICIES:
         raise ValueError(f"Unknown policy rule: {rule_version}")
     rule = POLICIES[rule_version]
-    if product not in ("day_ahead", "ultra_short"):
-        raise ValueError("product must be day_ahead or ultra_short")
+    if product not in rule["thresholds"]:
+        raise ValueError("product must be day_ahead, medium (D+4) or ultra_short")
     if not isfinite(capacity_mw) or capacity_mw <= 0:
         raise ValueError("capacity_mw must be finite and positive")
     expected = business_day_targets(target_date)
@@ -130,18 +130,19 @@ def score_day(
             raise ValueError(f"Duplicate forecast ({issued.isoformat()}, {t.isoformat()}); select one series")
         slots[issued] = p.predicted_mw
 
-    outside_d1_window = False
-    if product == "day_ahead":
+    outside_window = False
+    if product != "ultra_short":
+        issue_days = 4 if product == "medium" else 1
         issuance_times = {issue for slots in forecasts_by_target.values() for issue in slots}
         if len(issuance_times) > 1:
-            raise ValueError("Day-ahead score requires one explicitly selected issuance")
+            raise ValueError("Daily score requires one explicitly selected issuance")
         if issuance_times and next(iter(issuance_times)) >= expected[0]:
-            raise ValueError("Day-ahead issuance must precede the target business day")
+            raise ValueError("Daily issuance must precede the target business day")
 
         if issuance_times:
             local_issue = next(iter(issuance_times)).astimezone(BEIJING)
-            outside_d1_window = (local_issue.date() != target_date - timedelta(days=1)
-                                 or local_issue.time() >= time(9))
+            outside_window = (local_issue.date() != target_date - timedelta(days=issue_days)
+                              or local_issue.time() >= time(9))
 
     target_errors_mw: list[float] = []
     policy_error_terms: list[float] = []
@@ -178,7 +179,7 @@ def score_day(
             missing_observations += 1
             continue
         denom = max(reference, CAPACITY_FLOOR_FRACTION * capacity_mw)
-        if product == "day_ahead" and slots:
+        if product != "ultra_short" and slots:
             issued, value = next(iter(slots.items()))
             minutes = (t - issued).total_seconds() / 60
             lead = int(minutes) if minutes.is_integer() else minutes
@@ -190,7 +191,7 @@ def score_day(
             continue
         error = pred - reference
         target_errors_mw.append(error)
-        if product == "day_ahead" or rule["ultra_short_mode"] == "mean_then_daily_rmse":
+        if product != "ultra_short" or rule["ultra_short_mode"] == "mean_then_daily_rmse":
             policy_error_terms.append((error / denom) ** 2)
         else:
             policy_error_terms.append(sqrt(sum(
@@ -198,11 +199,12 @@ def score_day(
                 for j, issued in required
             )))
 
-    complete = (len(target_errors_mw) == 96 and not exemptions and not outside_d1_window and
+    complete = (len(target_errors_mw) == 96 and not exemptions and not outside_window and
                 not missing_predictions and not missing_observations)
     reasons = []
-    if outside_d1_window:
-        reasons.append("issuance_outside_d_minus_one_before_0900")
+    if outside_window:
+        reasons.append("issuance_outside_d_minus_four_before_0900" if product == "medium"
+                       else "issuance_outside_d_minus_one_before_0900")
     if missing_observations:
         reasons.append("missing_or_unusable_reference")
     if missing_predictions:

@@ -36,15 +36,26 @@ def prediction_grid(turbines: list[str], start: date, end: date, *, task="day_ah
     return pl.DataFrame({"turbine": turbines}).join(ticks, how="cross", maintain_order="left_right")
 
 
-def native_metrics(actual, predictions, start: date, capacity_kw: float, *, task="day_ahead") -> tuple[dict, dict]:
+def native_metrics(actual, predictions, start: date, capacity_kw: float, *,
+                   task="day_ahead", lead=0) -> tuple[dict, dict]:
     """Score complete common days and compute raw errors on all common points."""
-    threshold = POLICIES[GX_RULE]["thresholds"]["ultra_short" if task == "ultra_short" else "day_ahead"]
+    thresholds = POLICIES[GX_RULE]["thresholds"]
+    if task == "medium_term":
+        if lead not in range(1, 8):
+            raise ValueError("Medium-term scoring requires a lead day from 1 to 7")
+        # 第 22 条（四）只考核第 4 日。其余提前日保留原有 60% 研发参照线。
+        threshold = thresholds["medium"] if lead == 4 else 0.60
+    else:
+        threshold = thresholds[task]
     report = score_d1_with_capacity(actual, predictions, start, capacity_kw, diagnostics=False, threshold=threshold)
+    report["product"] = task
     paired = paired_rows(actual, predictions)
     bands = power_bands(actual, predictions, capacity_kw)
     metrics = {
         name: {
             **report["models"][name],
+            "threshold": threshold,
+            "threshold_scope": "research_only" if task == "medium_term" and lead != 4 else "policy_proxy",
             "raw_errors_kw": basic_metrics(actual[paired], prediction[paired]) if paired.any() else None,
             "power_bands_mw": {band: {"n": row["n"], "errors_mw": row["metrics_mw"].get(name)}
                                for band, row in bands.items()},
@@ -106,7 +117,7 @@ def compare_resampled_fleet(actual, baseline, candidate, first, capacity_kw, boo
 def score_experiment_split(
     actual: np.ndarray, forecast: np.ndarray, turbines: list[str], start: date, split: str,
     capacity: dict, settings: dict, cycle: int,
-    *, fleet_forecast=None, task="day_ahead",
+    *, fleet_forecast=None, task="day_ahead", lead=0,
 ) -> tuple[dict, list[dict]]:
     daily = []
     per_turbine = {}
@@ -115,7 +126,7 @@ def score_experiment_split(
     site_estimate = forecast.sum(axis=1) if fleet_forecast is None else fleet_forecast
     cohorts.append((None, actual.sum(axis=1), site_estimate, capacity["fleet_sum_kw"]))
     for turbine, labels, predictions, scale in cohorts:
-        report, scores = native_metrics(labels, {"experiment": predictions}, start, scale, task=task)
+        report, scores = native_metrics(labels, {"experiment": predictions}, start, scale, task=task, lead=lead)
         metrics = scores["experiment"]
         primary = settings["primary_metric"]
         metrics["primary_metric_value"] = (metrics["mean_daily_accuracy"] if primary.endswith("_proxy_accuracy")

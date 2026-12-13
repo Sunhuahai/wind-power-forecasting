@@ -537,8 +537,30 @@ def test_medium_term_tracks_issuance_and_training_gap_by_lead(synthetic_experime
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["fits"]["4"][0]["train_end_exclusive"] == "2025-01-11"
     assert manifest["capacity_train_end_exclusive"] == "2025-01-08"
-    assert compare_experiments(output, output)["periods"]["validation"]["by_lead"][4]["fleet_sum"][
-        "paired_daily_comparison"]["mean_accuracy_difference"] == 0
+    metrics = json.loads((output / "metrics.json").read_text())["validation"]
+    assert metrics["fleet_sum"]["threshold"] == .40
+    assert metrics["by_lead"]["3"]["fleet_sum"]["threshold_scope"] == "research_only"
+    comparison = compare_experiments(output, output)
+    period = comparison["periods"]["validation"]
+    assert period["by_lead"][4]["fleet_sum"]["paired_daily_comparison"]["mean_accuracy_difference"] == 0
+    assert period["fleet_sum"]["baseline"]["threshold"] == .40
+    assert period["by_lead"][5]["fleet_sum"]["candidate"]["threshold"] == .60
+    assert "40%" in comparison_markdown(comparison)
+
+
+def test_medium_proxy_applies_forty_percent_only_to_day_four():
+    from windpower.fleet.experiment_evaluation import native_metrics
+
+    actual = np.full(STEPS_PER_DAY, 100.)
+    predictions = {"same": np.full(STEPS_PER_DAY, 50.)}
+    for task, lead, expected in (("medium_term", 4, 1), ("medium_term", 3, 0),
+                                 ("day_ahead", 0, 0), ("ultra_short", 0, 0)):
+        report, scores = native_metrics(actual, predictions, START, 100., task=task, lead=lead)
+        assert report["product"] == task
+        assert scores["same"]["mean_daily_accuracy"] == .50
+        assert scores["same"]["passing_days"] == expected
+    with pytest.raises(ValueError, match="lead day"):
+        native_metrics(actual, predictions, START, 100., task="medium_term")
 
 
 @pytest.mark.parametrize("spatial_active", [False, True])
