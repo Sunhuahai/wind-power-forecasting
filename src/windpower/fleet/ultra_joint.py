@@ -190,7 +190,10 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
             arrays[f"{name}_direction"] = advection[0][indices].astype(np.float32)
     if advection is not None:
         arrays["relative_km"] = advection[1]
-    if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
+    if model["type"] == "rolling_tree":
+        from windpower.fleet.rolling_tree import train_rolling_tree
+        predictions, runtime = train_rolling_tree(arrays, settings)
+    elif python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
         result = _run_sequence_worker(python, "joint_rolling_network.py", settings, arrays)
         predictions, runtime = result["predictions"], json.loads(result["runtime"].item())
     else:
@@ -202,7 +205,7 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
         "last_training_issue_index": int(train[-1]),
         "first_prediction_issue_index": int(infer[0]),
         "training_issues": len(train),
-        "network_runtime": runtime,
+        ("tree_runtime" if model["type"] == "rolling_tree" else "network_runtime"): runtime,
     }
     if inner is not None:
         record.update(inner_validation_start_index=inner.start, inner_validation_stop_exclusive=inner.stop)

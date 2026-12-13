@@ -134,6 +134,10 @@
         "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
         "training_issue_stride": {"type": "integer", "minimum": 1},
         "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10},
+        "equal_weight_sources": {
+          "type": "array", "minItems": 2, "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"}
+        },
         "online_residual_ema": {
           "type": "object", "additionalProperties": false,
           "required": ["source_run", "half_life_hours", "damping", "calibration_sha256"],
@@ -204,7 +208,7 @@
       "additionalProperties": false,
       "required": ["type", "scope", "params", "weight_mode"],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "rolling_joint_gx", "persistence"]},
+        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "rolling_joint_gx", "rolling_tree", "persistence"]},
         "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized", "joint_fleet"]},
         "fleet_head": {"enum": ["direct", "reconcile"]},
         "cycle_evolution": {"type": "boolean"},
@@ -283,6 +287,16 @@
          "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}},
         {"if": {"properties": {"type": {"const": "rolling_transformer"}}},
          "then": {"properties": {"scope": {"const": "per_turbine"}, "params": {"$ref": "#/$defs/rollingTransformerParams"}}}},
+        {"if": {"properties": {"type": {"const": "rolling_tree"}}},
+         "then": {"properties": {"scope": {"const": "pooled_normalized"}, "params": {
+           "type": "object", "additionalProperties": false,
+           "required": ["backend", "iterations", "learning_rate", "random_state", "fleet_stats", "nacelle_gfs_assimilation"],
+           "properties": {
+             "backend": {"enum": ["lightgbm", "catboost"]}, "iterations": {"type": "integer", "minimum": 1},
+             "learning_rate": {"type": "number", "exclusiveMinimum": 0}, "random_state": {"type": "integer", "minimum": 0},
+             "fleet_stats": {"type": "boolean"}, "nacelle_gfs_assimilation": {"const": true}
+           }
+         }}}},
         {"if": {"properties": {"type": {"const": "rolling_joint_gx"}}},
          "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/jointRollingParams"}}}}
       ]

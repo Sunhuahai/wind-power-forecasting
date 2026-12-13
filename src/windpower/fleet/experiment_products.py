@@ -29,7 +29,7 @@ def route_rolling_forecast(curves, latest, persistence_through):
 
 def fit_ultra_short(config, power, schedule, *, weather=None, training_nacelle=None, physical=None, advection=None):
     """Train on historical issues and materialize native targets for all 24 leads."""
-    if config.document["model"]["type"] == "rolling_joint_gx":
+    if config.document["model"]["type"] in {"rolling_joint_gx", "rolling_tree"}:
         return fit_ultra_joint(config, power, schedule, weather, ULTRA_LEADS, np.asarray(ULTRA_LEADS) // STEP_MINUTES,
                                training_nacelle=training_nacelle, physical=physical, advection=advection)
     ensemble = config.document["model"].get("ensemble")

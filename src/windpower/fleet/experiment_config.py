@@ -70,6 +70,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         raise ValueError("The registered training gap must precede the validation window")
 
     task = document["task"]
+    if sources := document.get("product", {}).get("equal_weight_sources"):
+        if (task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
+                or "online_residual_ema" in document["product"] or document["experiment_id"] in sources):
+            raise ValueError("Equal-weight blending requires separate ultra-short source runs")
+    if document["model"]["type"] == "rolling_tree" and task != "ultra_short":
+        raise ValueError("Rolling trees require ultra-short forecasts")
     if ema := document.get("product", {}).get("online_residual_ema"):
         if (task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
                 or ema["source_run"] == document["experiment_id"]):
@@ -95,10 +101,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     ):
         raise ValueError("Boundary-layer shear/gust requires D+1 GFS 18Z core and supplemental fields with missing-value support")
     if "ifs_ens_rolling_snapshot" in document["data"] and (
-        task != "ultra_short" or document["model"]["type"] != "rolling_joint_gx"
+        task != "ultra_short" or document["model"]["type"] not in {"rolling_joint_gx", "rolling_tree"}
         or not document["model"]["params"].get("nacelle_gfs_assimilation", False)
     ):
-        raise ValueError("Rolling IFS ENS requires the joint ultra-short model with nacelle/GFS assimilation")
+        raise ValueError("Rolling IFS ENS requires joint or tree ultra-short inputs with nacelle/GFS assimilation")
     if document["data"].get("ifs_ens_rolling_spatial", False) and "ifs_ens_rolling_snapshot" not in document["data"]:
         raise ValueError("Rolling IFS 3×3 requires a pinned rolling IFS snapshot")
     context_keys = ("spatial_context_leads", "laf_context_leads", "density_context_leads")
@@ -161,7 +167,9 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
     if document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from"):
         raise ValueError("Ultra-short experiments use the native ten-minute research grid")
     joint = model["type"] == "rolling_joint_gx"
-    if joint:
+    if model["type"] == "rolling_tree" and "frozen_alpha" not in settings.get("lead_blend", {}):
+        raise ValueError("Rolling trees require a frozen persistence blend")
+    if joint or model["type"] == "rolling_tree":
         if (not document["data"].get("gfs") or "lead_blend" not in settings or model.get("ensemble")
                 or "persistence_through_minutes" in settings
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
@@ -186,7 +194,7 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
           or "lead_blend" in settings):
         raise ValueError("Standard ultra-short experiments require per-turbine persistence or LightGBM")
     if gfs := document["data"].get("gfs"):
-        if (model["type"] not in {"lightgbm", "rolling_joint_gx"} or gfs["source"] != "postgres_gfs_rolling"
+        if (model["type"] not in {"lightgbm", "rolling_joint_gx", "rolling_tree"} or gfs["source"] != "postgres_gfs_rolling"
                 or set(gfs["variables"]) != set(GFS_WIND_VARIABLES) or gfs.get("dual_cycle")
                 or not gfs["allow_missing"]):
             raise ValueError("Rolling GFS requires the issued 100 m speed/direction archive and missing-weather support")

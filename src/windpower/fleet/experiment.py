@@ -348,6 +348,55 @@ def _replay_ultra_residual(cfg, source, power, data_hash):
     return forecasts, manifest
 
 
+def _equal_weight_forecasts(cfg, directory, power, data_hash):
+    """Average matched validation panels before scoring, with no fitted weights."""
+    from windpower.fleet.experiment_comparison import _align, _load_manifest
+
+    config = cfg.document
+    sources = config["product"]["equal_weight_sources"]
+    product = {k: v for k, v in config["product"].items() if k != "equal_weight_sources"}
+    first, stop = cfg.windows.splits(False)["validation"]
+    begin = (first - cfg.windows.train_start).days * STEPS_PER_DAY
+    period = slice(begin, begin + (stop - first).days * STEPS_PER_DAY)
+    turbines = config["data"]["turbines"]
+    records = []
+    weather_hash = None
+    for index, name in enumerate(sources):
+        source = directory / name
+        manifest, registered = _load_manifest(source)
+        other = registered.document
+        if (manifest["scored_splits"] != ["validation"] or manifest["test_unlocked"]
+                or manifest["data_sha256"] != data_hash or manifest.get("fleet_prediction_source")
+                or other["experiment_id"] != name or other["product"] != product
+                or any(other.get(k) != config.get(k) for k in ("data", "task", "features", "retrain_mode",
+                                                               "retrain_schedule", "evaluation"))
+                or (index == 0 and other["model"] != config["model"])
+                or (index > 0 and other["model"]["type"] != "rolling_tree")):
+            raise ValueError("Blend needs matched validation-only network and tree runs")
+        if index and manifest["weather_sha256"] != weather_hash:
+            raise ValueError("Weather snapshots differ across blend members")
+        weather_hash = manifest["weather_sha256"]
+        with (source / "predictions.parquet").open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        records.append({"experiment_id": name, "config_sha256": registered.sha256,
+                        "predictions_sha256": digest, "weight": 1 / len(sources)})
+    forecasts = {}
+    for lead in ULTRA_LEADS:
+        grid = prediction_grid(turbines, first, stop, task="ultra_short", lead=lead)
+        members = []
+        for name in sources:
+            actual, predicted = _align(directory / name, "validation", grid, first, stop, len(turbines), lead=lead)
+            if not np.array_equal(actual, power[period], equal_nan=True):
+                raise ValueError("Blend observations differ from SCADA")
+            if members and not np.array_equal(np.isfinite(members[0]), np.isfinite(predicted)):
+                raise ValueError("Blend members must use the same prediction mask")
+            members.append(predicted)
+        panel = np.full_like(power, np.nan)
+        panel[period] = np.mean(members, axis=0)
+        forecasts[lead] = DayAheadForecast(panel, None, [{"equal_weight_sources": records}])
+    return forecasts, weather_hash
+
+
 def _product_forecasts(cfg, read_end, directory):
     config = cfg.document
     task, data = config["task"], config["data"]
@@ -381,7 +430,9 @@ def _product_forecasts(cfg, read_end, directory):
         power, grid, online = _load_power(data, left, right, use_online)
         _shape_guard(power, None, cfg, read_days)
         if task == "ultra_short":
-            if ema := config["product"].get("online_residual_ema"):
+            if "equal_weight_sources" in config["product"]:
+                forecasts, weather_hash = _equal_weight_forecasts(cfg, directory, power, _numeric_digest(power))
+            elif ema := config["product"].get("online_residual_ema"):
                 forecasts, replay = _replay_ultra_residual(cfg, directory / ema["source_run"], power, _numeric_digest(power))
                 weather_hash = replay["weather_sha256"]
             else:
@@ -444,6 +495,8 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
     commit = source_commit()
     replay_from = (config["evaluation"].get("replay_from")
                    or config.get("product", {}).get("online_residual_ema", {}).get("source_run"))
+    if unlock_test and config.get("product", {}).get("equal_weight_sources"):
+        raise ValueError("Frozen equal-weight comparisons are validation-only")
     if replay_from and (unlock_test or replay_from == config["experiment_id"]):
         raise ValueError("Evaluation replay requires a different validation-only experiment")
 
@@ -517,7 +570,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         manifest["capacity_train_end_exclusive"] = capacity_end.isoformat()
     if fleet_frames:
         manifest["fleet_prediction_source"] = fleet_source
-    if config["model"]["type"] == "catboost":
+    if config["model"]["type"] == "catboost" or config["model"]["params"].get("backend") == "catboost":
         manifest["environment"]["catboost"] = version("catboost")
     if config["model"]["type"] in {"day_torch", "day_transformer"}:
         manifest["environment"]["sequence"] = next(iter(forecasts.values())).fits[0]["sequence_runtime"]
