@@ -61,6 +61,10 @@ def test_published_policy_thresholds_and_rolling_versions():
         assert "141 / 162" in overview
         assert any("65%、60%、40%" in line for line in overview)
     with ZipFile(deck.SHORT_OUTPUT) as archive:
-        text = _paragraphs(archive, "ppt/slides/slide3.xml")
+        assert len(deck.SHORT_NOTES) == 9
+        inventory = _paragraphs(archive, "ppt/slides/slide2.xml")
+        for source in ("SCADA", "GFS", "IFS ENS", "GEFS", "AIFS Single"):
+            assert any(source in line for line in inventory)
+        text = _paragraphs(archive, "ppt/slides/slide4.xml")
         assert {"16 次对 10:00 的预测", "24 次对 10:00 的预测", "09:45", "09:50"} <= set(text)
         assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
