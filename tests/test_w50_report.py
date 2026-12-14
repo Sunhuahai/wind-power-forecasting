@@ -65,10 +65,10 @@ def test_published_thresholds_and_rolling_diagrams():
         opening = _paragraphs(archive, "ppt/slides/slide2.xml")
         assert {"超短期预测验证结果", "75.22%", "139 天", "2.831 MW"} <= set(opening)
         assert any("75.22%" in line for line in _paragraphs(archive, "ppt/slides/slide1.xml"))
-        storage = _paragraphs(archive, "ppt/slides/slide3.xml")
+        storage = _paragraphs(archive, "ppt/slides/slide4.xml")
         assert {"TimescaleDB 数据压缩与读取性能", "142.91 MiB", "23.92 MiB", "节省 83.3%",
                 "115.2", "13.3", "235.2", "238.3", "耗时增加 1.3%"} <= set(storage)
-        inventory = _paragraphs(archive, "ppt/slides/slide4.xml")
+        inventory = _paragraphs(archive, "ppt/slides/slide3.xml")
         for source in ("SCADA", "GFS", "IFS ENS", "GEFS", "AIFS Single"):
             assert any(source in line for line in inventory)
         assert inventory.count("2023-12-11") == 4
