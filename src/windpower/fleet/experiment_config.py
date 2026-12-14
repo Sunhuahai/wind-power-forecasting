@@ -129,8 +129,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             raise ValueError("Site wind model requires expanding D+1 IFS spatial and analogue inputs only")
         if (ifs.get("site_wind_model", {}).get("params", {}).get("per_turbine_deviation")
                 or ifs.get("site_wind_model", {}).get("params", {}).get("deviation_only")) \
-                and ifs.get("site_wind_model", {}).get("type") != "lightgbm":
-            raise ValueError("Per-turbine wind deviations require the LightGBM site wind model")
+                and ifs.get("site_wind_model", {}).get("type") not in ("lightgbm", "flow"):
+            raise ValueError("Per-turbine wind deviations require the LightGBM or flow site wind model")
         if "local_wind_blend" in ifs and (
             not ifs.get("local_wind_correction") or "frozen_weights" not in ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))

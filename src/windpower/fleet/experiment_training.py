@@ -467,8 +467,10 @@ def fit_day_ahead(
         if not mode:
             return result
         # Remove all site outputs for a clean reference when the risk head is enabled.
-        site_params = ifs.get("site_wind_model", {}).get("params", {})
-        channels = (2 if site_params.get("low_power_risk") else 1) + (
+        site_model = ifs.get("site_wind_model", {})
+        site_params = site_model.get("params", {})
+        channels = (3 if site_model.get("type") == "flow"
+                    else (2 if site_params.get("low_power_risk") else 1)) + (
             len(turbines) if site_params.get("per_turbine_deviation") or site_params.get("deviation_only") else 0)
         reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
                                   spatial_weather, ifs_weather[..., :-channels], observed_wind=observed_wind)
