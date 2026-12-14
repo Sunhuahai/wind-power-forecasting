@@ -11,6 +11,7 @@
 | numpy | 2.5.5 |
 | CUDA | 本机 RTX 4060，driver 兼容 cu126 |
 | triton | 未安装。本项目网络只用 eager 算子，不用 `torch.compile`，不需要 |
+| 归档工具 | icechunk 2.4.1、zarr 3.4.2、psycopg 3.3.8、SQLAlchemy、polars、python-dotenv（供 GEFS/IFS 归档脚本在同一环境运行） |
 
 主要依赖版本（torch 2.7.1 配套钉版）：nvidia-cublas-cu12==12.6.4.1、nvidia-cuda-runtime-cu12==12.6.77、nvidia-cuda-nvrtc-cu12==12.6.77、nvidia-cuda-cupti-cu12==12.6.80、nvidia-cudnn-cu12==9.5.1.17、nvidia-cufft-cu12==11.3.0.4、nvidia-cusolver-cu12==11.7.1.2、nvidia-cusparse-cu12==12.5.4.2、nvidia-curand-cu12==10.3.7.77、nvidia-nccl-cu12==2.26.2、nvidia-nvjitlink-cu12==12.6.85、nvidia-nvtx-cu12==12.6.77、nvidia-cufile-cu12==1.11.1.6、nvidia-cusparselt-cu12==0.6.3、sympy==1.14.0、networkx==3.7、jinja2==3.1.6。
 

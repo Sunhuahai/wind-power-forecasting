@@ -131,19 +131,19 @@ def _rolling_ifs_cycles(first, stop):
     return left, right, tick, (left - PUBLICATION_LAG).date(), (right - tick - PUBLICATION_LAG).date() + DAY
 
 
-def _interpolate_rolling_ifs(rows, first, stop, horizons, width):
+def _interpolate_rolling_ifs(rows, first, stop, horizons, width, *, hours=IFS_HOURS):
     left, right, tick, first_cycle, stop_cycle = _rolling_ifs_cycles(first, stop)
     inits = issue_times(first_cycle, stop_cycle)
-    native = np.full((len(inits), len(IFS_HOURS), width), np.nan)
+    native = np.full((len(inits), len(hours), width), np.nan)
     for issued, hour, values in rows:
         utc = issued.astimezone(UTC)
-        if utc.time() != time.min or not first_cycle <= utc.date() < stop_cycle or hour not in IFS_HOURS:
+        if utc.time() != time.min or not first_cycle <= utc.date() < stop_cycle or hour not in hours:
             raise ValueError("Invalid rolling IFS ENS issue or lead")
-        native[(utc.date() - first_cycle).days, (hour - IFS_HOURS[0]) // 3] = values
+        native[(utc.date() - first_cycle).days, (hour - hours[0]) // 3] = values
     slot = (left - inits[0]) // tick + np.arange((right - left) // tick)
     cycle = (slot - PUBLICATION_LAG // tick) // (DAY // tick)
     lead = slot - cycle * (DAY // tick)
-    lower, offset = np.divmod(lead[:, None] + horizons - IFS_HOURS[0] * HOUR_STEPS, 3 * HOUR_STEPS)
+    lower, offset = np.divmod(lead[:, None] + horizons - hours[0] * HOUR_STEPS, 3 * HOUR_STEPS)
     lo, hi = native[cycle[:, None], lower], native[cycle[:, None], lower + (offset > 0)]
     return lo + (hi - lo) * (offset[..., None] / (3 * HOUR_STEPS))
 
@@ -164,7 +164,7 @@ def rolling_ifs_inputs(rows, first, stop, horizons, *, quantiles=False):
     return _interpolate_rolling_ifs(values(), first, stop, np.r_[0, horizons], 6 if quantiles else 4)
 
 
-def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop):
+def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop, *, hours=IFS_HOURS):
     *_, first_cycle, stop_cycle = _rolling_ifs_cycles(first, stop)
     with local_database().connect() as db, db.connection.cursor() as cursor:
         rows = cursor.execute(f"""
@@ -173,7 +173,7 @@ def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop):
               AND lead_hour = ANY(%s)
             ORDER BY issued_at, lead_hour
         """, (snapshot, *grid, datetime.combine(first_cycle, time.min, UTC), datetime.combine(stop_cycle, time.min, UTC),
-              IFS_HOURS.tolist())).fetchall()
+              hours.tolist())).fetchall()
     digest = hashlib.sha256(json.dumps([snapshot, grid, rows], default=str, separators=(",", ":")).encode()).hexdigest()
     return rows, digest
 
@@ -215,3 +215,34 @@ def load_rolling_ifs_spatial(snapshot, grid, first, stop, horizons):
     if not np.isfinite(values).any():
         raise ValueError("No IFS ENS 3×3 weather is visible at the rolling issues")
     return values, digest
+
+
+GEFS_HOURS = np.arange(0, 40, 3)
+GEFS_MEMBERS = 31
+
+
+def rolling_gefs_inputs(rows, first, stop, horizons):
+    """Select the as-of 00Z GEFS once per issue and interpolate f000-f030 onto the leads."""
+    def values():
+        for issued, hour, u, v, speed, spread, count in rows:
+            if not np.isfinite((u, v, speed, spread)).all() or not 1 <= count <= GEFS_MEMBERS:
+                raise ValueError("Invalid rolling GEFS statistics")
+            yield issued, hour, (u, v, speed, spread)
+    return _interpolate_rolling_ifs(values(), first, stop, np.r_[0, horizons], 4, hours=GEFS_HOURS)
+
+
+def load_rolling_gefs(snapshot, grid, first, stop, horizons, gfs):
+    from windpower.fleet.gefs_ens_archive import TABLE as GEFS_TABLE
+
+    fields = f"{', '.join(STATISTICS[:4])}, member_count"
+    rows, digest = _rolling_ifs_rows(GEFS_TABLE, fields, snapshot, grid, first, stop, hours=GEFS_HOURS)
+    if not rows:
+        raise ValueError("No GEFS rolling statistics for the registered window")
+    raw = rolling_gefs_inputs(rows, first, stop, horizons)
+    uv, speed, spread = raw[:, 1:, :2], raw[:, 1:, 2], raw[:, 1:, 3]
+    magnitude = np.hypot(uv[..., 0], uv[..., 1])[..., None]
+    direction = np.divide(-uv, magnitude, out=np.zeros_like(uv), where=magnitude != 0.)
+    reference = raw[:, 0, 2]
+    channels = np.concatenate((speed[..., None], direction, spread[..., None],
+                               (speed - gfs[..., 0])[..., None], (speed - reference[:, None])[..., None]), axis=-1)
+    return channels, reference, digest

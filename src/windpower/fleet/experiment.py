@@ -36,7 +36,9 @@ from windpower.fleet.gfs_spatial import load_spatial_context
 from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_graph_context, load_ifs_spatial_context
 from windpower.fleet.ifs_oper_archive import load_oper_context
 from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
-from windpower.fleet.rolling_weather import load_rolling_gfs_spatial, load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather
+from windpower.fleet.rolling_weather import (
+    load_rolling_gefs, load_rolling_gfs_spatial, load_rolling_ifs, load_rolling_ifs_spatial, load_rolling_weather,
+)
 from windpower.fleet.runners import source_commit
 from windpower.fleet.site_wind import fit_site_wind
 from windpower.fleet.ultra_joint import turbine_displacements_km
@@ -257,6 +259,21 @@ def _load_ultra_inputs(cfg, grid, left, right):
                 relative = turbine_displacements_km(coordinates, data["turbines"])
                 options["advection"] = (wind, relative)
                 audit["advection_geometry_sha256"] = _numeric_digest(relative)
+        if params.get("gefs_rolling", False):
+            gefs_snapshot = data.get("gefs_ens_rolling_snapshot")
+            if not gefs_snapshot:
+                raise ValueError("GEFS rolling requires a pinned gefs_ens_rolling_snapshot")
+            extra_gefs, reference_gefs, source_hash = load_rolling_gefs(
+                gefs_snapshot, grid, left, right, horizons, weather,
+            )
+            physical["gefs_reference"] = reference_gefs
+            weather = np.concatenate((weather, extra_gefs), axis=-1)
+            weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
+            known = np.isfinite(extra_gefs[..., :4]).all(axis=-1)
+            audit["gefs_rolling_coverage"] = {
+                "covered_targets": int(known.sum()), "expected_targets": known.size,
+                "covered_references": int(np.isfinite(reference_gefs).sum()), "expected_references": len(known),
+            }
         options["physical"] = physical
     if gfs and gfs.get("rolling_spatial", False):
         spatial, source_hash = load_rolling_gfs_spatial(gfs["snapshot"], grid, left, right, horizons)

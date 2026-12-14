@@ -16,7 +16,7 @@ from windpower.fleet.models import _masked_standardizer, _run_sequence_worker, f
 
 PHYSICAL_LAGS = {"nacelle": np.array([1, 2, 3, 6]), "pitch_mean": np.array([1, 2, 3]),
                  "rotor_rpm": np.array([1, 2, 3])}
-WEATHER_REFERENCES = ("gfs_reference", "ifs_reference")
+WEATHER_REFERENCES = ("gfs_reference", "ifs_reference", "gefs_reference")
 
 
 def turbine_displacements_km(coordinates, turbines):

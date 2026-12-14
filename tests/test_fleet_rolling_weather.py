@@ -9,8 +9,8 @@ from windpower.fleet import experiment
 from windpower.fleet.data import SITE_TZ
 from windpower.fleet.gfs_spatial import spatial_wind_features
 from windpower.fleet.rolling_weather import (
-    rolling_assimilation, rolling_gfs_spatial_features, rolling_ifs_inputs, rolling_ifs_spatial_inputs,
-    rolling_weather_features,
+    rolling_assimilation, rolling_gefs_inputs, rolling_gfs_spatial_features, rolling_ifs_inputs,
+    rolling_ifs_spatial_inputs, rolling_weather_features,
 )
 
 
@@ -140,6 +140,22 @@ def test_rolling_ifs_quantiles_interpolate_p10_p90_with_same_switch():
     with pytest.raises(ValueError, match="Invalid rolling IFS"):
         bad = [(current, 9, 0., 0., 1., 1., np.nan, 4., 51)]
         rolling_ifs_inputs(bad, first, first + timedelta(days=1), np.array([1]), quantiles=True)
+
+
+def test_rolling_gefs_switches_at_09z_and_keeps_missing_leads_nan():
+    first = datetime(2025, 1, 10)
+    previous = datetime(2025, 1, 9, tzinfo=UTC)
+    current = datetime(2025, 1, 10, tzinfo=UTC)
+    rows = [(issued, hour, bias + hour, 0., bias + hour, 1., 31)
+            for issued, bias in ((previous, 0), (current, 100)) for hour in range(0, 40, 3)]
+    forecast = rolling_gefs_inputs(rows, first, first + timedelta(days=1), np.array([1, 24]))
+    last_old, first_new = 16 * 6 + 5, 17 * 6
+    np.testing.assert_allclose(forecast[last_old, :, 2], [32 + 5 / 6, 33., 36 + 5 / 6])
+    np.testing.assert_allclose(forecast[first_new, :, 2], [109., 109 + 1 / 6, 113.])
+    missing = [row for row in rows if row[:2] != (current, 12)]
+    masked = rolling_gefs_inputs(missing, first, first + timedelta(days=1), np.array([1, 24]))
+    np.testing.assert_array_equal(masked[:first_new], forecast[:first_new])
+    assert masked[first_new, 0, 2] == 109. and np.isnan(masked[first_new, 1, 2])
 
 
 def test_rolling_ifs_spatial_uses_same_publication_cut_and_does_not_backfill_missing_tiles():

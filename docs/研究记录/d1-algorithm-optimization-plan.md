@@ -892,3 +892,13 @@ V8 仅评分 `validation`（2025-10-20 至 2026-04-20，不含结束日），使
 **结论：本轮 17 个候选无一同时通过精度与结构门禁，保留 V7 Champion 不变（75.219%、139/161）。** `fleet_l1_weight=2.5`（单独或与 dropout 组合）稳定降低整体与中段 RMSE、收窄负 Bias，但未提高日准确率；如后续以 RMSE 为主目标可再议，现行门禁下不晋级。趋势通道、IFS 分位数、dropout、早停三个新开关默认关闭，关闭时与既有 Champion 逐项复跑一致（基线复跑差值全零）。
 
 实验均在本机 RTX 4060 与项目专属 `.venv-torch`（torch 2.7.1+cu126）完成，`WINDPOWER_TORCH_PYTHON` 指向该环境，配合单线程 BLAS/OpenMP。产物保存在本机 `runs/v15_us_*`。全量 `uv run pytest -q` 通过 328 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
+
+## 15. V16 GEFS 滚动早期时效接入（不晋级）
+
+为超短期补入新天气信息：从固定快照 `G1ZWCYM0BXRPX9KCFYG0` 追加 GEFS f000–f030（3 小时步）单点统计到既有 `fleet_gefs_ens_stats`，866/866 次 00Z 起报、每时效 866 行齐备。滚动加载沿用 IFS 的公开时标规则（00Z 起报、9 小时延迟），取 f000–f039 插值到 24 个提前量，生成风速、风向分量、集合标准差、相对 GFS 差、相对起报参考差共 6 通道，并以 GEFS 参考风速追加一路机舱同化差值。天气覆盖审计为 2,975,616/2,975,616 个目标位置、123,984/123,984 个参考点。
+
+`v16_us_01_gefs_rolling` 相对 V7 Champion：准确率 74.956%，Δ −0.263 pp［−0.532, +0.015］，达标日 139→138，整体 RMSE +6.0 kW（在 +0.5% 内），中出力 RMSE +0.002 MW、Bias +0.112 MW。精度门禁失败，不晋级。GEFS 对超短期的净收益与日前冻结版结论一致（近零），本轮保持 `gefs_rolling` 默认关闭。
+
+IFS 12Z 业务预报不接入超短期滚动：`fleet_ecmwf_12z_tiles` 现仅有 2025-07-19 起 273 次起报且时效从 27 小时起，ECMWF 开放数据对象回收后训练窗早期数据不可回补，无法满足展开训练的历史覆盖。
+
+实验在本机 RTX 4060、`WINDPOWER_TORCH_PYTHON` 指向 `.venv-torch`、单线程 BLAS/OpenMP 下完成，整轮墙钟 120 秒。主产物保存在本机 `runs/v16_us_01_gefs_rolling`。全量 `uv run pytest -q` 通过 329 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
