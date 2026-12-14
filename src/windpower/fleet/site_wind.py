@@ -7,11 +7,15 @@ import sys
 
 import numpy as np
 from lightgbm import LGBMRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.fleet.data import GFS_CONTEXT_HOURS, training_capacity_kw
-from windpower.fleet.features import fleet_hourly_wind
+from windpower.fleet.features import RULES, fleet_hourly_wind, physical_interval
 from windpower.fleet.models import _run_sequence_worker
 
 
@@ -44,9 +48,20 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
     speed = ifs[..., 2]
     target = fleet_hourly_wind(nacelle) - speed[:, 6:30]
     risk = settings["params"].get("low_power_risk", False)
-    output = np.full((days, 36, 2 if risk else 1), np.nan)
-    records, folds = [], []
     params = settings["params"]
+    deviation_only = bool(params.get("deviation_only", False))
+    deviation = bool(params.get("per_turbine_deviation", False)) or deviation_only
+    if deviation and settings["type"] != "lightgbm":
+        raise ValueError("Per-turbine wind deviations require the LightGBM site wind model")
+    turbines = nacelle.shape[1]
+    width = (2 if risk else 1) + (turbines if deviation else 0)
+    output = np.full((days, 36, width), np.nan)
+    records, folds = [], []
+    deviation_target = None
+    if deviation:
+        hourly = physical_interval(nacelle, RULES["wind_speed_physical_ms"]).reshape(
+            days, 24, STEPS_PER_DAY // 24, turbines).mean(axis=2)
+        deviation_target = hourly - hourly.mean(axis=2, keepdims=True)
     previous = 0
     for window in windows:
         bounds = (window.training.start, window.training.stop, window.prediction.start, window.prediction.stop)
@@ -81,15 +96,73 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
         residual = result["predictions"]
         records[0]["graph"] = json.loads(result["runtime"].item())
     else:
+        clean_params = {key: value for key, value in params.items()
+                        if key not in ("per_turbine_deviation", "deviation_only", "low_power_risk",
+                                       "deviation_model", "deviation_ridge_alpha", "deviation_seeds")}
+        risk_targets = None
+        if risk:
+            if power is None:
+                raise ValueError("Low-power risk requires aligned turbine power")
+            risk_targets, capacities = low_power_targets(power, folds, days)
+            for record, capacity in zip(records, capacities, strict=True):
+                record["risk_capacity_kw"] = capacity
         residual = np.full_like(speed, np.nan)
-        for left, stop, first, right in folds:
-            observed = np.isfinite(target[left:stop])
-            model = LGBMRegressor(**params)
-            model.fit(features[left:stop, 6:30][observed], target[left:stop][observed])
-            x = features[first:right]
-            residual[first:right] = model.booster_.predict(x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2])
+        for fold_index, (left, stop, first, right) in enumerate(folds):
+            if deviation_only:
+                output[first:right, :, 0] = np.maximum(0., analogue[first:right, :, 0])
+            else:
+                observed = np.isfinite(target[left:stop])
+                model = LGBMRegressor(**clean_params)
+                model.fit(features[left:stop, 6:30][observed], target[left:stop][observed])
+                x = features[first:right]
+                residual[first:right] = model.booster_.predict(
+                    x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2])
+            if deviation:
+                predicted = np.full((right - first, 36, turbines), np.nan)
+                ridge_deviation = params.get("deviation_model", "lightgbm") == "ridge"
+                for turbine in range(turbines):
+                    labels = deviation_target[left:stop, :, turbine]
+                    observed = np.isfinite(labels)
+                    if not observed.any():
+                        raise ValueError("No complete per-turbine wind hours for site wind training")
+                    x = features[first:right]
+                    if ridge_deviation:
+                        model = make_pipeline(
+                            SimpleImputer(strategy="median"), StandardScaler(),
+                            Ridge(alpha=params.get("deviation_ridge_alpha", 1.0)))
+                        model.fit(features[left:stop, 6:30][observed], labels[observed])
+                        predicted[:, :, turbine] = model.predict(
+                            x.reshape(-1, x.shape[-1])).reshape(x.shape[:2])
+                    else:
+                        estimates = []
+                        for seed in params.get("deviation_seeds", [clean_params["random_state"]]):
+                            model = LGBMRegressor(**{**clean_params, "random_state": int(seed)})
+                            model.fit(features[left:stop, 6:30][observed], labels[observed])
+                            estimates.append(model.booster_.predict(
+                                x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2]))
+                        predicted[:, :, turbine] = np.mean(estimates, axis=0)
+                predicted -= predicted.mean(axis=2, keepdims=True)
+                base = analogue[first:right, :, 0] if deviation_only else speed[first:right] + residual[first:right]
+                corrected = np.maximum(0., base[..., None] + predicted)
+                if (~np.isfinite(corrected) & np.isfinite(base[..., None])).any():
+                    raise ValueError("Non-finite per-turbine site wind correction")
+                start = 2 if risk else 1
+                output[first:right, :, start:start + turbines] = corrected
+            if risk_targets is not None:
+                labels = risk_targets[fold_index, left:stop]
+                observed = np.isfinite(labels)
+                if not observed.any():
+                    raise ValueError("No complete low-power risk hours for site wind training")
+                model = LGBMRegressor(**clean_params)
+                model.fit(features[left:stop, 6:30][observed], labels[observed])
+                x = features[first:right]
+                predicted_risk = model.booster_.predict(
+                    x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2])
+                output[first:right, :, 1] = np.where(
+                    np.isfinite(speed[first:right]), np.clip(predicted_risk, 0., 1.), np.nan)
     for _, _, first, right in folds:
-        if not np.isfinite(residual[first:right]).all():
+        if not deviation_only and not np.isfinite(residual[first:right]).all():
             raise ValueError("Non-finite site wind correction")
-    output[..., 0] = np.maximum(0., speed + residual)
+    if not deviation_only:
+        output[..., 0] = np.maximum(0., speed + residual)
     return output, records

@@ -80,7 +80,13 @@
                     "batch_days": {"type": "integer", "minimum": 1},
                     "device": {"enum": ["cpu", "cuda"]},
                     "ablation": {"const": "centre_only"},
-                    "low_power_risk": {"const": true}
+                    "low_power_risk": {"const": true},
+                    "per_turbine_deviation": {"type": "boolean", "default": false},
+                    "deviation_only": {"type": "boolean", "default": false},
+                    "deviation_model": {"enum": ["lightgbm", "ridge"], "default": "lightgbm"},
+                    "deviation_ridge_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 1.0},
+                    "deviation_seeds": {"type": "array", "minItems": 1, "uniqueItems": true,
+                                        "items": {"type": "integer", "minimum": 0}}
                   }
                 }
               },
@@ -91,7 +97,7 @@
               }}},
               "else": {"properties": {"params": {
                 "required": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity"],
-                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state"]}
+                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state", "per_turbine_deviation", "deviation_only", "low_power_risk", "deviation_model", "deviation_ridge_alpha", "deviation_seeds"]}
               }}}
             },
             "local_wind_blend": {"enum": ["equal", "power_ramp"]},

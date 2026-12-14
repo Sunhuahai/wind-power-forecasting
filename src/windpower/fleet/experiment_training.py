@@ -425,8 +425,10 @@ def fit_day_ahead(
         mode = ifs.get("local_wind_blend")
         if not mode:
             return result
-        # Remove both site outputs for a clean reference when the risk head is enabled.
-        channels = 2 if ifs.get("site_wind_model", {}).get("params", {}).get("low_power_risk") else 1
+        # Remove all site outputs for a clean reference when the risk head is enabled.
+        site_params = ifs.get("site_wind_model", {}).get("params", {})
+        channels = (2 if site_params.get("low_power_risk") else 1) + (
+            len(turbines) if site_params.get("per_turbine_deviation") or site_params.get("deviation_only") else 0)
         reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
                                   spatial_weather, ifs_weather[..., :-channels])
         if reference.fleet_kw is not None or result.fleet_kw is not None:
