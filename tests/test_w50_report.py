@@ -61,18 +61,21 @@ def test_published_thresholds_and_rolling_diagrams():
         assert "141 / 162" in overview
         assert any("65%、60%、40%" in line for line in overview)
     with ZipFile(deck.SHORT_OUTPUT) as archive:
-        assert len(deck.SHORT_NOTES) == 10
-        inventory = _paragraphs(archive, "ppt/slides/slide2.xml")
+        assert len(deck.SHORT_NOTES) == 11
+        opening = _paragraphs(archive, "ppt/slides/slide2.xml")
+        assert {"超短期预测验证结果", "75.22%", "139 天", "2.831 MW"} <= set(opening)
+        assert any("75.22%" in line for line in _paragraphs(archive, "ppt/slides/slide1.xml"))
+        inventory = _paragraphs(archive, "ppt/slides/slide3.xml")
         for source in ("SCADA", "GFS", "IFS ENS", "GEFS", "AIFS Single"):
             assert any(source in line for line in inventory)
         assert inventory.count("2023-12-11") == 4
         assert {"2025-07-21", "2025-10-20", "截至 2026-04-19"} <= set(inventory)
-        flow = _paragraphs(archive, "ppt/slides/slide6.xml")
+        flow = _paragraphs(archive, "ppt/slides/slide7.xml")
         assert {"共享编码器", "单机特征直连", "共享特征", "10 × 64", "24 × 64",
                 "10 × 24 × 64", "10 × 24", "预测头", "调整比例"} <= set(flow)
         assert flow.count("+") == 4
-        assert ET.fromstring(archive.read("ppt/slides/slide6.xml")).findall(".//p:cxnSp", deck.NS)
-        case = _paragraphs(archive, "ppt/slides/slide4.xml")
+        assert ET.fromstring(archive.read("ppt/slides/slide7.xml")).findall(".//p:cxnSp", deck.NS)
+        case = _paragraphs(archive, "ppt/slides/slide5.xml")
         for predictions in ([deck.CASE_BASELINE] * 24, deck.CASE_V7):
             mae = sum(abs(a - b) for a, b in zip(deck.CASE_ACTUAL, predictions, strict=True)) / 24
             assert f"{mae:.2f} MW" in case
@@ -80,15 +83,15 @@ def test_published_thresholds_and_rolling_diagrams():
         assert {"有功", "机舱", "U、V", "均值", "标准差", "分位数", "九点"} <= set(inventory)
         assert len(deck.CASE_ACTUAL) == len(deck.CASE_V7) == 24
         assert "ppt/media/closure-ultra-case.png" in archive.namelist()
-        results = _paragraphs(archive, "ppt/slides/slide9.xml")
+        results = _paragraphs(archive, "ppt/slides/slide10.xml")
         assert {"75.219%", "75.218%", "2.831", "2.972", "LightGBM + 十机统计"} <= set(results)
-        summary = _paragraphs(archive, "ppt/slides/slide10.xml")
+        summary = _paragraphs(archive, "ppt/slides/slide11.xml")
         assert {"后续计划", "分析误差", "分配模型权重", "对比三种方案"} <= set(summary)
         cover = _paragraphs(archive, "ppt/notesSlides/notesSlide1.xml")
         questions = [line for line in cover[cover.index("可能提问"):] if line.startswith("问：")]
         for source in ("SCADA", "美国 GFS", "IFS ENS", "GEFS", "欧洲 IFS 12Z", "AIFS Single 12Z"):
             assert any(source in question for question in questions)
-        for page in range(1, 11):
+        for page in range(1, 12):
             visible = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
             assert not any("？" in line or "?" in line or "细则" in line for line in visible)
         assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
