@@ -323,7 +323,7 @@ def test_normalized_pool_uses_training_max_and_restores_each_turbine_units(synth
             np.testing.assert_array_equal(x[:, -2:].sum(axis=1), 1.)
             return np.full(len(x), .5)
 
-    def fit(settings, capacity, train, inner):
+    def fit(settings, capacity, train, inner, *, multiplier=None):
         seen.update(capacity=capacity, labels=train[1], x=train[0])
         return Constant()
 

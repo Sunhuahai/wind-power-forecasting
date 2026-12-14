@@ -941,3 +941,16 @@ IFS 12Z 业务预报不接入超短期滚动：`fleet_ecmwf_12z_tiles` 现仅有
 **结论：日前冠军保持 `v17_d1_06_deviation_blend`（59.924%、91/162）。** 60% 均值线尚差 0.076 pp；低出力段的剩余误差主要是预报失误样本（按实测低段高估、按预测中低段少报并存），需要实测风可用度清洗或限电标注数据，配置层通用手段已探尽。
 
 实验在 RTX 4060、`.venv-torch`、单线程 BLAS/OpenMP 下完成，产物保存在本机 `runs/v18_d1_*`。全量 `uv run pytest -q` 通过 331 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
+
+## 18. V19 实测风可用度清洗（不晋级，基础设施保留）
+
+按 §17 的根因实现正确版本：实测机舱风速矩阵经 `_load_day_ahead` 透传到 `fit_day_ahead`/`_fit_ensemble`，面板携带 `observed_wind` 全长序列，LightGBM/pooled/day-sequence 与 DayTransformer 四处清洗在 `availability_curve` 模式下改用实测风计算健康曲线亏损权重；默认二值模式逐字节不变（面板 helper 与旧口径同值）。单元测试覆盖面板对齐、逐机容量数组与三种子形状。
+
+| 候选 | 参数 | 相对 V17 冠军 | 判定 |
+|---|---|---:|---|
+| `v19_d1_01_availobs_blend` | 85% 包络、阈值 0.20、α=6、最低 0.20 | 59.334%（−0.589 pp，CI[−1.353, +0.024]），达标日 91→84 | 失败；远好于预报风版（55.396%）但仍显著低于冠军 |
+| `v19_d1_02_availobs_gentle` | 阈值 0.50、α=3、最低 0.50 | 59.877%（−0.047 pp，CI[−0.151, +0.054]），达标日 91→91 | 中性失败；低段 +0.060 pp、中段 −0.106 pp |
+
+**结论：可用度分级清洗（含实测风正确版本与温和参数）均未超过既有二值规则，日前冠军保持 `v17_d1_06_deviation_blend`（59.924%、91/162）。** 实测风 plumbing 保留为默认关闭基础设施。距 60% 均值线仍差 0.076 pp；低段剩余误差需要限电/停机标注或逐机气象的进一步信息，配置层手段已探尽。
+
+实验在 RTX 4060、`.venv-torch`、单线程 BLAS/OpenMP 下完成，产物保存在本机 `runs/v19_d1_*`。全量 `uv run pytest -q` 通过 332 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。

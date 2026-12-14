@@ -51,6 +51,30 @@ def test_availability_curve_cleaning_grades_deficits_and_default_mode_is_unchang
     assert grouped[:, 0].mean() < 1.
 
 
+def test_cleaning_multiplier_uses_observed_wind_when_panel_carries_it():
+    from windpower.fleet.experiment_training import FeaturePanel, _cleaning_multiplier
+
+    rng = np.random.default_rng(11)
+    count = 3000
+    observed = rng.uniform(0., 20., count)
+    power = np.clip((observed - 3.) / 9., 0., 1.) * 1000. + rng.normal(0., 15., count)
+    curtailed = (observed > 10.) & (rng.random(count) < .4)
+    power = np.where(curtailed, power * .05, power)
+    forecast = observed.copy()
+    forecast[(observed < 4.)] = 15.  # forecast busts the panel feature alone would punish
+    base = np.column_stack((forecast, np.ones(count), np.ones(count)))
+    panel = FeaturePanel(base, np.empty((0, 0)), 0, np.ones(count, bool), power, observed)
+    settings = {"training_cleaning": {"minimum_wind_ms": 8., "maximum_power_fraction": .02,
+                                       "weight_factor": .25, "mode": "availability_curve"}}
+    weights = _cleaning_multiplier(settings, panel, slice(0, count), 1000.)
+    assert weights[curtailed].mean() < .6
+    assert weights[(observed < 4.) & ~curtailed].mean() > .9
+    legacy = _cleaning_multiplier({"training_cleaning": {"minimum_wind_ms": 8.,
+                                                         "maximum_power_fraction": .02,
+                                                         "weight_factor": .25}}, panel, slice(0, count), 1000.)
+    np.testing.assert_array_equal(legacy, np.where((forecast >= 8.) & (power <= 20.), .25, 1.))
+
+
 def test_gfs_variables_and_release_cutoff(monkeypatch):
     start = datetime(2025, 10, 21)
     issued, valid, cutoff = data.day_times(start.date(), 18)

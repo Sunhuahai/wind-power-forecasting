@@ -81,7 +81,7 @@ def test_fusion_adds_the_same_ifs_channels_to_both_members(monkeypatch):
     def predict_point(model, panel, period, identity, output):
         output[period] = 500.
 
-    def fit_sequence(cfg, actual, gfs, raw, schedule, lead, online, extra):
+    def fit_sequence(cfg, actual, gfs, raw, schedule, lead, online, extra, *, observed_wind=None):
         assert lead == 4
         np.testing.assert_array_equal(extra[..., :6], spatial)
         np.testing.assert_array_equal(extra[..., 6:], ifs)

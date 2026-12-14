@@ -113,7 +113,7 @@ def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(m
     weather = np.arange(2 * 36 * channels).reshape(2, 36, channels)
     seen = []
 
-    def fit(config, power, gfs, schedule, online, lead, sequence, spatial, ifs):
+    def fit(config, power, gfs, schedule, online, lead, sequence, spatial, ifs, *, observed_wind=None):
         seen.append(ifs)
         value = 2. if ifs.shape[-1] == channels else 1.
         return training.DayAheadForecast(np.full_like(power, value), None, [{}])
