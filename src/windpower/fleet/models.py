@@ -60,7 +60,33 @@ def inverse_denominator_weights(
 
 
 def suspect_operation_weights(wind, power, capacity_kw: float, settings: dict) -> np.ndarray:
-    """Downweight high-wind, near-zero examples in the caller's training data."""
+    """Downweight suspected curtailed/outage examples in the caller's training data.
+
+    Default mode is the registered binary rule. ``availability_curve`` mode fits a
+    healthy power-curve envelope on the passed training rows only and grades
+    weights by the deficit below that envelope.
+    """
+    if settings.get("mode") == "availability_curve":
+        from windpower.fleet.curtailment import curtailment_weights, fit_healthy_power_curve
+
+        wind_full = np.broadcast_to(np.asarray(wind, dtype=float), np.shape(power))
+        quantile = settings.get("quantile", .85)
+        kwargs = {"threshold": settings.get("threshold", .20),
+                  "alpha": settings.get("decay_alpha", 6.),
+                  "minimum": settings.get("minimum_weight", .20)}
+        capacity = np.asarray(capacity_kw, dtype=float)
+        if capacity.size > 1:
+            if power.ndim != 3 or capacity.size != power.shape[1]:
+                raise ValueError("Per-turbine availability weights require (days, turbines, points) power")
+            columns = []
+            for index, limit in enumerate(capacity.ravel()):
+                curve = fit_healthy_power_curve(wind_full[:, index], power[:, index], float(limit),
+                                                quantile=quantile)
+                columns.append(curtailment_weights(wind_full[:, index], power[:, index], float(limit), curve,
+                                                   **kwargs))
+            return np.stack(columns, axis=1)
+        curve = fit_healthy_power_curve(wind_full, power, float(capacity), quantile=quantile)
+        return curtailment_weights(wind_full, power, float(capacity), curve, **kwargs)
     affected = (wind >= settings["minimum_wind_ms"]) & (power <= capacity_kw * settings["maximum_power_fraction"])
     return np.where(affected, settings["weight_factor"], 1.)
 

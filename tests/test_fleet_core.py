@@ -17,8 +17,38 @@ from windpower.fleet.features import (
 )
 from windpower.fleet.models import (
     BaseFleetModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel, inverse_denominator_weights,
+    suspect_operation_weights,
 )
 from windpower.fleet.runners import d1_gfs_turbines
+
+
+def test_availability_curve_cleaning_grades_deficits_and_default_mode_is_unchanged():
+    rng = np.random.default_rng(7)
+    wind = rng.uniform(0., 20., 4000)
+    healthy = np.clip((wind - 3.) / 9., 0., 1.) * 1000.
+    power = healthy + rng.normal(0., 20., wind.shape)
+    curtailed = (wind > 10.) & (rng.random(wind.shape) < .3)
+    power = np.where(curtailed, power * .05, power)
+    binary = {"minimum_wind_ms": 8., "maximum_power_fraction": .02, "weight_factor": .25}
+    np.testing.assert_array_equal(
+        suspect_operation_weights(wind, power, 1000., binary),
+        np.where((wind >= 8.) & (power <= 20.), .25, 1.))
+    availability = {**binary, "mode": "availability_curve"}
+    weights = suspect_operation_weights(wind, power, 1000., availability)
+    assert weights.shape == power.shape
+    assert weights[curtailed].mean() < weights[~curtailed].mean()
+    assert (weights >= .2).all() and (weights <= 1.).all()
+    # Broadcast wind (one speed per hour) over turbines keeps the power shape.
+    broadcast = suspect_operation_weights(wind[:, None], np.column_stack((power, power)), 1000., availability)
+    assert broadcast.shape == (wind.shape[0], 2)
+    sparse = suspect_operation_weights(wind[:5], power[:5], 1000., availability)
+    np.testing.assert_array_equal(sparse, 1.)  # unpopulated bins fall back to neutral weights
+    grouped_wind = np.repeat(wind.reshape(20, 200)[:, None, :], 3, axis=1)
+    grouped_power = np.stack([power.reshape(20, 200)] * 3, axis=1)
+    grouped = suspect_operation_weights(grouped_wind[:, :1], grouped_power,
+                                        np.array([[1000.], [1000.], [1000.]]), availability)
+    assert grouped.shape == grouped_power.shape
+    assert grouped[:, 0].mean() < 1.
 
 
 def test_gfs_variables_and_release_cutoff(monkeypatch):

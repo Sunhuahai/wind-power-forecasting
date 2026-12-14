@@ -285,7 +285,12 @@
           "properties": {
             "minimum_wind_ms": {"type": "number", "minimum": 0},
             "maximum_power_fraction": {"type": "number", "minimum": 0, "maximum": 1},
-            "weight_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+            "weight_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "mode": {"enum": ["suspect_operation", "availability_curve"], "default": "suspect_operation"},
+            "quantile": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.85},
+            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2},
+            "decay_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 6.0},
+            "minimum_weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2}
           }
         }
       },
