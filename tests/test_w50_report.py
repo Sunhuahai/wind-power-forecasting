@@ -86,7 +86,12 @@ def test_published_thresholds_and_rolling_diagrams():
         results = _paragraphs(archive, "ppt/slides/slide10.xml")
         assert {"75.219%", "75.218%", "2.831", "2.972", "LightGBM + 十机统计"} <= set(results)
         summary = _paragraphs(archive, "ppt/slides/slide11.xml")
-        assert {"后续计划", "分析误差", "分配模型权重", "对比三种方案"} <= set(summary)
+        example = _paragraphs(archive, "ppt/slides/slide8.xml")
+        assert {"约 3.04 MW", "约 4.16 MW"} <= set(example)
+        assert any("5.317 MW" in line and "F01" in line for line in example)
+        assert "5316.73" in deck.SHORT_NOTES[7][0]
+        assert {"下周工作计划", "超短期", "日前", "中期", "天气预报的生成式局地降尺度调研"} <= set(summary)
+        assert archive.read("ppt/media/flow-matching.png") == deck.DOWNSCALING_IMAGE.read_bytes()
         cover = _paragraphs(archive, "ppt/notesSlides/notesSlide1.xml")
         questions = [line for line in cover[cover.index("可能提问"):] if line.startswith("问：")]
         for source in ("SCADA", "美国 GFS", "IFS ENS", "GEFS", "欧洲 IFS 12Z", "AIFS Single 12Z"):
@@ -94,4 +99,4 @@ def test_published_thresholds_and_rolling_diagrams():
         for page in range(1, 12):
             visible = _paragraphs(archive, f"ppt/slides/slide{page}.xml")
             assert not any("？" in line or "?" in line or "细则" in line for line in visible)
-        assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES)
+        assert not any("日前" in script or "中期" in script for script, _ in deck.SHORT_NOTES[:-1])
