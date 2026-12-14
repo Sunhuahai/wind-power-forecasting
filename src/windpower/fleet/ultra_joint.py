@@ -39,7 +39,42 @@ def issue_physical_history(physical, issues):
     return np.concatenate(channels, axis=-1)
 
 
-def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standardize_physical=None, power_curves=None):
+def _trend_channels(raw, issues, lags, capacity, physical):
+    """Causal per-step power/wind slopes over the last 20 and 50 minutes, plus fleet slope."""
+    lag_index = {int(lag): index for index, lag in enumerate(np.asarray(lags))}
+    if not {1, 3, 6} <= lag_index.keys():
+        raise ValueError("Trend channels require lags 1, 3 and 6")
+    normalized = raw / capacity[:, None]
+    blocks = []
+    for far in (3, 6):
+        pair = np.stack((normalized[..., lag_index[1]], normalized[..., lag_index[far]]), axis=-1)
+        known = np.isfinite(pair).all(axis=-1)
+        slope = np.where(known, (pair[..., 0] - pair[..., 1]) / (far - 1), 0.)
+        blocks.extend((slope[..., None], known[..., None].astype(np.float32)))
+    if physical is not None and "nacelle" in physical:
+        wind = physical["nacelle"]
+        for far in (3, 6):
+            pair = np.stack((wind[issues - 1], wind[issues - far]), axis=-1)
+            known = np.isfinite(pair).all(axis=-1)
+            slope = np.where(known, (pair[..., 0] - pair[..., 1]) / (far - 1) / 3., 0.)
+            blocks.extend((slope[..., None], known[..., None].astype(np.float32)))
+    else:
+        blocks.extend((np.zeros((*raw.shape[:2], 1), np.float32), np.zeros((*raw.shape[:2], 1), np.float32),
+                       np.zeros((*raw.shape[:2], 1), np.float32), np.zeros((*raw.shape[:2], 1), np.float32)))
+    latest_pair = np.stack((normalized[..., lag_index[1]], normalized[..., lag_index[6]]), axis=-1)
+    pair_finite = np.isfinite(latest_pair)
+    counts = pair_finite.sum(axis=1)
+    means = np.where(counts > 0,
+                     np.where(pair_finite, latest_pair, 0.).sum(axis=1) / np.maximum(counts, 1), np.nan)
+    fleet_known = np.isfinite(means).all(axis=-1)
+    fleet_slope = np.where(fleet_known, (means[:, 0] - means[:, 1]) / 5., 0.)
+    blocks.extend((np.broadcast_to(fleet_slope[:, None, None], (*raw.shape[:2], 1)),
+                   np.broadcast_to(fleet_known[:, None, None].astype(np.float32), (*raw.shape[:2], 1))))
+    return np.concatenate(blocks, axis=-1).astype(np.float32)
+
+
+def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standardize_physical=None, power_curves=None,
+                       trend_channels=False):
     """Build turbine histories from completed, strictly pre-issue SCADA samples."""
     lags = np.asarray(lags)
     if np.any(lags <= 0) or np.any(issues < lags.max()):
@@ -61,6 +96,8 @@ def joint_issue_inputs(power, issues, lags, capacity, *, physical=None, standard
         known = np.isfinite(completed_power) & np.isfinite(completed_wind)
         availability = np.clip(completed_power / np.maximum(healthy, .1 * capacity), 0., 1.2)
         history = np.concatenate((history, np.stack((np.where(known, availability, 0.), known), axis=-1)), axis=-1)
+    if trend_channels:
+        history = np.concatenate((history, _trend_channels(raw, issues, lags, capacity, physical)), axis=-1)
     return history, clock, latest
 
 
@@ -181,7 +218,8 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
         parts.append(("inner", issues))
         settings = settings | {"early_stopping_rounds": model["early_stopping"]["rounds"]}
     for name, indices in parts:
-        history, clock, latest = joint_issue_inputs(power, indices, lags, capacity, **physical_options)
+        history, clock, latest = joint_issue_inputs(power, indices, lags, capacity, **physical_options,
+                                                    trend_channels=bool(settings.get("trend_channels", False)))
         arrays[f"{name}_history"] = history.astype(np.float32)
         arrays[f"{name}_clock"] = clock.astype(np.float32)
         arrays[f"{name}_latest"] = np.where(np.isfinite(latest), latest, 0.).astype(np.float32)

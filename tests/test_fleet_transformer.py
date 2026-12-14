@@ -413,6 +413,29 @@ assert not torch.equal(*net(*args, edges))
     assert result.returncode == 0, result.stderr
 
 
+def test_joint_dropout_zero_matches_default_and_only_randomizes_training(torch_python):
+    module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+build = runpy.run_path(sys.argv[1])["build_joint_network"]
+torch.manual_seed(7)
+plain = build(4, 3, 10, 24, 16)
+zero = build(4, 3, 10, 24, 16, dropout=0.)
+assert list(plain.state_dict()) == list(zero.state_dict())
+args = (torch.randn(2, 10, 4), torch.zeros(2, 2), torch.randn(2, 24, 3),
+        torch.ones(2, 10) * 10, torch.ones(10) * 100)
+drop = build(4, 3, 10, 24, 16, dropout=.5)
+drop.eval()
+torch.testing.assert_close(drop(*args), drop(*args), rtol=0, atol=0)
+drop.train()
+assert not torch.equal(drop(*args), drop(*args))
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_joint_rolling_early_stopping_restores_the_best_epoch_on_cpu(torch_python):
     module_path = Path("src/windpower/fleet/joint_rolling_network.py").resolve()
     result = run([torch_python, "-c", """

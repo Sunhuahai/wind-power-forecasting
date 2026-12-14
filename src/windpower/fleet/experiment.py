@@ -228,6 +228,7 @@ def _load_ultra_inputs(cfg, grid, left, right):
         if ifs_rolling is not None:
             extra, reference, source_hash, *direction = load_rolling_ifs(
                 ifs_rolling, grid, left, right, horizons, weather, include_direction=graph,
+                quantiles=params.get("ifs_quantiles", False),
             )
             physical["ifs_reference"] = reference
             weather = np.concatenate((weather, extra), axis=-1)

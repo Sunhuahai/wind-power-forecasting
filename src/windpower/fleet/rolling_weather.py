@@ -148,14 +148,20 @@ def _interpolate_rolling_ifs(rows, first, stop, horizons, width):
     return lo + (hi - lo) * (offset[..., None] / (3 * HOUR_STEPS))
 
 
-def rolling_ifs_inputs(rows, first, stop, horizons):
+def rolling_ifs_inputs(rows, first, stop, horizons, *, quantiles=False):
     """Select the as-of 00Z once per issue and interpolate all targets on that run."""
     def values():
-        for issued, hour, u, v, speed, spread, count in rows:
-            if not np.isfinite((u, v, speed, spread)).all() or not 1 <= count <= MEMBERS:
-                raise ValueError("Invalid rolling IFS ENS statistics")
-            yield issued, hour, (u, v, speed, spread)
-    return _interpolate_rolling_ifs(values(), first, stop, np.r_[0, horizons], 4)
+        if quantiles:
+            for issued, hour, u, v, speed, spread, p10, p90, count in rows:
+                if not np.isfinite((u, v, speed, spread, p10, p90)).all() or not 1 <= count <= MEMBERS:
+                    raise ValueError("Invalid rolling IFS ENS statistics")
+                yield issued, hour, (u, v, speed, spread, p10, p90)
+        else:
+            for issued, hour, u, v, speed, spread, count in rows:
+                if not np.isfinite((u, v, speed, spread)).all() or not 1 <= count <= MEMBERS:
+                    raise ValueError("Invalid rolling IFS ENS statistics")
+                yield issued, hour, (u, v, speed, spread)
+    return _interpolate_rolling_ifs(values(), first, stop, np.r_[0, horizons], 6 if quantiles else 4)
 
 
 def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop):
@@ -172,10 +178,10 @@ def _rolling_ifs_rows(table, fields, snapshot, grid, first, stop):
     return rows, digest
 
 
-def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs, *, include_direction=False):
-    fields = f"{', '.join(STATISTICS[:4])}, member_count"
+def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs, *, include_direction=False, quantiles=False):
+    fields = f"{', '.join(STATISTICS if quantiles else STATISTICS[:4])}, member_count"
     rows, digest = _rolling_ifs_rows(TABLE, fields, snapshot, grid, first, stop)
-    raw = rolling_ifs_inputs(rows, first, stop, horizons)
+    raw = rolling_ifs_inputs(rows, first, stop, horizons, quantiles=quantiles)
     if not np.isfinite(raw).any():
         raise ValueError("No IFS ENS weather is visible at the rolling issues in this window")
     uv, speed, spread = raw[:, 1:, :2], raw[:, 1:, 2], raw[:, 1:, 3]
@@ -184,6 +190,8 @@ def load_rolling_ifs(snapshot, grid, first, stop, horizons, gfs, *, include_dire
     reference = raw[:, 0, 2]
     channels = np.concatenate((speed[..., None], direction, spread[..., None],
                                (speed - gfs[..., 0])[..., None], (speed - reference[:, None])[..., None]), axis=-1)
+    if quantiles:
+        channels = np.concatenate((channels, raw[:, 1:, 4][..., None], raw[:, 1:, 5][..., None]), axis=-1)
     if include_direction:
         current_uv = raw[:, 0, :2]
         current_speed = np.hypot(current_uv[:, 0], current_uv[:, 1])[:, None]

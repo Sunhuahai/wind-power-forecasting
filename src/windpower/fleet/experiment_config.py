@@ -179,6 +179,10 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
             raise ValueError("Curtailment gating requires registered turbine model capacities")
         if model["params"].get("fleet_attention", False) and model["params"]["hidden_size"] % 4:
             raise ValueError("Joint fleet attention requires hidden_size divisible by four")
+        if model["params"].get("trend_channels", False) and not {1, 3, 6} <= set(settings["lags"]):
+            raise ValueError("Trend channels require lags 1, 3 and 6")
+        if model["params"].get("ifs_quantiles", False) and "ifs_ens_rolling_snapshot" not in document["data"]:
+            raise ValueError("IFS quantiles require a pinned rolling IFS snapshot")
         params = model["params"]
         if params.get("advection_graph_attn", False) and (
             "ifs_ens_rolling_snapshot" not in document["data"] or params.get("fleet_attention", False)

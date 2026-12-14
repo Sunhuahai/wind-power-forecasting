@@ -20,7 +20,7 @@ def project_advection(direction, relative_km):
 
 def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
                         weather_temporal_conv=False, fleet_attention=False, bounded_residual_head=False,
-                        wind_auxiliary=False, physics=None, advection_graph=False):
+                        wind_auxiliary=False, physics=None, advection_graph=False, dropout=0.):
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -28,13 +28,21 @@ def build_joint_network(lag_width, weather_width, turbines, horizons, width, *,
     class JointRollingNetwork(nn.Module):
         def __init__(self):
             super().__init__()
-            self.local = nn.Sequential(nn.Linear(lag_width + 2, width), nn.GELU(), nn.Linear(width, width))
+            local_layers = [nn.Linear(lag_width + 2, width), nn.GELU()]
+            if dropout:
+                local_layers.append(nn.Dropout(dropout))
+            local_layers.append(nn.Linear(width, width))
+            self.local = nn.Sequential(*local_layers)
             self.turbine = nn.Embedding(turbines, width)
             self.lead = nn.Embedding(horizons, width)
             self.weather = nn.Linear(weather_width, width)
             if not advection_graph:
                 self.fleet = nn.Linear(width, width)
-            self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.GELU(), nn.Linear(width, 1))
+            head_layers = [nn.LayerNorm(width), nn.Linear(width, width), nn.GELU()]
+            if dropout:
+                head_layers.append(nn.Dropout(dropout))
+            head_layers.append(nn.Linear(width, 1))
+            self.head = nn.Sequential(*head_layers)
             if weather_temporal_conv:
                 bottleneck = min(width, 16)
                 self.weather_down = nn.Linear(width, bottleneck)
@@ -193,7 +201,8 @@ def train_joint_rolling(arrays, settings):
                                       weather_temporal_conv=settings.get("weather_temporal_conv", False),
                                       fleet_attention=settings.get("fleet_attention", False),
                                       bounded_residual_head=settings.get("bounded_residual_head", False),
-                                      wind_auxiliary=bool(wind_weight), physics=physics, advection_graph=advection_graph).to(device)
+                                      wind_auxiliary=bool(wind_weight), physics=physics, advection_graph=advection_graph,
+                                      dropout=settings.get("dropout", 0.)).to(device)
             optimizer = torch.optim.AdamW(net.parameters(), lr=settings["learning_rate"])
             cosine = settings.get("cosine_lr", False)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=settings["epochs"]) if cosine else None

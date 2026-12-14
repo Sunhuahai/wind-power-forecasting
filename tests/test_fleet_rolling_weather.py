@@ -126,6 +126,22 @@ def test_rolling_ifs_switches_at_09z_and_keeps_one_issue_for_every_target():
     assert masked[first_new, 0, 2] == 109. and np.isnan(masked[first_new, 1:]).all()
 
 
+def test_rolling_ifs_quantiles_interpolate_p10_p90_with_same_switch():
+    first = datetime(2025, 1, 10)
+    previous = datetime(2025, 1, 9, tzinfo=UTC)
+    current = datetime(2025, 1, 10, tzinfo=UTC)
+    rows = [(issued, hour, bias + hour, 0., bias + hour, 1., bias + hour - 2., bias + hour + 2., 51)
+            for issued, bias in ((previous, 0), (current, 100)) for hour in range(9, 40, 3)]
+    forecast = rolling_ifs_inputs(rows, first, first + timedelta(days=1), np.array([1, 24]), quantiles=True)
+    assert forecast.shape[-1] == 6
+    last_old, first_new = 16 * 6 + 5, 17 * 6
+    np.testing.assert_allclose(forecast[last_old, :, 4], [30 + 5 / 6, 31., 34 + 5 / 6])
+    np.testing.assert_allclose(forecast[first_new, :, 5], [111., 111 + 1 / 6, 115.])
+    with pytest.raises(ValueError, match="Invalid rolling IFS"):
+        bad = [(current, 9, 0., 0., 1., 1., np.nan, 4., 51)]
+        rolling_ifs_inputs(bad, first, first + timedelta(days=1), np.array([1]), quantiles=True)
+
+
 def test_rolling_ifs_spatial_uses_same_publication_cut_and_does_not_backfill_missing_tiles():
     first = datetime(2025, 1, 10)
     previous = datetime(2025, 1, 9, tzinfo=UTC)

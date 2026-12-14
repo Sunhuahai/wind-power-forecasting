@@ -56,6 +56,37 @@ def test_joint_history_excludes_the_issue_and_future_slots():
         ultra_joint.joint_issue_inputs(power, np.array([5]), [1, 6], capacity)
 
 
+def test_trend_channels_are_causal_slopes_with_masks():
+    steps, turbines = 30, 2
+    power = (np.arange(steps)[:, None] * np.array([10., 20.])[None, :]).astype(float)
+    wind = (np.arange(steps)[:, None] * np.ones((1, turbines))).astype(float)
+    wind[9, 0] = np.nan
+    capacity = np.array([100., 100.])
+    physical = {"nacelle": wind}
+    issues = np.array([12])
+    base = ultra_joint.joint_issue_inputs(power, issues, [1, 2, 3, 6], capacity,
+                                          physical=physical, standardize_physical=lambda x: x)[0]
+    history = ultra_joint.joint_issue_inputs(power, issues, [1, 2, 3, 6], capacity,
+                                             physical=physical, standardize_physical=lambda x: x,
+                                             trend_channels=True)[0]
+    assert history.shape[-1] == base.shape[-1] + 10
+    trend = history[0, :, -10:]
+    # power slopes per step in capacity units: turbine steps of 10/20 kW per 100 kW capacity
+    np.testing.assert_allclose(trend[1, [0, 1, 2, 3]], [.2, 1., .2, 1.])
+    # nacelle slopes scaled by 1/3: 1 m/s per step -> 1/3; turbine 0 lag-3 pair is intact here
+    np.testing.assert_allclose(trend[1, [4, 5]], [1. / 3., 1.])
+    np.testing.assert_allclose(trend[1, [8, 9]], [.15, 1.])
+    changed_power, changed_wind = power.copy(), wind.copy()
+    changed_power[12:] += 1000.
+    changed_wind[12:] += 100.
+    observed = ultra_joint.joint_issue_inputs(changed_power, issues, [1, 2, 3, 6], capacity,
+                                              physical={"nacelle": changed_wind},
+                                              standardize_physical=lambda x: x, trend_channels=True)[0]
+    np.testing.assert_equal(observed[0], history[0])
+    with pytest.raises(ValueError, match="lags 1, 3 and 6"):
+        ultra_joint.joint_issue_inputs(power, issues, [1, 2], capacity, trend_channels=True)
+
+
 def test_joint_ifs_bias_uses_previous_nacelle_and_current_asof_ifs():
     nacelle = np.full((20, 2), 8.)
     nacelle[10:] = 30.
