@@ -306,3 +306,132 @@ def test_local_blend_reference_can_drop_operational_12z(monkeypatch):
     short = weather[..., :14]
     with pytest.raises(ValueError, match="pinned 12Z"):
         training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=short)
+
+
+def test_oof_local_blend_share_matches_gx_accuracy_and_bounds():
+    from datetime import date
+    from windpower.fleet.evaluation import score_d1_with_capacity
+    from windpower.fleet.experiment_training import fit_local_wind_share
+
+    rng = np.random.default_rng(42)
+    days = 4
+    actual = rng.uniform(50., 500., (days * 144, 2))
+    actual[2 * 144 + 5, 0] = np.nan  # incomplete day must be ignored
+    reference = actual + rng.normal(0., 60., actual.shape)
+    reference[2 * 144 + 5, 0] = np.nan
+    corrected = actual + rng.normal(0., 40., actual.shape)
+    corrected[2 * 144 + 5, 0] = np.nan
+    period = slice(0, days * 144)
+    share, fit = fit_local_wind_share(reference, corrected, actual, 600., period)
+    assert 0.5 <= share <= 1.0
+    assert fit["complete_days"] == days - 1
+    assert fit["share_bounds"] == [0.5, 1.0]
+    blended = reference + share * (corrected - reference)
+    report = score_d1_with_capacity(actual.sum(axis=1), {"blend": blended.sum(axis=1)},
+                                    date(2025, 1, 1), 600.)
+    assert fit["oof_mean_daily_accuracy"] == pytest.approx(
+        report["models"]["blend"]["mean_daily_accuracy"], abs=1e-12)
+    for bound in (0.5, 1.0):
+        candidate = reference[period] + bound * (corrected[period] - reference[period])
+        score = score_d1_with_capacity(actual[period].sum(axis=1), {"blend": candidate.sum(axis=1)},
+                                       date(2025, 1, 1), 600.)["models"]["blend"]["mean_daily_accuracy"]
+        assert fit["oof_mean_daily_accuracy"] >= score - 1e-12
+
+
+def test_oof_local_blend_never_reads_validation_targets(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v23_d1_02_ifs12z_v17_blend.json").read_text())
+    raw["data"]["ifs_ens"]["local_wind_blend"] = "oof"
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    training_days = (cfg.windows.train_end_exclusive - cfg.windows.train_start).days
+    total_days = training_days + 3
+    steps = total_days * 144
+    index = np.arange(steps, dtype=float)[:, None]
+    power = 1000. + 120. * np.sin(index / 17.) + np.arange(10)[None, :] * 5.
+    schedule = (training.FitWindow(slice(0, training_days * 144), None,
+                                   slice((training_days + 1) * 144, steps)),)
+    seen_predictions = []
+
+    def fake_fit(config, power, weather, schedule, online, lead, sequence, spatial, ifs, *, observed_wind=None):
+        seen_predictions.extend((fold.prediction.start, fold.prediction.stop) for fold in schedule)
+        if ifs is not None and ifs.shape[-1] == 26:
+            estimate = power + 1800. + 90. * np.cos(np.arange(len(power))[:, None] / 23.)
+        else:
+            estimate = power + 2600. + 40. * np.sin(np.arange(len(power))[:, None] / 31.)
+        return training.DayAheadForecast(estimate, None, [{"branch_channels": ifs.shape[-1]}])
+
+    monkeypatch.setattr(training, "_fit_ensemble", fake_fit)
+    base = cfg.document["data"]["ifs_ens"]
+    # _fit_ensemble is called only with validated configuration; mock weather width 26 for full and 15 for ref.
+    weather = np.zeros((total_days, 36, 26))
+    result = training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=weather)
+    share = result.fits[0]["local_wind_blend"]["oof_share"]
+    assert 0.5 <= share <= 1.0
+    audit = result.fits[0]["local_wind_blend"]["oof_fit"]
+    assert audit["folds"] == 4 and audit["block_days"] == 30
+    assert len(audit["fold_records"]) == 4
+    assert audit["oof_end_exclusive"] == cfg.windows.train_end_exclusive.isoformat()
+    oof_predictions = [(start, stop) for start, stop in seen_predictions if stop <= training_days * 144]
+    assert len(oof_predictions) == 8 and len(set(oof_predictions)) == 4
+    assert all(start % 144 == 0 and stop % 144 == 0 for start, stop in oof_predictions)
+    assert all(record["training_stop_exclusive"] < record["prediction_start"]
+               for record in audit["fold_records"])
+
+    modified = power.copy()
+    modified[(training_days + 1) * 144:] *= 50.
+    result_changed = training.fit_day_ahead(cfg, modified, None, schedule, ifs_weather=weather)
+    assert result_changed.fits[0]["local_wind_blend"]["oof_share"] == share
+
+
+def test_local_blend_oof_requires_training_folds_and_frozen_ensemble():
+    raw = json.loads(Path("configs/experiments/v23_d1_02_ifs12z_v17_blend.json").read_text())
+    raw["data"]["ifs_ens"]["local_wind_blend"] = "oof"
+    assert parse_experiment_config(json.dumps(raw).encode()).document["data"]["ifs_ens"]["local_wind_blend"] == "oof"
+    raw["data"]["windows"]["train_end_exclusive"] = "2024-03-01"
+    with pytest.raises(ValueError, match="OOF local wind blending"):
+        parse_experiment_config(json.dumps(raw).encode())
+
+
+def test_member_drop_operational_12z_slices_only_the_12z_channels(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v23_d1_02_ifs12z_v17_blend.json").read_text())
+    weather = np.arange(2 * 36 * 26, dtype=float).reshape(2, 36, 26)
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    dropped = training._drop_operational_12z_channels(cfg, weather)
+    assert dropped.shape == (2, 36, 23)
+    np.testing.assert_equal(dropped[..., :12], weather[..., :12])
+    np.testing.assert_equal(dropped[..., 12:], weather[..., 15:])
+    np.testing.assert_equal(training._drop_operational_12z_channels(cfg, weather[..., :15]), weather[..., :12])
+    np.testing.assert_equal(training._drop_operational_12z_channels(cfg, weather[..., :12]), weather[..., :12])
+    with pytest.raises(ValueError, match="channel layout"):
+        training._drop_operational_12z_channels(cfg, weather[..., :20])
+
+    raw["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    schedule = (training.FitWindow(slice(0, 144), None, slice(144, 288)),)
+    power = np.full((288, 10), 10.)
+    captured = []
+
+    def fake_day_ahead(config, power, weather, schedule, *, online=None, issue_days_before=1,
+                       sequence_weather=None, spatial_weather=None, ifs_weather=None, observed_wind=None):
+        captured.append(ifs_weather.copy() if ifs_weather is not None else None)
+        return training.DayAheadForecast(np.full_like(power, len(captured)), None, [{}])
+
+    monkeypatch.setattr(training, "fit_day_ahead", fake_day_ahead)
+    training._fit_ensemble(cfg, power, None, schedule, None, 1, None, None, weather)
+    assert captured[0].shape[-1] == 26  # incumbent LightGBM keeps all channels
+    assert captured[1].shape[-1] == 23  # dropping member removes only operational 12Z
+    np.testing.assert_equal(captured[1][..., :12], weather[..., :12])
+    np.testing.assert_equal(captured[1][..., 12:], weather[..., 15:])
+    captured.clear()
+    raw["model"]["ensemble"]["members"][0]["drop_operational_12z"] = False
+    cfg_default = parse_experiment_config(json.dumps(raw).encode())
+    training._fit_ensemble(cfg_default, power, None, schedule, None, 1, None, None, weather)
+    assert [item.shape[-1] for item in captured] == [26, 26]
+    bad = json.loads(json.dumps(raw))
+    bad["data"].pop("ifs_oper_12z_snapshot")
+    bad["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
+    with pytest.raises(ValueError, match="Dropping operational 12Z"):
+        parse_experiment_config(json.dumps(bad).encode())

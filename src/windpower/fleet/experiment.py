@@ -97,6 +97,21 @@ def _target_coverage(known):
             "expected_target_hours": known.size, "covered_target_hours": int(known.sum())}
 
 
+def _bounded_oper_delta(oper, ensemble_weather):
+    """Reconstruct deterministic 12Z wind as a bounded deviation around the ENS mean."""
+    if (oper.ndim != 3 or oper.shape[-1] != 3 or ensemble_weather.ndim != 3
+            or ensemble_weather.shape[-1] < 6 or oper.shape[:2] != ensemble_weather.shape[:2]):
+        raise ValueError("Bounded operational 12Z requires aligned 3-channel 12Z and six ENS statistics")
+    mean = ensemble_weather[..., :3]
+    spread = ensemble_weather[..., 3]
+    width = (ensemble_weather[..., 5] - ensemble_weather[..., 4]) / 2.5631
+    fallback = np.where(np.isfinite(width) & (width > 0), width, 1e-3)
+    scale = np.where(np.isfinite(spread) & (spread > 0), spread, fallback)
+    delta = np.where(np.isfinite(oper), oper - mean, 0.0)
+    bounded = mean + scale[..., None] * np.tanh(delta / scale[..., None])
+    return np.where(np.isfinite(mean), bounded, np.nan)
+
+
 def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash):
     """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
     scada = data["scada"]
@@ -161,6 +176,9 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
             if left < right:
                 by_split[split] = _target_coverage(known[(left - start).days:(right - start).days])
         audit[f"{source}_coverage_by_split"] = by_split
+        if source == "ifs_oper_12z" and data.get("ifs_oper_12z_bounded_delta", False):
+            oper = _bounded_oper_delta(oper, ensemble_weather)
+            audit["ifs_oper_12z_bounded_delta"] = True
         weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
         ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):

@@ -16,6 +16,9 @@ from windpower.fleet.curtailment import TURBINE_NOMINAL_KW
 from windpower.fleet.data import D1_CUTOFF, GFS_D1_EXTRA_FIELDS, GFS_VARIABLES, GFS_WIND_VARIABLES
 from windpower.fleet.features import D1_CURVE_GROUPS
 
+LOCAL_WIND_OOF_BLOCK_DAYS = 30
+LOCAL_WIND_OOF_FOLDS = 4
+
 
 @dataclass(frozen=True)
 class DateWindows:
@@ -117,6 +120,15 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys()
     if operational and (task != "day_ahead" or "ifs_ens" not in document["data"]):
         raise ValueError("Operational 12Z wind requires a D+1 IFS ENS baseline")
+    if document["data"].get("ifs_oper_12z_bounded_delta", False) and (
+        task != "day_ahead" or "ifs_oper_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
+    ):
+        raise ValueError("Bounded operational 12Z delta requires D+1 IFS ENS and a pinned ifs_oper_12z_snapshot")
+    for estimator in (document["model"], *document["model"].get("ensemble", {}).get("members", ())):
+        if estimator.get("drop_operational_12z", False) and (
+            task != "day_ahead" or not operational or "ifs_ens" not in document["data"]
+        ):
+            raise ValueError("Dropping operational 12Z requires D+1 IFS ENS and pinned operational 12Z")
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task not in ("day_ahead", "medium_term"):
             raise ValueError("Local IFS wind correction requires D+1 or medium D+4 forecasts")
@@ -153,6 +165,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
         ):
             raise ValueError("Local wind blending requires local correction and frozen turbine ensembles")
+        if ifs.get("local_wind_blend") == "oof":
+            training_days = (windows.train_end_exclusive - windows.train_start).days
+            if training_days <= LOCAL_WIND_OOF_FOLDS * LOCAL_WIND_OOF_BLOCK_DAYS + windows.gap_days + 3:
+                raise ValueError("OOF local wind blending requires enough training days for chronological folds")
         if ifs.get("reference_drop_operational", False) and (
             "local_wind_blend" not in ifs
             or not ({"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys())

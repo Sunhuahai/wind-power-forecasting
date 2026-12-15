@@ -211,3 +211,84 @@ def test_12z_reads_only_registered_snapshots(monkeypatch, tmp_path):
         oper.load_oper_context("a" * 64, oper.GRID, TARGET, STOP)
     with pytest.raises(ValueError, match="period"):
         oper.audit_cache(TARGET, oper.VALIDATION_STOP + timedelta(days=1), "ifs")
+
+
+def test_bounded_oper_delta_is_bounded_missing_safe_and_fallback_scaled():
+    from windpower.fleet.experiment import _bounded_oper_delta
+
+    ensemble = np.zeros((2, 36, 12))
+    ensemble[..., :3] = [2., 1., 3.]
+    ensemble[..., 3] = 0.4
+    ensemble[..., 4] = 2.0
+    ensemble[..., 5] = 3.0
+    oper = np.full((2, 36, 3), 20.)
+    oper[0, 6] = np.nan
+    oper[1, 7, 0] = np.nan
+    bounded = _bounded_oper_delta(oper, ensemble)
+    assert bounded.shape == oper.shape
+    delta = bounded - ensemble[..., :3]
+    assert np.isfinite(bounded).all()
+    assert np.max(np.abs(delta)) <= 0.4 + 1e-12
+    assert np.max(np.abs(delta)) < 0.4 + 1e-12  # tanh is strictly below the bound
+    np.testing.assert_allclose(bounded[0, 6], ensemble[0, 6, :3])
+    np.testing.assert_allclose(bounded[1, 7, 0], ensemble[1, 7, 0])
+
+    fallback = ensemble.copy()
+    fallback[..., 3] = np.where(np.arange(36)[None, :] % 2 == 0, 0., np.nan)
+    fallback[..., 4] = 1.0
+    fallback[..., 5] = 1.0 + 2.5631 * 0.75
+    wide = np.full((2, 36, 3), 50.)
+    result = _bounded_oper_delta(wide, fallback)
+    np.testing.assert_allclose(result - fallback[..., :3], 0.75, atol=1e-12)
+    missing_scale = fallback.copy()
+    missing_scale[..., 4:] = np.nan
+    result = _bounded_oper_delta(wide, missing_scale)
+    np.testing.assert_allclose(result, missing_scale[..., :3] + 1e-3, atol=1e-12)
+    no_ens = fallback.copy()
+    no_ens[..., :3] = np.nan
+    assert np.isnan(_bounded_oper_delta(wide, no_ens)).all()
+
+
+def test_bounded_oper_delta_loads_same_channels_and_default_off_is_unchanged(monkeypatch):
+    from datetime import datetime
+    from windpower.fleet import experiment
+
+    source = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
+    data = json.loads(source.read_text())["data"] | {"ifs_oper_12z_snapshot": "a" * 64}
+    start, end = datetime(2025, 10, 20), datetime(2025, 10, 22)
+    ensemble = np.zeros((2, 36, 12))
+    ensemble[..., :3] = [2., 1., 3.]
+    ensemble[..., 3] = 0.4
+    ensemble[..., 4] = 2.0
+    ensemble[..., 5] = 3.0
+    oper = np.full((2, 36, 3), 20.)
+    oper[:, :6] = np.nan
+    oper[:, 30:] = np.nan
+    oper[0, :, :] = np.nan
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+    monkeypatch.setattr(experiment, "load_oper_context", lambda *a, **kw: oper.copy())
+    baseline = experiment._load_day_ahead(data, start, end)
+    np.testing.assert_equal(baseline[6][..., 12:], oper)
+    assert "ifs_oper_12z_bounded_delta" not in baseline[7]
+    raw_coverage = baseline[7]["ifs_oper_12z_coverage"]
+
+    data["ifs_oper_12z_bounded_delta"] = True
+    enabled = experiment._load_day_ahead(data, start, end)
+    assert enabled[6].shape == baseline[6].shape
+    np.testing.assert_equal(enabled[6][..., :12], ensemble)
+    np.testing.assert_equal(enabled[6][..., 12:], experiment._bounded_oper_delta(oper, ensemble))
+    np.testing.assert_allclose(enabled[6][0, :, 12:15], ensemble[0, :, :3])
+    assert enabled[7]["ifs_oper_12z_bounded_delta"] is True
+    assert enabled[7]["ifs_oper_12z_coverage"] == raw_coverage
+
+
+def test_bounded_oper_delta_config_requires_pinned_snapshot():
+    cfg = json.loads(Path("configs/experiments/v23_d1_02_ifs12z_v17_blend.json").read_text())
+    cfg["data"]["ifs_oper_12z_bounded_delta"] = True
+    assert parse_experiment_config(json.dumps(cfg).encode()).document["data"]["ifs_oper_12z_bounded_delta"]
+    del cfg["data"]["ifs_oper_12z_snapshot"]
+    with pytest.raises(ValueError, match="Bounded operational 12Z"):
+        parse_experiment_config(json.dumps(cfg).encode())

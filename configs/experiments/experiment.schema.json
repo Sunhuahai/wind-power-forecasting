@@ -3,472 +3,1713 @@
   "title": "Windpower fleet experiment",
   "type": "object",
   "additionalProperties": false,
-  "required": ["experiment_id", "task", "data", "retrain_mode", "features", "model", "evaluation"],
+  "required": [
+    "experiment_id",
+    "task",
+    "data",
+    "retrain_mode",
+    "features",
+    "model",
+    "evaluation"
+  ],
   "properties": {
-    "$schema": {"type": "string"},
-    "experiment_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
-    "task": {"enum": ["ultra_short", "day_ahead", "medium_term"]},
+    "$schema": {
+      "type": "string"
+    },
+    "experiment_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "task": {
+      "enum": [
+        "ultra_short",
+        "day_ahead",
+        "medium_term"
+      ]
+    },
     "data": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["turbines", "scada", "windows"],
+      "required": [
+        "turbines",
+        "scada",
+        "windows"
+      ],
       "properties": {
-        "turbines": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"}},
+        "turbines": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          }
+        },
         "scada": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["source", "archive_sha256", "partition"],
+          "required": [
+            "source",
+            "archive_sha256",
+            "partition"
+          ],
           "properties": {
-            "source": {"const": "postgres_fleet_scada_10m"},
-            "archive_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-            "partition": {"type": ["string", "null"], "minLength": 1}
+            "source": {
+              "const": "postgres_fleet_scada_10m"
+            },
+            "archive_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "partition": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            }
           }
         },
         "gfs": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["source", "snapshot", "variables", "allow_missing"],
-          "if": {"properties": {"source": {"const": "postgres_gfs_rolling"}}},
-          "then": {"not": {"required": ["cycle_utc"]}},
-          "else": {"required": ["cycle_utc"]},
+          "required": [
+            "source",
+            "snapshot",
+            "variables",
+            "allow_missing"
+          ],
+          "if": {
+            "properties": {
+              "source": {
+                "const": "postgres_gfs_rolling"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "cycle_utc"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "cycle_utc"
+            ]
+          },
           "properties": {
-            "source": {"enum": ["postgres_gfs_d1", "postgres_gfs_7d", "postgres_gfs_rolling"]},
-            "snapshot": {"type": "string", "minLength": 1},
-            "cycle_utc": {"enum": [12, 18]},
-            "dual_cycle": {"type": "boolean"},
-            "spatial_context_leads": {"type": "array", "minItems": 1, "uniqueItems": true,
-                                      "items": {"type": "integer", "minimum": 1, "maximum": 7}},
-            "rolling_spatial": {"type": "boolean", "default": false},
-            "laf_context_leads": {"type": "array", "minItems": 1, "uniqueItems": true,
-                                      "items": {"type": "integer", "minimum": 1, "maximum": 7}},
-            "density_context_leads": {"type": "array", "minItems": 1, "uniqueItems": true,
-                                      "items": {"type": "integer", "minimum": 1, "maximum": 7}},
-            "variables": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
-            "allow_missing": {"type": "boolean"}
+            "source": {
+              "enum": [
+                "postgres_gfs_d1",
+                "postgres_gfs_7d",
+                "postgres_gfs_rolling"
+              ]
+            },
+            "snapshot": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cycle_utc": {
+              "enum": [
+                12,
+                18
+              ]
+            },
+            "dual_cycle": {
+              "type": "boolean"
+            },
+            "spatial_context_leads": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              }
+            },
+            "rolling_spatial": {
+              "type": "boolean",
+              "default": false
+            },
+            "laf_context_leads": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              }
+            },
+            "density_context_leads": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              }
+            },
+            "variables": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allow_missing": {
+              "type": "boolean"
+            }
           }
         },
-        "aifs_single_12z_snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-        "ifs_oper_12z_snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-        "ifs_ens_rolling_snapshot": {"type": "string", "minLength": 1},
-        "gefs_ens_rolling_snapshot": {"type": "string", "minLength": 1},
-        "ifs_ens_rolling_spatial": {"type": "boolean", "default": false},
+        "aifs_single_12z_snapshot": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ifs_oper_12z_snapshot": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ifs_ens_rolling_snapshot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gefs_ens_rolling_snapshot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ifs_ens_rolling_spatial": {
+          "type": "boolean",
+          "default": false
+        },
         "ifs_ens": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["snapshot", "context_leads"],
+          "required": [
+            "snapshot",
+            "context_leads"
+          ],
           "properties": {
-            "snapshot": {"type": "string", "minLength": 1},
-            "spatial_context": {"type": "boolean", "default": false},
+            "snapshot": {
+              "type": "string",
+              "minLength": 1
+            },
+            "spatial_context": {
+              "type": "boolean",
+              "default": false
+            },
             "site_wind_model": {
-              "type": "object", "additionalProperties": false,
-              "required": ["type", "folds", "params"],
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "folds",
+                "params"
+              ],
               "properties": {
-                "type": {"enum": ["lightgbm", "graph", "flow"]},
-                "folds": {"type": "integer", "minimum": 1},
-                "step_days": {"type": "integer", "minimum": 1},
+                "type": {
+                  "enum": [
+                    "lightgbm",
+                    "graph",
+                    "flow"
+                  ]
+                },
+                "folds": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "step_days": {
+                  "type": "integer",
+                  "minimum": 1
+                },
                 "params": {
-                  "type": "object", "additionalProperties": false,
-                  "required": ["learning_rate", "random_state"],
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "learning_rate",
+                    "random_state"
+                  ],
                   "properties": {
-                    "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-                    "random_state": {"type": "integer", "minimum": 0},
-                    "n_estimators": {"type": "integer", "minimum": 1},
-                    "num_leaves": {"type": "integer", "minimum": 2},
-                    "min_child_samples": {"type": "integer", "minimum": 1},
-                    "n_jobs": {"const": 1}, "verbosity": {"type": "integer"},
-                    "hidden_size": {"type": "integer", "minimum": 1},
-                    "epochs": {"type": "integer", "minimum": 1},
-                    "batch_days": {"type": "integer", "minimum": 1},
-                    "device": {"enum": ["cpu", "cuda"]},
-                    "bins": {"type": "integer", "minimum": 1},
-                    "ablation": {"const": "centre_only"},
-                    "low_power_risk": {"const": true},
-                    "per_turbine_deviation": {"type": "boolean", "default": false},
-                    "deviation_only": {"type": "boolean", "default": false},
-                    "deviation_model": {"enum": ["lightgbm", "ridge"], "default": "lightgbm"},
-                    "deviation_ridge_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 1.0},
-                    "deviation_seeds": {"type": "array", "minItems": 1, "uniqueItems": true,
-                                        "items": {"type": "integer", "minimum": 0}},
-                    "deviation_direction": {"type": "boolean", "default": false},
-                    "deviation_trend": {"type": "boolean", "default": false},
-                    "deviation_analogue": {"type": "boolean", "default": false},
+                    "learning_rate": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "random_state": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "n_estimators": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "num_leaves": {
+                      "type": "integer",
+                      "minimum": 2
+                    },
+                    "min_child_samples": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "n_jobs": {
+                      "const": 1
+                    },
+                    "verbosity": {
+                      "type": "integer"
+                    },
+                    "hidden_size": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "epochs": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "batch_days": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "device": {
+                      "enum": [
+                        "cpu",
+                        "cuda"
+                      ]
+                    },
+                    "bins": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "ablation": {
+                      "const": "centre_only"
+                    },
+                    "low_power_risk": {
+                      "const": true
+                    },
+                    "per_turbine_deviation": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "deviation_only": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "deviation_model": {
+                      "enum": [
+                        "lightgbm",
+                        "ridge"
+                      ],
+                      "default": "lightgbm"
+                    },
+                    "deviation_ridge_alpha": {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "default": 1.0
+                    },
+                    "deviation_seeds": {
+                      "type": "array",
+                      "minItems": 1,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "deviation_direction": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "deviation_trend": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "deviation_analogue": {
+                      "type": "boolean",
+                      "default": false
+                    },
                     "deviation_low_wind": {
-                      "type": "object", "additionalProperties": false,
-                      "required": ["threshold_ms", "scale"],
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "threshold_ms",
+                        "scale"
+                      ],
                       "properties": {
-                        "threshold_ms": {"type": "number", "minimum": 0},
-                        "scale": {"type": "number", "minimum": 0, "maximum": 1}}},
-                    "flow_channels": {"type": "boolean", "default": false},
-                    "flow": {"type": "object", "additionalProperties": false, "properties": {
-                      "hidden_size": {"type": "integer", "minimum": 1},
-                      "epochs": {"type": "integer", "minimum": 1},
-                      "batch_days": {"type": "integer", "minimum": 1},
-                      "device": {"enum": ["cpu", "cuda"]},
-                      "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-                      "bins": {"type": "integer", "minimum": 1}}},
-                    "deviation_lgbm": {"type": "object", "additionalProperties": false, "properties": {
-                      "n_estimators": {"type": "integer", "minimum": 1},
-                      "num_leaves": {"type": "integer", "minimum": 2},
-                      "min_child_samples": {"type": "integer", "minimum": 1},
-                      "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-                      "random_state": {"type": "integer", "minimum": 0},
-                      "n_jobs": {"const": 1}, "verbosity": {"type": "integer"}}}
+                        "threshold_ms": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "scale": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      }
+                    },
+                    "flow_channels": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "flow": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "hidden_size": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "epochs": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "batch_days": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "device": {
+                          "enum": [
+                            "cpu",
+                            "cuda"
+                          ]
+                        },
+                        "learning_rate": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "bins": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      }
+                    },
+                    "deviation_lgbm": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "n_estimators": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "num_leaves": {
+                          "type": "integer",
+                          "minimum": 2
+                        },
+                        "min_child_samples": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "learning_rate": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "random_state": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "n_jobs": {
+                          "const": 1
+                        },
+                        "verbosity": {
+                          "type": "integer"
+                        }
+                      }
+                    }
                   }
                 }
               },
-              "if": {"properties": {"type": {"enum": ["graph", "flow"]}}},
-              "then": {"properties": {"params": {
-                "required": ["hidden_size", "epochs", "batch_days", "device"],
-                "propertyNames": {"enum": ["hidden_size", "epochs", "batch_days", "device", "learning_rate", "random_state", "ablation", "low_power_risk", "bins", "per_turbine_deviation", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "deviation_direction", "deviation_trend", "deviation_analogue", "deviation_low_wind", "deviation_lgbm"]}
-              }}},
-              "else": {"properties": {"params": {
-                "required": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity"],
-                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state", "per_turbine_deviation", "deviation_only", "low_power_risk", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "deviation_direction", "deviation_trend", "deviation_analogue", "deviation_low_wind", "flow_channels", "flow"]}
-              }}}
+              "if": {
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "graph",
+                      "flow"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "params": {
+                    "required": [
+                      "hidden_size",
+                      "epochs",
+                      "batch_days",
+                      "device"
+                    ],
+                    "propertyNames": {
+                      "enum": [
+                        "hidden_size",
+                        "epochs",
+                        "batch_days",
+                        "device",
+                        "learning_rate",
+                        "random_state",
+                        "ablation",
+                        "low_power_risk",
+                        "bins",
+                        "per_turbine_deviation",
+                        "deviation_model",
+                        "deviation_ridge_alpha",
+                        "deviation_seeds",
+                        "deviation_direction",
+                        "deviation_trend",
+                        "deviation_analogue",
+                        "deviation_low_wind",
+                        "deviation_lgbm"
+                      ]
+                    }
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "params": {
+                    "required": [
+                      "n_estimators",
+                      "num_leaves",
+                      "min_child_samples",
+                      "n_jobs",
+                      "verbosity"
+                    ],
+                    "propertyNames": {
+                      "enum": [
+                        "n_estimators",
+                        "num_leaves",
+                        "min_child_samples",
+                        "n_jobs",
+                        "verbosity",
+                        "learning_rate",
+                        "random_state",
+                        "per_turbine_deviation",
+                        "deviation_only",
+                        "low_power_risk",
+                        "deviation_model",
+                        "deviation_ridge_alpha",
+                        "deviation_seeds",
+                        "deviation_direction",
+                        "deviation_trend",
+                        "deviation_analogue",
+                        "deviation_low_wind",
+                        "flow_channels",
+                        "flow"
+                      ]
+                    }
+                  }
+                }
+              }
             },
-            "local_wind_blend": {"oneOf": [
-              {"enum": ["equal", "power_ramp"]},
-              {"type": "object", "additionalProperties": false,
-               "required": ["night_share", "day_share"],
-               "properties": {
-                 "night_share": {"type": "number", "minimum": 0, "maximum": 1},
-                 "day_share": {"type": "number", "minimum": 0, "maximum": 1}}}
-            ]},
-            "reference_drop_operational": {"type": "boolean", "default": false},
-            "local_wind_correction": {"type": "boolean", "default": false},
-            "cross_source_physics": {"type": "boolean", "default": false},
-            "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,
-                              "items": {"enum": [1, 4]}}
+            "local_wind_blend": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "equal",
+                    "power_ramp",
+                    "oof"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "night_share",
+                    "day_share"
+                  ],
+                  "properties": {
+                    "night_share": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "day_share": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "reference_drop_operational": {
+              "type": "boolean",
+              "default": false
+            },
+            "local_wind_correction": {
+              "type": "boolean",
+              "default": false
+            },
+            "cross_source_physics": {
+              "type": "boolean",
+              "default": false
+            },
+            "context_leads": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "enum": [
+                  1,
+                  4
+                ]
+              }
+            }
           }
         },
         "gefs_ens": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["snapshot", "context_leads"],
+          "required": [
+            "snapshot",
+            "context_leads"
+          ],
           "properties": {
-            "snapshot": {"type": "string", "minLength": 1},
-            "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,
-                              "items": {"enum": [1, 4]}}
+            "snapshot": {
+              "type": "string",
+              "minLength": 1
+            },
+            "context_leads": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "enum": [
+                  1,
+                  4
+                ]
+              }
+            }
           }
         },
         "windows": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["train_start", "train_end_exclusive", "validation_start", "validation_end_exclusive", "test_start", "test_end_exclusive", "gap_days"],
+          "required": [
+            "train_start",
+            "train_end_exclusive",
+            "validation_start",
+            "validation_end_exclusive",
+            "test_start",
+            "test_end_exclusive",
+            "gap_days"
+          ],
           "properties": {
-            "train_start": {"$ref": "#/$defs/date"},
-            "train_end_exclusive": {"$ref": "#/$defs/date"},
-            "validation_start": {"$ref": "#/$defs/date"},
-            "validation_end_exclusive": {"$ref": "#/$defs/date"},
-            "test_start": {"$ref": "#/$defs/date"},
-            "test_end_exclusive": {"$ref": "#/$defs/date"},
-            "gap_days": {"type": "integer", "minimum": 0}
+            "train_start": {
+              "$ref": "#/$defs/date"
+            },
+            "train_end_exclusive": {
+              "$ref": "#/$defs/date"
+            },
+            "validation_start": {
+              "$ref": "#/$defs/date"
+            },
+            "validation_end_exclusive": {
+              "$ref": "#/$defs/date"
+            },
+            "test_start": {
+              "$ref": "#/$defs/date"
+            },
+            "test_end_exclusive": {
+              "$ref": "#/$defs/date"
+            },
+            "gap_days": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
+        },
+        "ifs_oper_12z_bounded_delta": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
     "product": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["lags", "training_issue_stride"],
+      "required": [
+        "lags",
+        "training_issue_stride"
+      ],
       "properties": {
-        "lags": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
-        "training_issue_stride": {"type": "integer", "minimum": 1},
-        "persistence_through_minutes": {"type": "integer", "minimum": 10, "maximum": 230, "multipleOf": 10},
+        "lags": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "training_issue_stride": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "persistence_through_minutes": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 230,
+          "multipleOf": 10
+        },
         "equal_weight_sources": {
-          "type": "array", "minItems": 2, "uniqueItems": true,
-          "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"}
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          }
         },
         "online_residual_ema": {
-          "type": "object", "additionalProperties": false,
-          "required": ["source_run", "half_life_hours", "damping", "calibration_sha256"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_run",
+            "half_life_hours",
+            "damping",
+            "calibration_sha256"
+          ],
           "properties": {
-            "source_run": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
-            "half_life_hours": {"type": "number", "exclusiveMinimum": 0},
-            "damping": {"type": "number", "minimum": 0, "maximum": 0.5},
-            "calibration_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+            "source_run": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+            },
+            "half_life_hours": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "damping": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.5
+            },
+            "calibration_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
           }
         },
         "lead_blend": {
-          "type": "object", "additionalProperties": false,
-          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_alpha", "weight_source"]}],
+          "type": "object",
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "block_days",
+                "folds"
+              ]
+            },
+            {
+              "required": [
+                "frozen_alpha",
+                "weight_source"
+              ]
+            }
+          ],
           "properties": {
-            "block_days": {"type": "integer", "minimum": 1},
-            "folds": {"type": "integer", "minimum": 2},
-            "frozen_alpha": {"type": "array", "minItems": 24, "maxItems": 24,
-                             "items": {"type": "number", "minimum": 0, "maximum": 1}},
-            "weight_source": {"type": "string", "minLength": 1}
+            "block_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "folds": {
+              "type": "integer",
+              "minimum": 2
+            },
+            "frozen_alpha": {
+              "type": "array",
+              "minItems": 24,
+              "maxItems": 24,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "weight_source": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       }
     },
-    "retrain_mode": {"enum": ["static", "rolling", "expanding"]},
+    "retrain_mode": {
+      "enum": [
+        "static",
+        "rolling",
+        "expanding"
+      ]
+    },
     "retrain_schedule": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["step_days"],
+      "required": [
+        "step_days"
+      ],
       "properties": {
-        "step_days": {"type": "integer", "minimum": 1},
-        "lookback_days": {"type": "integer", "minimum": 1}
+        "step_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lookback_days": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "features": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["groups", "missing_policy"],
+      "required": [
+        "groups",
+        "missing_policy"
+      ],
       "properties": {
         "groups": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["wind_speed", "wind_direction_components", "power_lag_48h", "time_of_day"],
+          "required": [
+            "wind_speed",
+            "wind_direction_components",
+            "power_lag_48h",
+            "time_of_day"
+          ],
           "properties": {
-            "wind_speed": {"type": "boolean"},
-            "wind_direction_components": {"type": "boolean"},
-            "power_lag_48h": {"type": "boolean"},
-            "time_of_day": {"type": "boolean"},
-            "extra_weather": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
-            "daily_weather_context": {"type": "boolean"},
-            "boundary_layer_shear_gust": {"type": "boolean", "default": false},
-            "scada_lowdim_state": {"type": "boolean"},
+            "wind_speed": {
+              "type": "boolean"
+            },
+            "wind_direction_components": {
+              "type": "boolean"
+            },
+            "power_lag_48h": {
+              "type": "boolean"
+            },
+            "time_of_day": {
+              "type": "boolean"
+            },
+            "extra_weather": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            },
+            "daily_weather_context": {
+              "type": "boolean"
+            },
+            "boundary_layer_shear_gust": {
+              "type": "boolean",
+              "default": false
+            },
+            "scada_lowdim_state": {
+              "type": "boolean"
+            },
             "history_window": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["days", "last_at"],
+              "required": [
+                "days",
+                "last_at"
+              ],
               "properties": {
-                "days": {"type": "integer", "minimum": 1},
-                "last_at": {"type": "string", "pattern": "^(0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]$"}
+                "days": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "last_at": {
+                  "type": "string",
+                  "pattern": "^(0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]$"
+                }
               }
             }
           }
         },
-        "missing_policy": {"enum": ["drop_any_nan", "allow_feature_nan"]}
+        "missing_policy": {
+          "enum": [
+            "drop_any_nan",
+            "allow_feature_nan"
+          ]
+        }
       }
     },
     "model": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "scope", "params", "weight_mode"],
+      "required": [
+        "type",
+        "scope",
+        "params",
+        "weight_mode"
+      ],
       "properties": {
-        "type": {"enum": ["lightgbm", "weighted_curve", "physics_curve", "catboost", "hist_gradient_boosting", "day_torch", "day_ridge", "day_transformer", "rolling_transformer", "rolling_joint_gx", "rolling_tree", "persistence"]},
-        "scope": {"enum": ["per_turbine", "pooled", "pooled_normalized", "joint_fleet"]},
-        "fleet_head": {"enum": ["direct", "reconcile"]},
-        "cycle_evolution": {"type": "boolean"},
+        "type": {
+          "enum": [
+            "lightgbm",
+            "weighted_curve",
+            "physics_curve",
+            "catboost",
+            "hist_gradient_boosting",
+            "day_torch",
+            "day_ridge",
+            "day_transformer",
+            "rolling_transformer",
+            "rolling_joint_gx",
+            "rolling_tree",
+            "persistence"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "per_turbine",
+            "pooled",
+            "pooled_normalized",
+            "joint_fleet"
+          ]
+        },
+        "fleet_head": {
+          "enum": [
+            "direct",
+            "reconcile"
+          ]
+        },
+        "cycle_evolution": {
+          "type": "boolean"
+        },
         "ensemble": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["members"],
-          "oneOf": [{"required": ["block_days", "folds"]}, {"required": ["frozen_weights", "weight_source"]},
-                    {"required": ["frozen_weights_by_lead", "weight_source"]}],
+          "required": [
+            "members"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "block_days",
+                "folds"
+              ]
+            },
+            {
+              "required": [
+                "frozen_weights",
+                "weight_source"
+              ]
+            },
+            {
+              "required": [
+                "frozen_weights_by_lead",
+                "weight_source"
+              ]
+            }
+          ],
           "properties": {
-            "block_days": {"type": "integer", "minimum": 1},
-            "folds": {"type": "integer", "minimum": 2},
-            "frozen_weights": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+            "block_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "folds": {
+              "type": "integer",
+              "minimum": 2
+            },
+            "frozen_weights": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
             "frozen_weights_by_lead": {
               "type": "object",
-              "required": ["1", "2", "3", "4", "5", "6", "7"],
-              "propertyNames": {"pattern": "^[1-7]$"},
-              "additionalProperties": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}
+              "required": [
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "7"
+              ],
+              "propertyNames": {
+                "pattern": "^[1-7]$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              }
             },
-            "weight_source": {"type": "string", "minLength": 1},
-            "members": {"type": "array", "minItems": 1, "items": {"$ref": "#/properties/model"}}
+            "weight_source": {
+              "type": "string",
+              "minLength": 1
+            },
+            "members": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/properties/model"
+              }
+            }
           }
         },
         "reconcile": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["block_days", "folds", "ridge_alpha"],
+          "required": [
+            "block_days",
+            "folds",
+            "ridge_alpha"
+          ],
           "properties": {
-            "block_days": {"type": "integer", "minimum": 1},
-            "folds": {"type": "integer", "minimum": 2},
-            "ridge_alpha": {"type": "number", "exclusiveMinimum": 0}
+            "block_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "folds": {
+              "type": "integer",
+              "minimum": 2
+            },
+            "ridge_alpha": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
           }
         },
-        "params": {"type": "object"},
-        "weight_mode": {"enum": ["guangxi_inverse_denominator_squared", "uniform"]},
+        "params": {
+          "type": "object"
+        },
+        "weight_mode": {
+          "enum": [
+            "guangxi_inverse_denominator_squared",
+            "uniform"
+          ]
+        },
         "early_stopping": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["rounds", "inner_validation_days"],
+          "required": [
+            "rounds",
+            "inner_validation_days"
+          ],
           "properties": {
-            "rounds": {"type": "integer", "minimum": 1},
-            "inner_validation_days": {"type": "integer", "minimum": 1}
+            "rounds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "inner_validation_days": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         },
         "prediction_bounds_kw": {
           "type": "object",
           "additionalProperties": false,
           "minProperties": 1,
-          "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
+          "properties": {
+            "min": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            }
+          }
         },
-        "clip_to_training_capacity": {"type": "boolean"},
+        "clip_to_training_capacity": {
+          "type": "boolean"
+        },
         "weight_search": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["exponents", "floors", "objectives", "regularization"],
+          "required": [
+            "exponents",
+            "floors",
+            "objectives",
+            "regularization"
+          ],
           "properties": {
-            "exponents": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "minimum": 0}},
-            "floors": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}},
-            "objectives": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["regression", "huber"]}},
-            "regularization": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "number", "minimum": 0}}
+            "exponents": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "floors": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              }
+            },
+            "objectives": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "regression",
+                  "huber"
+                ]
+              }
+            },
+            "regularization": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
           }
         },
         "training_cleaning": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["minimum_wind_ms", "maximum_power_fraction", "weight_factor"],
+          "required": [
+            "minimum_wind_ms",
+            "maximum_power_fraction",
+            "weight_factor"
+          ],
           "properties": {
-            "minimum_wind_ms": {"type": "number", "minimum": 0},
-            "maximum_power_fraction": {"type": "number", "minimum": 0, "maximum": 1},
-            "weight_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-            "mode": {"enum": ["suspect_operation", "availability_curve"], "default": "suspect_operation"},
-            "quantile": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.85},
-            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2},
-            "decay_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 6.0},
-            "minimum_weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2}
+            "minimum_wind_ms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "maximum_power_fraction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "weight_factor": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "mode": {
+              "enum": [
+                "suspect_operation",
+                "availability_curve"
+              ],
+              "default": "suspect_operation"
+            },
+            "quantile": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "default": 0.85
+            },
+            "threshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.2
+            },
+            "decay_alpha": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 6.0
+            },
+            "minimum_weight": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.2
+            }
           }
+        },
+        "drop_operational_12z": {
+          "type": "boolean",
+          "default": false
         }
       },
       "allOf": [
-        {"if": {"properties": {"type": {"const": "day_transformer"}}},
-         "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/transformerParams"}}}},
-        {"if": {"properties": {"type": {"const": "rolling_transformer"}}},
-         "then": {"properties": {"scope": {"const": "per_turbine"}, "params": {"$ref": "#/$defs/rollingTransformerParams"}}}},
-        {"if": {"properties": {"type": {"const": "rolling_tree"}}},
-         "then": {"properties": {"scope": {"const": "pooled_normalized"}, "params": {
-           "type": "object", "additionalProperties": false,
-           "required": ["backend", "iterations", "learning_rate", "random_state", "fleet_stats", "nacelle_gfs_assimilation"],
-           "properties": {
-             "backend": {"enum": ["lightgbm", "catboost"]}, "iterations": {"type": "integer", "minimum": 1},
-             "learning_rate": {"type": "number", "exclusiveMinimum": 0}, "random_state": {"type": "integer", "minimum": 0},
-             "fleet_stats": {"type": "boolean"}, "nacelle_gfs_assimilation": {"const": true}
-           }
-         }}}},
-        {"if": {"properties": {"type": {"const": "rolling_joint_gx"}}},
-         "then": {"properties": {"scope": {"const": "joint_fleet"}, "params": {"$ref": "#/$defs/jointRollingParams"}}}}
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "day_transformer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scope": {
+                "const": "joint_fleet"
+              },
+              "params": {
+                "$ref": "#/$defs/transformerParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "rolling_transformer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scope": {
+                "const": "per_turbine"
+              },
+              "params": {
+                "$ref": "#/$defs/rollingTransformerParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "rolling_tree"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scope": {
+                "const": "pooled_normalized"
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "backend",
+                  "iterations",
+                  "learning_rate",
+                  "random_state",
+                  "fleet_stats",
+                  "nacelle_gfs_assimilation"
+                ],
+                "properties": {
+                  "backend": {
+                    "enum": [
+                      "lightgbm",
+                      "catboost"
+                    ]
+                  },
+                  "iterations": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "learning_rate": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "random_state": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "fleet_stats": {
+                    "type": "boolean"
+                  },
+                  "nacelle_gfs_assimilation": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "rolling_joint_gx"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scope": {
+                "const": "joint_fleet"
+              },
+              "params": {
+                "$ref": "#/$defs/jointRollingParams"
+              }
+            }
+          }
+        }
       ]
     },
     "evaluation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["primary_metric", "require_complete_days", "compare_15m", "bootstrap"],
+      "required": [
+        "primary_metric",
+        "require_complete_days",
+        "compare_15m",
+        "bootstrap"
+      ],
       "properties": {
-        "primary_metric": {"enum": ["gx_day_ahead_proxy_accuracy", "gx_ultra_short_proxy_accuracy", "gx_medium_term_proxy_accuracy", "MAE", "RMSE", "Bias"]},
-        "require_complete_days": {"const": true},
-        "compare_15m": {"type": "boolean"},
-        "replay_from": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"},
-        "assume_10m_interval_start": {"type": "boolean"},
+        "primary_metric": {
+          "enum": [
+            "gx_day_ahead_proxy_accuracy",
+            "gx_ultra_short_proxy_accuracy",
+            "gx_medium_term_proxy_accuracy",
+            "MAE",
+            "RMSE",
+            "Bias"
+          ]
+        },
+        "require_complete_days": {
+          "const": true
+        },
+        "compare_15m": {
+          "type": "boolean"
+        },
+        "replay_from": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        },
+        "assume_10m_interval_start": {
+          "type": "boolean"
+        },
         "bootstrap": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["calendar_block_days", "replicates", "seed"],
+          "required": [
+            "calendar_block_days",
+            "replicates",
+            "seed"
+          ],
           "properties": {
-            "calendar_block_days": {"const": 7},
-            "replicates": {"type": "integer", "minimum": 1},
-            "seed": {"type": "integer", "minimum": 0}
+            "calendar_block_days": {
+              "const": 7
+            },
+            "replicates": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         }
       },
-      "if": {"properties": {"compare_15m": {"const": true}}},
-      "then": {"required": ["assume_10m_interval_start"], "properties": {"assume_10m_interval_start": {"const": true}}}
+      "if": {
+        "properties": {
+          "compare_15m": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "assume_10m_interval_start"
+        ],
+        "properties": {
+          "assume_10m_interval_start": {
+            "const": true
+          }
+        }
+      }
     }
   },
   "allOf": [
     {
-      "if": {"properties": {"retrain_mode": {"enum": ["rolling", "expanding"]}}},
-      "then": {"required": ["retrain_schedule"]},
-      "else": {"not": {"required": ["retrain_schedule"]}}
+      "if": {
+        "properties": {
+          "retrain_mode": {
+            "enum": [
+              "rolling",
+              "expanding"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "retrain_schedule"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "retrain_schedule"
+          ]
+        }
+      }
     },
     {
-      "if": {"properties": {"retrain_mode": {"const": "rolling"}}},
-      "then": {"properties": {"retrain_schedule": {"required": ["lookback_days"]}}}
+      "if": {
+        "properties": {
+          "retrain_mode": {
+            "const": "rolling"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "retrain_schedule": {
+            "required": [
+              "lookback_days"
+            ]
+          }
+        }
+      }
     }
   ],
   "$defs": {
     "jointRollingParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["hidden_size", "epochs", "batch_days", "learning_rate", "random_state", "device"],
+      "required": [
+        "hidden_size",
+        "epochs",
+        "batch_days",
+        "learning_rate",
+        "random_state",
+        "device"
+      ],
       "properties": {
-        "hidden_size": {"type": "integer", "minimum": 1},
-        "epochs": {"type": "integer", "minimum": 1},
-        "batch_days": {"type": "integer", "minimum": 1},
-        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "individual_l1_weight": {"type": "number", "minimum": 0, "default": 0.15},
-        "fleet_l1_weight": {"type": "number", "minimum": 0, "default": 0.0},
-        "wind_aux_weight": {"type": "number", "minimum": 0, "default": 0.0},
-        "physics_power_synthesis": {"type": "boolean", "default": false},
-        "nacelle_gfs_assimilation": {"type": "boolean", "default": false},
-        "scada_pitch_rotor": {"type": "boolean", "default": false},
-        "weather_temporal_conv": {"type": "boolean", "default": false},
-        "fleet_attention": {"type": "boolean", "default": false},
-        "advection_graph_attn": {"type": "boolean", "default": false},
-        "bounded_residual_head": {"type": "boolean", "default": false},
-        "trend_channels": {"type": "boolean", "default": false},
-        "ifs_quantiles": {"type": "boolean", "default": false},
-        "dropout": {"type": "number", "minimum": 0, "exclusiveMaximum": 1, "default": 0.0},
-        "gefs_rolling": {"type": "boolean", "default": false},
-        "cosine_lr": {"type": "boolean", "default": false},
-        "seeds": {"type": "array", "minItems": 1, "uniqueItems": true,
-                  "items": {"type": "integer", "minimum": 0}},
-        "curtailment_gating_enabled": {"type": "boolean", "default": false},
-        "curtailment_quantile": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.85},
-        "curtailment_deficit_threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.20},
-        "curtailment_decay_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 6.0},
-        "curtailment_min_weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.20},
-        "random_state": {"type": "integer", "minimum": 0},
-        "device": {"enum": ["auto", "cpu", "cuda"]}
+        "hidden_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "epochs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "individual_l1_weight": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.15
+        },
+        "fleet_l1_weight": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "wind_aux_weight": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "physics_power_synthesis": {
+          "type": "boolean",
+          "default": false
+        },
+        "nacelle_gfs_assimilation": {
+          "type": "boolean",
+          "default": false
+        },
+        "scada_pitch_rotor": {
+          "type": "boolean",
+          "default": false
+        },
+        "weather_temporal_conv": {
+          "type": "boolean",
+          "default": false
+        },
+        "fleet_attention": {
+          "type": "boolean",
+          "default": false
+        },
+        "advection_graph_attn": {
+          "type": "boolean",
+          "default": false
+        },
+        "bounded_residual_head": {
+          "type": "boolean",
+          "default": false
+        },
+        "trend_channels": {
+          "type": "boolean",
+          "default": false
+        },
+        "ifs_quantiles": {
+          "type": "boolean",
+          "default": false
+        },
+        "dropout": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1,
+          "default": 0.0
+        },
+        "gefs_rolling": {
+          "type": "boolean",
+          "default": false
+        },
+        "cosine_lr": {
+          "type": "boolean",
+          "default": false
+        },
+        "seeds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "curtailment_gating_enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "curtailment_quantile": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.85
+        },
+        "curtailment_deficit_threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.2
+        },
+        "curtailment_decay_alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 6.0
+        },
+        "curtailment_min_weight": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.2
+        },
+        "random_state": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu",
+            "cuda"
+          ]
+        }
       }
     },
     "rollingTransformerParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["d_model", "nhead", "num_layers", "dim_feedforward", "dropout", "device",
-                   "epochs", "batch_size", "learning_rate", "random_state"],
+      "required": [
+        "d_model",
+        "nhead",
+        "num_layers",
+        "dim_feedforward",
+        "dropout",
+        "device",
+        "epochs",
+        "batch_size",
+        "learning_rate",
+        "random_state"
+      ],
       "properties": {
-        "d_model": {"type": "integer", "minimum": 1},
-        "nhead": {"type": "integer", "minimum": 1},
-        "num_layers": {"type": "integer", "minimum": 1},
-        "dim_feedforward": {"type": "integer", "minimum": 1},
-        "dropout": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-        "device": {"enum": ["auto", "cpu", "cuda"]},
-        "epochs": {"type": "integer", "minimum": 1},
-        "batch_size": {"type": "integer", "minimum": 1},
-        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "random_state": {"type": "integer", "minimum": 0}
+        "d_model": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nhead": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "num_layers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dim_feedforward": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dropout": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu",
+            "cuda"
+          ]
+        },
+        "epochs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "random_state": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "transformerParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["d_model", "nhead", "num_layers", "dim_feedforward", "dropout", "device",
-                   "epochs", "batch_size", "patience", "seeds", "inner_fraction", "learning_rate", "weight_decay",
-                   "max_grad_norm", "beta", "gamma", "smooth_beta"],
-      "dependentRequired": {"pass_weight": ["pass_slope"], "pass_slope": ["pass_weight"]},
+      "required": [
+        "d_model",
+        "nhead",
+        "num_layers",
+        "dim_feedforward",
+        "dropout",
+        "device",
+        "epochs",
+        "batch_size",
+        "patience",
+        "seeds",
+        "inner_fraction",
+        "learning_rate",
+        "weight_decay",
+        "max_grad_norm",
+        "beta",
+        "gamma",
+        "smooth_beta"
+      ],
+      "dependentRequired": {
+        "pass_weight": [
+          "pass_slope"
+        ],
+        "pass_slope": [
+          "pass_weight"
+        ]
+      },
       "properties": {
-        "d_model": {"type": "integer", "minimum": 1},
-        "nhead": {"type": "integer", "minimum": 1},
-        "num_layers": {"type": "integer", "minimum": 1},
-        "dim_feedforward": {"type": "integer", "minimum": 1},
-        "dropout": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-        "device": {"enum": ["auto", "cpu", "cuda"]},
-        "epochs": {"type": "integer", "minimum": 1},
-        "batch_size": {"type": "integer", "minimum": 1},
-        "patience": {"type": "integer", "minimum": 1},
-        "seeds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
-        "inner_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
-        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "weight_decay": {"type": "number", "minimum": 0},
-        "max_grad_norm": {"type": "number", "exclusiveMinimum": 0},
-        "beta": {"type": "number", "minimum": 0},
-        "gamma": {"type": "number", "minimum": 0},
-        "smooth_beta": {"type": "number", "exclusiveMinimum": 0},
-        "memory_hours": {"type": "integer", "minimum": 48, "maximum": 72},
-        "pass_weight": {"type": "number", "exclusiveMinimum": 0},
-        "pass_slope": {"type": "number", "exclusiveMinimum": 0},
-        "quantiles": {"type": "array", "minItems": 2, "uniqueItems": true,
-                      "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}}
+        "d_model": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nhead": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "num_layers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dim_feedforward": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dropout": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu",
+            "cuda"
+          ]
+        },
+        "epochs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "patience": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seeds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "inner_fraction": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "weight_decay": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_grad_norm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "beta": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gamma": {
+          "type": "number",
+          "minimum": 0
+        },
+        "smooth_beta": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "memory_hours": {
+          "type": "integer",
+          "minimum": 48,
+          "maximum": 72
+        },
+        "pass_weight": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pass_slope": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "quantiles": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1
+          }
+        }
       }
     },
-    "date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    }
   }
 }

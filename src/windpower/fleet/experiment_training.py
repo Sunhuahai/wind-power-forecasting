@@ -6,10 +6,14 @@ from datetime import date, time, timedelta
 from math import ceil
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 
 from windpower.data.scada_grid import STEPS_PER_DAY
+from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.fleet.data import GFS_D1_EXTRA_FIELDS, GFS_WIND_VARIABLES, training_capacity_kw
-from windpower.fleet.experiment_config import ExperimentConfig
+from windpower.fleet.experiment_config import (
+    ExperimentConfig, LOCAL_WIND_OOF_BLOCK_DAYS, LOCAL_WIND_OOF_FOLDS,
+)
 from windpower.fleet.features import (
     D1_CURVE_GROUPS, STEPS_PER_HOUR, boundary_layer_shear_gust, curve_inputs, cycle_evolution, daily_power_history,
     daily_weather_context, daily_wind_modes, day_context_padding, day_transformer_history, day_transformer_weather, design,
@@ -441,7 +445,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     return DayAheadForecast(forecast.transpose(0, 2, 1).reshape(power.shape), None, fits)
 
 
-def blend_local_wind(reference, corrected, capacity_kw, mode):
+def blend_local_wind(reference, corrected, capacity_kw, mode, *, oof_share=None):
     """Back off the corrected branch at low *predicted* fleet power, not observed power."""
     if reference.shape != corrected.shape or reference.ndim != 2:
         raise ValueError("Expected matching time-by-turbine forecasts")
@@ -454,12 +458,65 @@ def blend_local_wind(reference, corrected, capacity_kw, mode):
         hours = (np.arange(len(reference)) // STEPS_PER_HOUR) % 24
         share = np.where(hours < 6, mode["night_share"], mode["day_share"]).astype(float)[:, None]
         return reference + share * (corrected - reference)
+    if mode == "oof":
+        if oof_share is None or not np.isfinite(oof_share) or not 0. <= oof_share <= 1.:
+            raise ValueError("Expected a fitted OOF blend share in [0, 1]")
+        return reference + float(oof_share) * (corrected - reference)
     if mode not in ("equal", "power_ramp") or not np.isfinite(capacity_kw) or capacity_kw <= 0:
         raise ValueError("Expected a registered blend and a positive training capacity")
     share = .5
     if mode == "power_ramp":
         share *= np.clip(reference.sum(axis=1, keepdims=True) / (.2 * capacity_kw), 0., 1.)
     return reference + share * (corrected - reference)
+
+
+def fit_local_wind_share(reference, corrected, actual, capacity_kw, period):
+    """Choose a frozen correction share on complete training OOF days by GX mean accuracy."""
+    if reference.shape != corrected.shape or reference.shape != actual.shape or reference.ndim != 2:
+        raise ValueError("Expected matching time-by-turbine forecasts and targets")
+    if not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("Expected a positive training capacity")
+    if (period.start < 0 or period.stop > len(actual) or period.start >= period.stop
+            or period.start % STEPS_PER_DAY or period.stop % STEPS_PER_DAY):
+        raise ValueError("OOF blend fitting needs complete aligned days")
+    reference_days = reference[period].sum(axis=1).reshape(-1, STEPS_PER_DAY)
+    corrected_days = corrected[period].sum(axis=1).reshape(-1, STEPS_PER_DAY)
+    actual_days = actual[period].sum(axis=1).reshape(-1, STEPS_PER_DAY)
+    complete = (np.isfinite(actual_days).all(axis=1)
+                & np.isfinite(reference_days).all(axis=1)
+                & np.isfinite(corrected_days).all(axis=1))
+    complete_days = int(complete.sum())
+    if not complete_days:
+        raise ValueError("No complete training OOF days for local wind blend share")
+    denominator = np.maximum(actual_days[complete], CAPACITY_FLOOR_FRACTION * capacity_kw)
+    reference_error = (reference_days[complete] - actual_days[complete]) / denominator
+    correction_delta = (corrected_days[complete] - reference_days[complete]) / denominator
+    quadratic = np.mean(correction_delta ** 2, axis=1)
+    linear = 2. * np.mean(reference_error * correction_delta, axis=1)
+    constant = np.mean(reference_error ** 2, axis=1)
+
+    def accuracy(share):
+        mse = quadratic * share ** 2 + linear * share + constant
+        return float(np.mean(1. - np.sqrt(np.maximum(mse, 0.))))
+
+    grid = np.linspace(.5, 1., 501)
+    mse = (quadratic[:, None] * grid[None, :] ** 2 + linear[:, None] * grid[None, :]
+           + constant[:, None])
+    scores = np.mean(1. - np.sqrt(np.maximum(mse, 0.)), axis=0)
+    best = int(np.argmax(scores))
+    low, high = grid[max(0, best - 1)], grid[min(len(grid) - 1, best + 1)]
+    refined = minimize_scalar(lambda share: -accuracy(share), bounds=(low, high), method="bounded",
+                              options={"xatol": 1e-7})
+    share = float(np.clip(refined.x, .5, 1.)) if refined.success else float(grid[best])
+    if accuracy(share) < scores[best]:
+        share = float(grid[best])
+    return share, {
+        "share": share, "share_bounds": [.5, 1.], "complete_days": complete_days,
+        "objective": "gx_day_ahead_proxy_accuracy",
+        "oof_mean_daily_accuracy": accuracy(share),
+        "reference_mean_daily_accuracy": accuracy(0.),
+        "corrected_mean_daily_accuracy": accuracy(1.),
+    }
 
 
 def fit_day_ahead(
@@ -499,13 +556,45 @@ def fit_day_ahead(
         if reference.fleet_kw is not None or result.fleet_kw is not None:
             raise ValueError("Local wind blending requires turbine-sum forecasts")
         capacity = training_capacity_kw(power[schedule[0].training].sum(axis=1))
-        blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
-        result.fits[0]["local_wind_blend"] = {
+        audit = {
             "mode": mode, "capacity_kw": capacity,
             "reference_drop_operational": reference_drop_operational,
             "reference_channels": int(reference_weather.shape[-1]),
             "reference_fits": reference.fits,
         }
+        if mode == "oof":
+            oof_schedule = training_oof_schedule(config, LOCAL_WIND_OOF_BLOCK_DAYS, LOCAL_WIND_OOF_FOLDS,
+                                                 issue_days_before=issue_days_before)
+            reference_oof = _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                          sequence_weather, spatial_weather, reference_weather,
+                                          observed_wind=observed_wind)
+            corrected_oof = _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                          sequence_weather, spatial_weather, ifs_weather,
+                                          observed_wind=observed_wind)
+            oof_period = slice(oof_schedule[0].prediction.start, oof_schedule[-1].prediction.stop)
+            oof_share, oof_fit = fit_local_wind_share(
+                reference_oof.turbines_kw, corrected_oof.turbines_kw, power, capacity, oof_period,
+            )
+            blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode,
+                                       oof_share=oof_share)
+            origin = config.windows.train_start
+
+            def iso(index):
+                return (origin + timedelta(days=index // STEPS_PER_DAY)).isoformat()
+
+            audit["oof_share"] = oof_share
+            audit["oof_fit"] = oof_fit | {
+                "block_days": LOCAL_WIND_OOF_BLOCK_DAYS, "folds": LOCAL_WIND_OOF_FOLDS,
+                "oof_start": iso(oof_period.start), "oof_end_exclusive": iso(oof_period.stop),
+                "fold_records": [{
+                    "training_stop_exclusive": iso(fold.training.stop),
+                    "prediction_start": iso(fold.prediction.start),
+                    "prediction_end_exclusive": iso(fold.prediction.stop),
+                } for fold in oof_schedule],
+            }
+        else:
+            blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
+        result.fits[0]["local_wind_blend"] = audit
         return DayAheadForecast(blended, None, result.fits)
     if settings["type"] == "day_transformer":
         if ifs_weather is not None:
@@ -613,12 +702,56 @@ def _reconcile_fleet(config, power, weather, forecast, online):
     }
 
 
+def _ifs_channel_layout(config):
+    """Return base ENS/spatial/GFS, operational 12Z, and local-wind channel counts."""
+    document = config.document
+    data = document["data"]
+    ifs = data.get("ifs_ens", {})
+    base = 6 + (6 if ifs.get("spatial_context", False) else 0)
+    if "gefs_ens" in data:
+        base += 6
+    if ifs.get("cross_source_physics", False):
+        base += 5
+    operational = 3 * sum(1 for source in ("ifs_oper_12z", "aifs_single_12z")
+                          if data.get(f"{source}_snapshot"))
+    site_model = ifs.get("site_wind_model", {})
+    params = site_model.get("params", {})
+    local = 0
+    if ifs.get("local_wind_correction", False):
+        local = (3 if site_model.get("type") == "flow" else (2 if params.get("low_power_risk") else 1)) + (
+            len(data["turbines"]) if params.get("per_turbine_deviation") or params.get("deviation_only") else 0) + (
+            3 if params.get("flow_channels") else 0)
+    return base, operational, local
+
+
+def _drop_operational_12z_channels(config, ifs_weather):
+    """Remove only the operational 12Z slice, keeping ENS/spatial and local-wind channels."""
+    if ifs_weather is None:
+        raise ValueError("Dropping operational 12Z requires aligned IFS weather channels")
+    base, operational, local = _ifs_channel_layout(config)
+    if operational <= 0:
+        raise ValueError("Dropping operational 12Z requires pinned operational 12Z input")
+    total = ifs_weather.shape[-1]
+    if total == base + operational + local:
+        return np.concatenate((ifs_weather[..., :base], ifs_weather[..., base + operational:]), axis=-1)
+    if total == base + operational:
+        return ifs_weather[..., :base]
+    if total == base:
+        return ifs_weather
+    raise ValueError("IFS weather channel layout does not match operational 12Z slicing")
+
+
 def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather,
                   ifs_weather, *, observed_wind=None):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
+    member_weather = [
+        _drop_operational_12z_channels(member, ifs_weather)
+        if member.document["model"].get("drop_operational_12z", False) else ifs_weather
+        for member in members
+    ]
     frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
               if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
     if frozen is not None:
@@ -630,12 +763,12 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
         oof_period = slice(first, stop)
         oof_estimates, metadata = [], []
-        for member in members:
+        for index, member in enumerate(members):
             folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
                                           issue_days_before=issue_days_before)
             result = fit_day_ahead(member, power, weather, folds, online=online, sequence_weather=sequence_weather,
                                    issue_days_before=issue_days_before, spatial_weather=spatial_weather,
-                                   ifs_weather=ifs_weather, observed_wind=observed_wind)
+                                   ifs_weather=member_weather[index], observed_wind=observed_wind)
             aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
             oof_estimates.append(aggregate[oof_period])
             metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
@@ -651,7 +784,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
     active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online,
                                     issue_days_before=issue_days_before, sequence_weather=sequence_weather,
-                                    spatial_weather=spatial_weather, ifs_weather=ifs_weather,
+                                    spatial_weather=spatial_weather, ifs_weather=member_weather[index],
                                     observed_wind=observed_wind)
                 for index in active}
     blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
