@@ -85,10 +85,14 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
     params = settings["params"]
     deviation_only = bool(params.get("deviation_only", False))
     deviation = bool(params.get("per_turbine_deviation", False)) or deviation_only
+    flow_channels = bool(params.get("flow_channels", False))
     if deviation and settings["type"] not in ("lightgbm", "flow"):
         raise ValueError("Per-turbine wind deviations require the LightGBM or flow site wind model")
+    if flow_channels and settings["type"] != "lightgbm":
+        raise ValueError("Flow quantile channels require the LightGBM site wind model")
     turbines = nacelle.shape[1]
-    width = (3 if settings["type"] == "flow" else (2 if risk else 1)) + (turbines if deviation else 0)
+    width = ((3 if settings["type"] == "flow" else (2 if risk else 1)) + (turbines if deviation else 0)
+             + (3 if flow_channels else 0))
     output = np.full((days, 36, width), np.nan)
     records, folds = [], []
     deviation_target = None
@@ -153,7 +157,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
     else:
         clean_params = {key: value for key, value in params.items()
                         if key not in ("per_turbine_deviation", "deviation_only", "low_power_risk",
-                                       "deviation_model", "deviation_ridge_alpha", "deviation_seeds")}
+                                       "deviation_model", "deviation_ridge_alpha", "deviation_seeds",
+                                       "flow_channels", "flow", "deviation_lgbm")}
         risk_targets = None
         if risk:
             if power is None:
@@ -164,6 +169,16 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
         residual = np.full_like(speed, np.nan)
         predicted_all = (_deviation_predictions(features, deviation_target, folds, params, clean_params)
                          if deviation else None)
+        flow_quantiles = None
+        if flow_channels:
+            flow_params = {"hidden_size": 64, "epochs": 40, "batch_days": 16, "learning_rate": 0.001,
+                           "device": "cuda", "bins": 6, **params.get("flow", {}),
+                           "random_state": params["random_state"]}
+            flow_arrays = {"features": features, "target": target, "windows": np.asarray(folds)}
+            flow_result = _run_sequence_worker(os.environ.get("WINDPOWER_TORCH_PYTHON", sys.executable),
+                                               "site_flow_network.py", flow_params, flow_arrays)
+            flow_quantiles = flow_result["quantiles"]
+            records[0]["flow_channels"] = json.loads(flow_result["runtime"].item())
         for fold_index, (left, stop, first, right) in enumerate(folds):
             if deviation_only:
                 output[first:right, :, 0] = np.maximum(0., analogue[first:right, :, 0])
@@ -181,6 +196,9 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
                     raise ValueError("Non-finite per-turbine site wind correction")
                 start = 2 if risk else 1
                 output[first:right, :, start:start + turbines] = corrected
+            if flow_quantiles is not None:
+                output[first:right, :, width - 3:] = np.maximum(
+                    0., speed[first:right][..., None] + flow_quantiles[first:right])
             if risk_targets is not None:
                 labels = risk_targets[fold_index, left:stop]
                 observed = np.isfinite(labels)

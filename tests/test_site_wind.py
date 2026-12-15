@@ -80,6 +80,28 @@ def test_site_wind_per_turbine_deviations_are_demeaned_and_causal():
     np.testing.assert_allclose(risky[8:, :, 2:].mean(axis=-1), risky[8:, :, 0], atol=1e-5)
 
 
+def test_site_wind_flow_channels_append_after_deviations(monkeypatch):
+    from windpower.fleet import site_wind
+
+    days = 10
+    weather = np.full((days, 36, 12), 4.)
+    wind = np.broadcast_to(6. + np.arange(10) * .2, (days * STEPS_PER_DAY, 10)).copy()
+    params = json.loads(CONFIG.read_bytes())["data"]["ifs_ens"]["site_wind_model"]
+    params["params"].update({"deviation_only": True, "flow_channels": True})
+
+    def fake_worker(python, script, config, arrays):
+        quantiles = np.broadcast_to(np.array([1., 2., 3.]), (days, 36, 3)).copy()
+        return {"quantiles": quantiles, "runtime": np.array('{"parameters": 1}')}
+
+    monkeypatch.setattr(site_wind, "_run_sequence_worker", fake_worker)
+    fold = FitWindow(slice(0, 7 * STEPS_PER_DAY), None, slice(8 * STEPS_PER_DAY, 10 * STEPS_PER_DAY))
+    analogue = local_ifs_wind(weather[..., :6], wind)
+    result, records = fit_site_wind(weather, analogue, wind, (fold,), params)
+    assert result.shape == (days, 36, 14)
+    assert records[0]["flow_channels"]["parameters"] == 1
+    np.testing.assert_allclose(result[8:, 6:30, -3:], np.broadcast_to([5., 6., 7.], result[8:, 6:30, -3:].shape))
+
+
 def test_site_wind_time_folds_and_required_sources():
     cfg = parse_experiment_config(CONFIG.read_bytes())
     options = cfg.document["data"]["ifs_ens"]

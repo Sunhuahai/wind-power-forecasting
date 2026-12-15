@@ -131,6 +131,9 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or ifs.get("site_wind_model", {}).get("params", {}).get("deviation_only")) \
                 and ifs.get("site_wind_model", {}).get("type") not in ("lightgbm", "flow"):
             raise ValueError("Per-turbine wind deviations require the LightGBM or flow site wind model")
+        if ifs.get("site_wind_model", {}).get("params", {}).get("flow_channels") \
+                and ifs.get("site_wind_model", {}).get("type") != "lightgbm":
+            raise ValueError("Flow quantile channels require the LightGBM site wind model")
         if "local_wind_blend" in ifs and (
             not ifs.get("local_wind_correction") or "frozen_weights" not in ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))

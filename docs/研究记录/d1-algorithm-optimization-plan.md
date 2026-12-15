@@ -968,3 +968,11 @@ IFS 12Z 业务预报不接入超短期滚动：`fleet_ecmwf_12z_tiles` 现仅有
 **结论：flow 分位通道优于 LightGBM 点订正，但未超过「相似日场均 + 逐机偏差」冠军组合，日前保持 `v17_d1_06_deviation_blend`（59.924%、91/162）。** flow 基础设施（worker、接入、测试）保留默认关闭。距 60% 均值线仍差 0.076 pp；天气分布建模本身不是当前瓶颈。
 
 实验在 RTX 4060、`.venv-torch`、单线程 BLAS/OpenMP 下完成，产物保存在本机 `runs/v20_d1_*`。全量 `uv run pytest -q` 通过 334 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
+
+## 20. V21 flow 通道叠加冠军（不晋级）
+
+在 V17 冠军通道（相似日场均 + 逐机偏差）之后追加 flow 三分位通道（`flow_channels` sidecar，LightGBM 分支复用同一 worker），`v21_d1_01_champ_flowch` 为 59.842%、88/162，相对冠军 −0.081 pp［−0.481, +0.235］，相对 V6 +0.286 pp；精度与达标日门禁失败，不晋级。融合权重未再调：该混合线段的另一端点（site 分支全权重，即 `v17_d1_02`）本身只有 59.951%，内插不可能达到 60.000%。
+
+**结论：日前保持 `v17_d1_06_deviation_blend`（59.924%、91/162）。** V15–V21 共三十余个候选的最高点估计为 59.951%，距 60% 均值线 0.049–0.076 pp；剩余缺口只可能来自限电/停机标注等新信息，需数据侧输入。
+
+实验在 RTX 4060、`.venv-torch`、单线程 BLAS/OpenMP 下完成，产物保存在本机 `runs/v21_d1_01_champ_flowch`。全量 `uv run pytest -q` 通过 335 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
