@@ -67,22 +67,25 @@ def fleet_hourly_wind(nacelle):
     return observed.reshape(-1, 24, STEPS_PER_HOUR, nacelle.shape[1]).mean(axis=(2, 3))
 
 
-def local_ifs_wind(ifs, nacelle):
-    """Adjust D+1 ENS speed with prior fleet wind errors under similar forecast vectors.
+def local_ifs_wind(ifs, nacelle, *, issue_days_before=1):
+    """Adjust ENS speed with prior fleet wind errors under similar forecast vectors.
 
     Use only the 24 target hours of each historical forecast, never its
-    overlapping context. Each local day gets one fixed history at issue time.
+    overlapping context. Each local day gets one fixed history at issue time:
+    D-1 08:45 for day-ahead and D-L 08:45 for medium lead day L.
     """
     days = len(ifs)
-    if ifs.shape != (days, len(GFS_CONTEXT_HOURS), 6) or len(nacelle) != days * STEPS_PER_DAY:
-        raise ValueError("Expected aligned daily IFS contexts and 10-minute nacelle winds")
+    if (ifs.shape != (days, len(GFS_CONTEXT_HOURS), 6)
+            or len(nacelle) != days * STEPS_PER_DAY or type(issue_days_before) is not int
+            or issue_days_before < 1):
+        raise ValueError("Expected aligned daily IFS contexts, 10-minute nacelle winds and issue lead")
     hourly = fleet_hourly_wind(nacelle).ravel()
     history = ifs[:, 6:30, :3].reshape(-1, 3)
     residual = hourly - history[:, 2]
     corrected = np.full((*ifs.shape[:2], 1), np.nan)
-    for day in range(1, days):
-        # [07:00, 08:00) is the last full hour before D-1 08:45 local.
-        end = (day - 1) * 24 + D1_CUTOFF.hour
+    for day in range(issue_days_before, days):
+        # [07:00, 08:00) is the last full hour before the 08:45 local issue cutoff.
+        end = (day - issue_days_before) * 24 + D1_CUTOFF.hour
         past = slice(max(0, end - 28 * 24), end)
         delta = ifs[day, :, None, :2] - history[None, past, :2]
         similar = (np.square(delta).sum(axis=-1) <= 2.0 ** 2) & np.isfinite(residual[past])

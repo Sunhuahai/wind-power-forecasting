@@ -65,6 +65,7 @@
               "properties": {
                 "type": {"enum": ["lightgbm", "graph", "flow"]},
                 "folds": {"type": "integer", "minimum": 1},
+                "step_days": {"type": "integer", "minimum": 1},
                 "params": {
                   "type": "object", "additionalProperties": false,
                   "required": ["learning_rate", "random_state"],
@@ -88,6 +89,15 @@
                     "deviation_ridge_alpha": {"type": "number", "exclusiveMinimum": 0, "default": 1.0},
                     "deviation_seeds": {"type": "array", "minItems": 1, "uniqueItems": true,
                                         "items": {"type": "integer", "minimum": 0}},
+                    "deviation_direction": {"type": "boolean", "default": false},
+                    "deviation_trend": {"type": "boolean", "default": false},
+                    "deviation_analogue": {"type": "boolean", "default": false},
+                    "deviation_low_wind": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["threshold_ms", "scale"],
+                      "properties": {
+                        "threshold_ms": {"type": "number", "minimum": 0},
+                        "scale": {"type": "number", "minimum": 0, "maximum": 1}}},
                     "flow_channels": {"type": "boolean", "default": false},
                     "flow": {"type": "object", "additionalProperties": false, "properties": {
                       "hidden_size": {"type": "integer", "minimum": 1},
@@ -109,14 +119,22 @@
               "if": {"properties": {"type": {"enum": ["graph", "flow"]}}},
               "then": {"properties": {"params": {
                 "required": ["hidden_size", "epochs", "batch_days", "device"],
-                "propertyNames": {"enum": ["hidden_size", "epochs", "batch_days", "device", "learning_rate", "random_state", "ablation", "low_power_risk", "bins", "per_turbine_deviation", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "deviation_lgbm"]}
+                "propertyNames": {"enum": ["hidden_size", "epochs", "batch_days", "device", "learning_rate", "random_state", "ablation", "low_power_risk", "bins", "per_turbine_deviation", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "deviation_direction", "deviation_trend", "deviation_analogue", "deviation_low_wind", "deviation_lgbm"]}
               }}},
               "else": {"properties": {"params": {
                 "required": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity"],
-                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state", "per_turbine_deviation", "deviation_only", "low_power_risk", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "flow_channels", "flow"]}
+                "propertyNames": {"enum": ["n_estimators", "num_leaves", "min_child_samples", "n_jobs", "verbosity", "learning_rate", "random_state", "per_turbine_deviation", "deviation_only", "low_power_risk", "deviation_model", "deviation_ridge_alpha", "deviation_seeds", "deviation_direction", "deviation_trend", "deviation_analogue", "deviation_low_wind", "flow_channels", "flow"]}
               }}}
             },
-            "local_wind_blend": {"enum": ["equal", "power_ramp"]},
+            "local_wind_blend": {"oneOf": [
+              {"enum": ["equal", "power_ramp"]},
+              {"type": "object", "additionalProperties": false,
+               "required": ["night_share", "day_share"],
+               "properties": {
+                 "night_share": {"type": "number", "minimum": 0, "maximum": 1},
+                 "day_share": {"type": "number", "minimum": 0, "maximum": 1}}}
+            ]},
+            "reference_drop_operational": {"type": "boolean", "default": false},
             "local_wind_correction": {"type": "boolean", "default": false},
             "cross_source_physics": {"type": "boolean", "default": false},
             "context_leads": {"type": "array", "minItems": 1, "maxItems": 1,

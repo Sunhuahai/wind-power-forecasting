@@ -96,13 +96,15 @@ def training_oof_schedule(config: ExperimentConfig, block_days: int, folds: int,
     return result
 
 
-def site_wind_schedule(config, outer):
+def site_wind_schedule(config, outer, *, issue_days_before=1):
     """Build out-of-fold training features before the outer prediction blocks."""
     site = config.document["data"].get("ifs_ens", {}).get("site_wind_model")
     if not site:
         return ()
-    step = config.document["retrain_schedule"]["step_days"]
-    return training_oof_schedule(config, step, site["folds"]) + outer
+    step = config.document.get("retrain_schedule", {}).get("step_days", site.get("step_days"))
+    if not step:
+        raise ValueError("Site wind OOF folds require retrain_schedule or site step_days")
+    return training_oof_schedule(config, step, site["folds"], issue_days_before=issue_days_before) + outer
 
 
 @dataclass(frozen=True)
@@ -441,10 +443,19 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
 
 def blend_local_wind(reference, corrected, capacity_kw, mode):
     """Back off the corrected branch at low *predicted* fleet power, not observed power."""
-    if mode not in ("equal", "power_ramp") or not np.isfinite(capacity_kw) or capacity_kw <= 0:
-        raise ValueError("Expected a registered blend and a positive training capacity")
     if reference.shape != corrected.shape or reference.ndim != 2:
         raise ValueError("Expected matching time-by-turbine forecasts")
+    if isinstance(mode, dict):
+        if (set(mode) != {"night_share", "day_share"}
+                or any(not np.isfinite(mode[key]) or not 0. <= mode[key] <= 1.
+                       for key in ("night_share", "day_share"))):
+            raise ValueError("Expected a registered blend with night_share and day_share in [0, 1]")
+        # Dense day-ahead panels start at Beijing midnight: 00:00–06:00 are the first six hours.
+        hours = (np.arange(len(reference)) // STEPS_PER_HOUR) % 24
+        share = np.where(hours < 6, mode["night_share"], mode["day_share"]).astype(float)[:, None]
+        return reference + share * (corrected - reference)
+    if mode not in ("equal", "power_ramp") or not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("Expected a registered blend and a positive training capacity")
     share = .5
     if mode == "power_ramp":
         share *= np.clip(reference.sum(axis=1, keepdims=True) / (.2 * capacity_kw), 0., 1.)
@@ -464,7 +475,7 @@ def fit_day_ahead(
                                spatial_weather, ifs_weather, observed_wind=observed_wind)
         ifs = document["data"].get("ifs_ens", {})
         mode = ifs.get("local_wind_blend")
-        if not mode:
+        if not mode or ifs_weather is None:
             return result
         # Remove all site outputs for a clean reference when the risk head is enabled.
         site_model = ifs.get("site_wind_model", {})
@@ -473,14 +484,27 @@ def fit_day_ahead(
                     else (2 if site_params.get("low_power_risk") else 1)) + (
             len(turbines) if site_params.get("per_turbine_deviation") or site_params.get("deviation_only") else 0) + (
             3 if site_params.get("flow_channels") else 0)
+        drop_channels = channels
+        reference_drop_operational = bool(ifs.get("reference_drop_operational", False))
+        if reference_drop_operational:
+            operational = sum(3 for source in ("ifs_oper_12z", "aifs_single_12z")
+                              if document["data"].get(f"{source}_snapshot"))
+            if operational == 0 or ifs_weather.shape[-1] <= channels + operational:
+                raise ValueError("Dropping operational 12Z from the reference requires pinned 12Z channels")
+            drop_channels += operational
+        reference_weather = (ifs_weather[..., :ifs_weather.shape[-1] - drop_channels]
+                             if drop_channels else ifs_weather)
         reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
-                                  spatial_weather, ifs_weather[..., :-channels], observed_wind=observed_wind)
+                                  spatial_weather, reference_weather, observed_wind=observed_wind)
         if reference.fleet_kw is not None or result.fleet_kw is not None:
             raise ValueError("Local wind blending requires turbine-sum forecasts")
         capacity = training_capacity_kw(power[schedule[0].training].sum(axis=1))
         blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
         result.fits[0]["local_wind_blend"] = {
-            "mode": mode, "capacity_kw": capacity, "reference_fits": reference.fits,
+            "mode": mode, "capacity_kw": capacity,
+            "reference_drop_operational": reference_drop_operational,
+            "reference_channels": int(reference_weather.shape[-1]),
+            "reference_fits": reference.fits,
         }
         return DayAheadForecast(blended, None, result.fits)
     if settings["type"] == "day_transformer":

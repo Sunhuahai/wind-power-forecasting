@@ -97,6 +97,32 @@ def _target_coverage(known):
             "expected_target_hours": known.size, "covered_target_hours": int(known.sum())}
 
 
+def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash):
+    """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
+    scada = data["scada"]
+    cutoff = stop - timedelta(days=lead + 1) + timedelta(hours=D1_CUTOFF.hour) - STEP
+    wind, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
+                                ("nacelle_wind_speed_ms",), all_partitions=scada["partition"] is None,
+                                scada_cutoff=cutoff)
+    # The six ENS point statistics always precede the optional spatial channels.
+    local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0], issue_days_before=lead)
+    audit = {}
+    if settings := data["ifs_ens"].get("site_wind_model"):
+        tile = None
+        if settings["type"] == "graph":
+            tile, tile_hash = load_ifs_graph_context(data["ifs_ens"]["snapshot"], grid, start.date(), stop.date())
+            weather_hash = hashlib.sha256((weather_hash + tile_hash).encode()).hexdigest()
+        local, records = fit_site_wind(ensemble_weather, local, wind[..., 0], site_windows, settings,
+                                       wind_grid=tile, power=power, issue_days_before=lead)
+        audit["site_wind_folds"] = records
+        audit["site_wind_sha256"] = _numeric_digest(local)
+        weather_hash = hashlib.sha256((weather_hash + audit["site_wind_sha256"]).encode()).hexdigest()
+    audit["ifs_local_wind_coverage"] = context_coverage(local)
+    audit["nacelle_sha256"] = _numeric_digest(wind)
+    weather_hash = hashlib.sha256((weather_hash + audit["nacelle_sha256"]).encode()).hexdigest()
+    return np.concatenate((ensemble_weather, local), axis=-1), weather_hash, audit
+
+
 def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False, site_windows=(),
                     use_observed_wind=False):
     power, grid, online = _load_power(data, start, stop, use_online)
@@ -138,25 +164,9 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
         ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):
-        scada = data["scada"]
-        wind, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
-                                    ("nacelle_wind_speed_ms",), all_partitions=scada["partition"] is None,
-                                    scada_cutoff=stop - timedelta(days=2) + timedelta(hours=D1_CUTOFF.hour) - STEP)
-        # The six ENS point statistics always precede the optional spatial channels.
-        local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0])
-        if settings := data["ifs_ens"].get("site_wind_model"):
-            tile = None
-            if settings["type"] == "graph":
-                tile, tile_hash = load_ifs_graph_context(data["ifs_ens"]["snapshot"], grid, start.date(), stop.date())
-                weather_hash = hashlib.sha256((weather_hash + tile_hash).encode()).hexdigest()
-            local, records = fit_site_wind(ensemble_weather, local, wind[..., 0], site_windows, settings, wind_grid=tile, power=power)
-            audit["site_wind_folds"] = records
-            audit["site_wind_sha256"] = _numeric_digest(local)
-            weather_hash = hashlib.sha256((weather_hash + audit["site_wind_sha256"]).encode()).hexdigest()
-        audit["ifs_local_wind_coverage"] = context_coverage(local)
-        audit["nacelle_sha256"] = _numeric_digest(wind)
-        weather_hash = hashlib.sha256((weather_hash + audit["nacelle_sha256"]).encode()).hexdigest()
-        ensemble_weather = np.concatenate((ensemble_weather, local), axis=-1)
+        ensemble_weather, weather_hash, local_audit = _local_wind_correction(
+            data, grid, ensemble_weather, power, start, stop, 1, site_windows, weather_hash)
+        audit.update(local_audit)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit, observed_wind
 
 
@@ -473,6 +483,7 @@ def _product_forecasts(cfg, read_end, directory):
         else:
             forecasts, weather_digests = {}, {}
             gfs = data["gfs"]
+            ifs = data.get("ifs_ens")
             for lead in MEDIUM_LEADS:
                 weather, weather_digests[lead] = load_medium_gfs(
                     gfs["snapshot"], grid, left, right, cycle=gfs["cycle_utc"], lead_day=lead,
@@ -493,6 +504,13 @@ def _product_forecasts(cfg, read_end, directory):
                     data, grid, start, read_end, lead, weather_digests[lead], gfs_context=context,
                 )
                 schedule = make_schedule(cfg, read_end, additional_gap_days=lead - 1)
+                if (ensemble_weather is not None and ifs and ifs.get("local_wind_correction", False)
+                        and lead in ifs["context_leads"]):
+                    site_windows = site_wind_schedule(cfg, schedule, issue_days_before=lead)
+                    ensemble_weather, weather_digests[lead], local_audit = _local_wind_correction(
+                        data, grid, ensemble_weather, power, left, right, lead, site_windows,
+                        weather_digests[lead])
+                    audit = {**(audit or {}), **local_audit}
                 forecasts[lead] = fit_day_ahead(cfg, power, weather, schedule, online=online, issue_days_before=lead,
                                                 sequence_weather=context, spatial_weather=spatial,
                                                 ifs_weather=ensemble_weather)

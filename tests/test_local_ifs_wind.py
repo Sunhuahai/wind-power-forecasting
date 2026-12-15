@@ -44,12 +44,18 @@ def test_local_ifs_wind_drops_old_hours_and_clips_negative_speed():
         local_ifs_wind(ifs, wind[:-1])
 
 
-def test_local_ifs_wind_is_d1_only_and_disabled_by_default(monkeypatch):
+def test_local_ifs_wind_is_d1_or_medium_d4_and_disabled_by_default(monkeypatch):
     folder = Path("configs/experiments")
-    invalid = json.loads((folder / "v5_med_01_d4_ifs_ens.json").read_text())
-    invalid["data"]["ifs_ens"]["local_wind_correction"] = True
+    invalid = json.loads((folder / "w5_02_ultra_short_hybrid.json").read_text())
+    invalid["data"]["ifs_ens"] = {
+        "snapshot": "B4R78CVRHN7JF80GASN0", "context_leads": [4], "local_wind_correction": True,
+    }
     with pytest.raises(ValueError, match="D\\+1"):
         parse_experiment_config(json.dumps(invalid).encode())
+
+    medium = json.loads((folder / "v5_med_01_d4_ifs_ens.json").read_text())
+    medium["data"]["ifs_ens"]["local_wind_correction"] = True
+    assert parse_experiment_config(json.dumps(medium).encode()).document["task"] == "medium_term"
 
     data = parse_experiment_config((folder / "v9_d1_01_ifs_local_wind.json").read_bytes()).document["data"]
     original = json.loads((folder / "v6_d1_01_ifs_ens_spatial_3x3.json").read_text())["data"]
@@ -74,6 +80,64 @@ def test_local_ifs_wind_is_d1_only_and_disabled_by_default(monkeypatch):
     monkeypatch.setattr(experiment, "read_scada_matrix", lambda *a, **kw: pytest.fail("unexpected SCADA read"))
     baseline = experiment._load_day_ahead(original, start, end)
     assert baseline[2] == "base" and baseline[6] is ensemble and baseline[7] == {}
+
+
+def test_local_ifs_wind_medium_d4_uses_issue_time_cutoff():
+    ifs = np.full((6, 36, 6), 5.)
+    wind = np.full((6 * 144, 10), 6.)
+    result = local_ifs_wind(ifs, wind, issue_days_before=4)
+    # Day index 4 is the first day with a full four-day issue gap; day 5 is target D+4.
+    assert np.isnan(result[3]).all()
+    np.testing.assert_allclose(result[4], 6.)
+    np.testing.assert_allclose(result[5], 6.)
+    # Changing observations after D-4 08:00 must not affect the target-day correction.
+    future = wind.copy()
+    future[((5 - 4) * 24 + 8) * 6:] = 60.  # 6 samples per hour, cutoff hour is exclusive
+    np.testing.assert_equal(local_ifs_wind(ifs, future, issue_days_before=4)[5], result[5])
+    with pytest.raises(ValueError, match="issue lead"):
+        local_ifs_wind(ifs, wind, issue_days_before=0)
+
+
+def test_medium_local_wind_correction_reads_issue_safe_nacelle(monkeypatch):
+    cfg = parse_experiment_config(Path("configs/experiments/v22_med_01_d4_deviation_only.json").read_bytes())
+    data = cfg.document["data"]
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 11)
+    ensemble = np.full((10, 36, 18), 5.)
+    seen = []
+
+    def read(config, left, right, fields, **kwargs):
+        seen.append((left, right, fields, kwargs))
+        return np.full(((right - left).days * 144, 10, 1), 8.), (24.75, 109.75)
+
+    def fit(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, power=None, issue_days_before=1):
+        seen.append((ifs.shape, windows, settings["params"]["deviation_only"], issue_days_before))
+        return np.full((len(ifs), 36, 11), 8.), [{"ok": True}]
+
+    monkeypatch.setattr(experiment, "read_scada_matrix", read)
+    monkeypatch.setattr(experiment, "fit_site_wind", fit)
+    schedule = ()
+    corrected, digest, audit = experiment._local_wind_correction(
+        data, (24.75, 109.75), ensemble, None, start, end, 4, schedule, "base")
+    left, right, fields, kwargs = seen[0]
+    assert (left, right, fields) == (start, end, ("nacelle_wind_speed_ms",))
+    assert kwargs["scada_cutoff"] == datetime(2025, 1, 6, 7, 50)
+    assert seen[1][0] == ensemble.shape and seen[1][1] is schedule and seen[1][2] is True
+    assert seen[1][3] == 4
+    assert corrected.shape == (10, 36, 29) and digest != "base"
+    assert audit["site_wind_folds"] == [{"ok": True}]
+    assert audit["nacelle_sha256"] and audit["ifs_local_wind_coverage"]
+
+
+def test_medium_site_wind_schedule_keeps_lead_day_gap():
+    from datetime import date
+    from windpower.fleet.experiment_training import RETRAIN_SCHEDULES, site_wind_schedule
+
+    cfg = parse_experiment_config(Path("configs/experiments/v22_med_02_d4_deviation_blend.json").read_bytes())
+    outer = RETRAIN_SCHEDULES["static"](cfg, date(2026, 4, 20), additional_gap_days=3)
+    folds = site_wind_schedule(cfg, outer, issue_days_before=4)
+    assert len(folds) == 20
+    assert all(fold.training.stop + 4 * 144 <= fold.prediction.start for fold in folds)
+    assert folds[-1] == outer[-1]
 
 
 def test_local_blend_gate_is_fleet_shared_and_bound_by_half():
@@ -127,3 +191,118 @@ def test_local_blend_reference_keeps_common_inputs_and_ignores_future_capacity(m
     np.testing.assert_equal(seen[1], weather[..., :12])
     assert result.fits[0]["local_wind_blend"]["capacity_kw"] == 100.
     np.testing.assert_equal(result.turbines_kw, expected)
+
+
+def test_operational_12z_coexists_with_site_wind_and_local_blend(monkeypatch):
+    cfg = json.loads(Path("configs/experiments/v17_d1_06_deviation_blend.json").read_text())
+    cfg["data"]["ifs_oper_12z_snapshot"] = "a" * 64
+    parsed = parse_experiment_config(json.dumps(cfg).encode())
+    assert parsed.document["data"]["ifs_oper_12z_snapshot"] == "a" * 64
+
+    from windpower.fleet import experiment
+
+    data = parsed.document["data"]
+    start, end = datetime(2025, 10, 20), datetime(2025, 10, 22)
+    ensemble = np.full((2, 36, 12), 5.)
+    oper = np.full((2, 36, 3), 7.)
+    seen = {}
+
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+
+    def load_oper(snapshot, grid, first, stop, model):
+        assert (snapshot, grid, first, stop, model) == (
+            "a" * 64, (24.75, 109.75), start.date(), end.date(), "ifs")
+        seen["oper"] = True
+        return oper
+
+    monkeypatch.setattr(experiment, "load_oper_context", load_oper)
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (np.full((288, 10, 1), 8.), (0., 0.)))
+
+    def fit_site(ifs, analogue, nacelle, windows, settings, **kwargs):
+        seen["site_ifs"] = ifs.copy()
+        return np.full((len(ifs), 36, 11), 9.), [{"ok": True}]
+
+    monkeypatch.setattr(experiment, "fit_site_wind", fit_site)
+    result = experiment._load_day_ahead(data, start, end)
+    np.testing.assert_equal(seen["site_ifs"][..., :12], ensemble)
+    np.testing.assert_equal(seen["site_ifs"][..., 12:15], oper)
+    assert result[6].shape == (2, 36, 26)
+    np.testing.assert_equal(result[6][..., :12], ensemble)
+    np.testing.assert_equal(result[6][..., 12:15], oper)
+    np.testing.assert_equal(result[6][..., 15:], 9.)
+    assert result[2] != "base"
+    assert result[7]["ifs_oper_12z_coverage"]["covered_target_hours"] == 48
+
+
+
+def test_local_blend_night_split_uses_frozen_shares_by_beijing_hour():
+    from windpower.fleet.experiment_training import blend_local_wind
+
+    reference = np.zeros((2 * 144, 1))
+    corrected = np.ones_like(reference)
+    corrected[5, 0] = np.nan
+    result = blend_local_wind(reference, corrected, 100., {"night_share": 0.25, "day_share": 0.5})
+    np.testing.assert_allclose(result[:5, 0], 0.25)
+    np.testing.assert_allclose(result[6:36, 0], 0.25)
+    np.testing.assert_allclose(result[36:144, 0], 0.5)
+    np.testing.assert_allclose(result[144:180, 0], 0.25)
+    assert np.isnan(result[5, 0])
+    with pytest.raises(ValueError, match="night_share"):
+        blend_local_wind(reference, corrected, 100., {"night_share": 1.5, "day_share": 0.5})
+    with pytest.raises(ValueError, match="night_share"):
+        blend_local_wind(reference, corrected, 100., {"night_share": 0.5})
+
+    cfg = json.loads(Path("configs/experiments/v17_d1_06_deviation_blend.json").read_text())
+    cfg["data"]["ifs_ens"]["local_wind_blend"] = {"night_share": 0.25, "day_share": 0.5}
+    assert parse_experiment_config(json.dumps(cfg).encode()).document["data"]["ifs_ens"]["local_wind_blend"] == {
+        "night_share": 0.25, "day_share": 0.5}
+    cfg["data"]["ifs_ens"]["local_wind_blend"] = {"night_share": 0.25}
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(cfg).encode())
+
+
+def test_local_blend_reference_can_drop_operational_12z(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v23_d1_02_ifs12z_v17_blend.json").read_text())
+    schedule = (training.FitWindow(slice(0, 144), None, slice(144, 288)),)
+    power = np.full((288, 10), 10.)
+    weather = np.arange(2 * 36 * 26, dtype=float).reshape(2, 36, 26)
+    seen = []
+
+    def fit(config, power, gfs, schedule, online, lead, sequence, spatial, ifs, *, observed_wind=None):
+        seen.append(ifs.copy())
+        return training.DayAheadForecast(np.zeros_like(power), None, [{}])
+
+    monkeypatch.setattr(training, "_fit_ensemble", fit)
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    result = training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=weather)
+    np.testing.assert_equal(seen[0], weather)
+    np.testing.assert_equal(seen[1], weather[..., :15])
+    assert result.fits[0]["local_wind_blend"]["reference_drop_operational"] is False
+    assert result.fits[0]["local_wind_blend"]["reference_channels"] == 15
+
+    raw["data"]["ifs_ens"]["reference_drop_operational"] = True
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    seen.clear()
+    result = training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=weather)
+    np.testing.assert_equal(seen[0], weather)
+    np.testing.assert_equal(seen[1], weather[..., :12])
+    assert result.fits[0]["local_wind_blend"]["reference_drop_operational"] is True
+    assert result.fits[0]["local_wind_blend"]["reference_channels"] == 12
+
+    bad = json.loads(json.dumps(raw))
+    del bad["data"]["ifs_oper_12z_snapshot"]
+    with pytest.raises(ValueError, match="operational 12Z"):
+        parse_experiment_config(json.dumps(bad).encode())
+    bad = json.loads(json.dumps(raw))
+    del bad["data"]["ifs_ens"]["local_wind_blend"]
+    with pytest.raises(ValueError, match="operational 12Z"):
+        parse_experiment_config(json.dumps(bad).encode())
+    short = weather[..., :14]
+    with pytest.raises(ValueError, match="pinned 12Z"):
+        training.fit_day_ahead(cfg, power, None, schedule, ifs_weather=short)

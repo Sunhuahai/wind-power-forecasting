@@ -118,15 +118,27 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     if operational and (task != "day_ahead" or "ifs_ens" not in document["data"]):
         raise ValueError("Operational 12Z wind requires a D+1 IFS ENS baseline")
     if ifs := document["data"].get("ifs_ens"):
-        if ifs.get("local_wind_correction", False) and task != "day_ahead":
-            raise ValueError("Local IFS wind correction requires D+1 forecasts")
-        if "site_wind_model" in ifs and (
-            task != "day_ahead" or document["retrain_mode"] != "expanding"
-            or not ifs.get("local_wind_correction") or not ifs.get("spatial_context")
-            or ifs.get("cross_source_physics") or operational
-            or "gefs_ens" in document["data"] or windows.gap_days < 1
-        ):
-            raise ValueError("Site wind model requires expanding D+1 IFS spatial and analogue inputs only")
+        if ifs.get("local_wind_correction", False) and task not in ("day_ahead", "medium_term"):
+            raise ValueError("Local IFS wind correction requires D+1 or medium D+4 forecasts")
+        if "site_wind_model" in ifs:
+            site = ifs["site_wind_model"]
+            common_bad = (not ifs.get("local_wind_correction") or not ifs.get("spatial_context")
+                          or ifs.get("cross_source_physics") or windows.gap_days < 1)
+            if task == "day_ahead":
+                bad = (common_bad or document["retrain_mode"] != "expanding"
+                       or "gefs_ens" in document["data"])
+                if bad:
+                    raise ValueError("Site wind model requires expanding D+1 IFS spatial and analogue inputs only")
+            elif task == "medium_term":
+                bad = (common_bad or site.get("type") == "graph"
+                       or document["retrain_mode"] not in ("static", "expanding")
+                       or ("retrain_schedule" not in document and "step_days" not in site))
+                if bad:
+                    raise ValueError(
+                        "Site wind model for medium D+4 requires IFS spatial/analogue inputs, no graph or "
+                        "cross-source physics, and a registered retrain step")
+            else:
+                raise ValueError("Site wind model requires D+1 or medium D+4 IFS spatial and analogue inputs")
         if (ifs.get("site_wind_model", {}).get("params", {}).get("per_turbine_deviation")
                 or ifs.get("site_wind_model", {}).get("params", {}).get("deviation_only")) \
                 and ifs.get("site_wind_model", {}).get("type") not in ("lightgbm", "flow"):
@@ -134,11 +146,18 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if ifs.get("site_wind_model", {}).get("params", {}).get("flow_channels") \
                 and ifs.get("site_wind_model", {}).get("type") != "lightgbm":
             raise ValueError("Flow quantile channels require the LightGBM site wind model")
+        frozen_ensemble = ("frozen_weights" in ensemble
+                           or (task == "medium_term" and "frozen_weights_by_lead" in ensemble))
         if "local_wind_blend" in ifs and (
-            not ifs.get("local_wind_correction") or "frozen_weights" not in ensemble
+            not ifs.get("local_wind_correction") or not frozen_ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
         ):
             raise ValueError("Local wind blending requires local correction and frozen turbine ensembles")
+        if ifs.get("reference_drop_operational", False) and (
+            "local_wind_blend" not in ifs
+            or not ({"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys())
+        ):
+            raise ValueError("Dropping operational 12Z from the reference requires local wind blending and 12Z")
         expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)
         if (ifs["context_leads"] != expected_lead or document["model"]["type"] != "lightgbm"
                 or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))

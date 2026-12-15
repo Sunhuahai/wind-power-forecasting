@@ -14,7 +14,7 @@ from sklearn.preprocessing import StandardScaler
 
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
-from windpower.fleet.data import GFS_CONTEXT_HOURS, training_capacity_kw
+from windpower.fleet.data import D1_CUTOFF, GFS_CONTEXT_HOURS, training_capacity_kw
 from windpower.fleet.features import RULES, fleet_hourly_wind, physical_interval
 from windpower.fleet.models import _run_sequence_worker
 
@@ -35,7 +35,81 @@ def low_power_targets(power, folds, days):
     return targets, capacities
 
 
-def _deviation_predictions(features, deviation_target, folds, params, clean_params):
+def _deviation_features(features, ifs, params):
+    """Optional physical descriptors for per-turbine wind deviations.
+
+    Direction unit vector separates wind heading from speed. Two-hour wind
+    tendency uses only issued context hours around each target hour.
+    """
+    extras = []
+    direction = bool(params.get("deviation_direction", False))
+    trend = bool(params.get("deviation_trend", False))
+    if not direction and not trend:
+        return features
+    u, v, speed = ifs[..., 0], ifs[..., 1], ifs[..., 2]
+    if direction:
+        usable = np.isfinite(speed) & (speed > 0.)
+        u_dir = np.divide(u, speed, out=np.full_like(u, np.nan), where=usable)
+        v_dir = np.divide(v, speed, out=np.full_like(v, np.nan), where=usable)
+        extras.extend((u_dir[..., None], v_dir[..., None]))
+    if trend:
+        delta = np.full((*ifs.shape[:2], 3), np.nan)
+        # Target hours 06:00–29:00 always have valid neighbours inside the 36h context.
+        delta[:, 1:-1, 0] = u[:, 2:] - u[:, :-2]
+        delta[:, 1:-1, 1] = v[:, 2:] - v[:, :-2]
+        delta[:, 1:-1, 2] = speed[:, 2:] - speed[:, :-2]
+        extras.append(delta)
+    return np.concatenate((features, *extras), axis=-1)
+
+
+def _deviation_gate(deviation, base_wind, params):
+    """Shrink noisy per-turbine deviations under low forecast wind (OOF prior)."""
+    gate = params.get("deviation_low_wind")
+    if not gate:
+        return deviation
+    threshold, scale = float(gate["threshold_ms"]), float(gate["scale"])
+    if not (np.isfinite(threshold) and threshold >= 0. and 0. <= scale <= 1.):
+        raise ValueError("Invalid low-wind deviation gate")
+    low = np.isfinite(base_wind) & (base_wind < threshold)
+    factor = np.where(low, scale, 1.0)
+    return deviation * factor[..., None]
+
+
+def _turbine_analogue(ifs, hourly, issue_days_before=1):
+    """Historical per-turbine relative wind residual under similar forecast vectors.
+
+    Mirrors the causal 28-day analogue rule of the fleet correction, but keeps
+    each turbine's residual and demeans across turbines at every hour.
+    """
+    days = len(ifs)
+    turbines = hourly.shape[2]
+    history = ifs[:, 6:30, :3].reshape(-1, 3)
+    residual = (hourly - ifs[:, 6:30, 2][..., None]).reshape(days * 24, turbines)
+    out = np.full((days, len(GFS_CONTEXT_HOURS), turbines), np.nan)
+    for day in range(issue_days_before, days):
+        end = (day - issue_days_before) * 24 + D1_CUTOFF.hour
+        past = slice(max(0, end - 28 * 24), end)
+        if past.stop <= past.start:
+            continue
+        delta = ifs[day, :, None, :2] - history[None, past, :2]
+        similar = np.square(delta).sum(axis=-1) <= 2.0 ** 2
+        values = residual[past]
+        valid = similar[:, :, None] & np.isfinite(values)[None, :, :]
+        count = valid.sum(axis=1)
+        total = np.where(valid, values[None, :, :], 0.).sum(axis=1)
+        bias = np.divide(total, count, out=np.full(total.shape, np.nan), where=count >= 6)
+        good = np.isfinite(bias)
+        mean = np.divide(
+            np.where(good, bias, 0.).sum(axis=1, keepdims=True),
+            good.sum(axis=1, keepdims=True),
+            out=np.full((len(bias), 1), np.nan),
+            where=good.any(axis=1, keepdims=True),
+        )
+        out[day] = np.where(good, bias - mean, np.nan)
+    return out
+
+
+def _deviation_predictions(features, deviation_target, folds, params, clean_params, *, turbine_features=None):
     """Per-turbine wind deviations per fold, demeaned across turbines (NaN outside prediction folds)."""
     days = features.shape[0]
     turbines = deviation_target.shape[2]
@@ -48,19 +122,21 @@ def _deviation_predictions(features, deviation_target, folds, params, clean_para
             observed = np.isfinite(labels)
             if not observed.any():
                 raise ValueError("No complete per-turbine wind hours for site wind training")
-            x = features[first:right]
+            base = (features if turbine_features is None
+                    else np.concatenate((features, turbine_features[..., turbine, None]), axis=-1))
+            x = base[first:right]
             if ridge_deviation:
                 model = make_pipeline(
                     SimpleImputer(strategy="median"), StandardScaler(),
                     Ridge(alpha=params.get("deviation_ridge_alpha", 1.0)))
-                model.fit(features[left:stop, 6:30][observed], labels[observed])
+                model.fit(base[left:stop, 6:30][observed], labels[observed])
                 predicted[:, :, turbine] = model.predict(
                     x.reshape(-1, x.shape[-1])).reshape(x.shape[:2])
             else:
                 estimates = []
                 for seed in params.get("deviation_seeds", [clean_params["random_state"]]):
                     model = LGBMRegressor(**{**clean_params, "random_state": int(seed)})
-                    model.fit(features[left:stop, 6:30][observed], labels[observed])
+                    model.fit(base[left:stop, 6:30][observed], labels[observed])
                     estimates.append(model.booster_.predict(
                         x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2]))
                 predicted[:, :, turbine] = np.mean(estimates, axis=0)
@@ -69,11 +145,14 @@ def _deviation_predictions(features, deviation_target, folds, params, clean_para
     return predicted_all
 
 
-def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, power=None):
+def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, power=None,
+                  issue_days_before=1):
     """Fit the hourly observed-minus-ensemble residual on earlier target days only."""
     days = len(ifs)
-    if (ifs.shape != (days, 36, 12) or analogue.shape != (days, 36, 1)
-            or len(nacelle) != days * STEPS_PER_DAY or not windows):
+    if (ifs.ndim != 3 or ifs.shape[0] != days or ifs.shape[1] != 36 or ifs.shape[2] < 6
+            or analogue.shape != (days, 36, 1)
+            or len(nacelle) != days * STEPS_PER_DAY or not windows
+            or type(issue_days_before) is not int or issue_days_before < 1):
         raise ValueError("Expected aligned IFS point, spatial, analogue and nacelle data with time folds")
     # The diurnal cycle and upstream gradients describe terrain-dependent local flow.
     phase = np.asarray(GFS_CONTEXT_HOURS) * (2 * np.pi / 24)
@@ -96,10 +175,14 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
     output = np.full((days, 36, width), np.nan)
     records, folds = [], []
     deviation_target = None
+    turbine_analogue = None
     if deviation:
         hourly = physical_interval(nacelle, RULES["wind_speed_physical_ms"]).reshape(
             days, 24, STEPS_PER_DAY // 24, turbines).mean(axis=2)
         deviation_target = hourly - hourly.mean(axis=2, keepdims=True)
+        if params.get("deviation_analogue", False):
+            turbine_analogue = _turbine_analogue(ifs, hourly, issue_days_before)
+    deviation_features = _deviation_features(features, ifs, params) if deviation else features
     previous = 0
     for window in windows:
         bounds = (window.training.start, window.training.stop, window.prediction.start, window.prediction.stop)
@@ -146,10 +229,12 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
             deviation_params = {"n_estimators": 64, "num_leaves": 8, "learning_rate": 0.05,
                                 "min_child_samples": 60, "random_state": params["random_state"],
                                 "n_jobs": 1, "verbosity": -1} | params.get("deviation_lgbm", {})
-            predicted = _deviation_predictions(features, deviation_target, folds, params, deviation_params)
+            predicted = _deviation_predictions(deviation_features, deviation_target, folds, params, deviation_params,
+                                               turbine_features=turbine_analogue)
             for _, _, first, right in folds:
-                corrected = np.maximum(0., speed[first:right][..., None] + residual[first:right][..., None]
-                                       + predicted[first:right])
+                base = speed[first:right] + residual[first:right]
+                corrected = np.maximum(0., base[..., None]
+                                       + _deviation_gate(predicted[first:right], base, params))
                 if (~np.isfinite(corrected) & np.isfinite(speed[first:right][..., None])).any():
                     raise ValueError("Non-finite per-turbine site wind correction")
                 output[first:right, :, 3:3 + turbines] = corrected
@@ -158,7 +243,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
         clean_params = {key: value for key, value in params.items()
                         if key not in ("per_turbine_deviation", "deviation_only", "low_power_risk",
                                        "deviation_model", "deviation_ridge_alpha", "deviation_seeds",
-                                       "flow_channels", "flow", "deviation_lgbm")}
+                                       "deviation_direction", "deviation_trend", "deviation_analogue",
+                                       "deviation_low_wind", "flow_channels", "flow", "deviation_lgbm")}
         risk_targets = None
         if risk:
             if power is None:
@@ -167,7 +253,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
             for record, capacity in zip(records, capacities, strict=True):
                 record["risk_capacity_kw"] = capacity
         residual = np.full_like(speed, np.nan)
-        predicted_all = (_deviation_predictions(features, deviation_target, folds, params, clean_params)
+        predicted_all = (_deviation_predictions(deviation_features, deviation_target, folds, params, clean_params,
+                                                turbine_features=turbine_analogue)
                          if deviation else None)
         flow_quantiles = None
         if flow_channels:
@@ -191,7 +278,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
                     x.reshape(-1, x.shape[-1]), num_threads=1).reshape(x.shape[:2])
             if deviation:
                 base = analogue[first:right, :, 0] if deviation_only else speed[first:right] + residual[first:right]
-                corrected = np.maximum(0., base[..., None] + predicted_all[first:right])
+                corrected = np.maximum(0., base[..., None]
+                                       + _deviation_gate(predicted_all[first:right], base, params))
                 if (~np.isfinite(corrected) & np.isfinite(base[..., None])).any():
                     raise ValueError("Non-finite per-turbine site wind correction")
                 start = 2 if risk else 1
