@@ -293,5 +293,54 @@ def calibrate_ultra_residual_cmd(config: Path, receipt: Path, half_life_hours: f
         result = calibrate_ultra_residual(config, receipt, half_life_hours=half_life_hours)
     typer.echo(str(result))
 
+@app.command('sync-nwp')
+def sync_nwp(
+    dry_run: Annotated[bool, typer.Option('--dry-run', help='仅打印拉取计划，不写盘也不联网')] = False,
+    health_check: Annotated[bool, typer.Option('--health', help='检查当日目标日 D+1 的 P0 必选源是否齐备合规')] = False,
+    sources: str | None = typer.Option(None, '--sources', help='源列表，如 aifs18 或逗号分隔；默认全部 P0'),
+    start: str | None = typer.Option(None, '--start', help='回补起始目标日 YYYY-MM-DD'),
+    stop_exclusive: str | None = typer.Option(None, '--stop-exclusive', help='回补结束目标日 YYYY-MM-DD，不含'),
+    workers: int = typer.Option(3, '--workers', help='并发下载线程数 1–12'),
+    db: Annotated[bool, typer.Option('--db', help='将新拉取合规瓦片幂等登记到本机 TimescaleDB 底层表')] = False,
+    today: str | None = typer.Option(None, '--today', help='回放/测试用北京时间今日 YYYY-MM-DD，默认当前 CST 日期'),
+):
+    """每日增量采集或历史回补广西日前 P0 NWP，并维护本地状态账本。"""
+    from datetime import date
+    from windpower.fleet import nwp_sync
+
+    try:
+        today_date = date.fromisoformat(today) if today else nwp_sync.today_cst()
+        if health_check:
+            if dry_run or start or stop_exclusive or db:
+                raise typer.BadParameter('--health 不能与 --dry-run/--start/--stop-exclusive/--db 同用')
+            report = nwp_sync.health_report(today_date)
+            emit(report)
+            raise typer.Exit(code=0 if report['healthy'] else 1)
+        if (start is None) != (stop_exclusive is None):
+            raise typer.BadParameter('--start 与 --stop-exclusive 必须同时提供')
+        if start is not None:
+            first = date.fromisoformat(start)
+            stop = date.fromisoformat(stop_exclusive)
+            if not first < stop:
+                raise typer.BadParameter('--start 必须早于 --stop-exclusive')
+            targets = [date.fromordinal(first.toordinal() + i)
+                       for i in range((stop - first).days)]
+            mode, primary = 'backfill', None
+        else:
+            targets = nwp_sync.default_targets(today_date)
+            mode, primary = 'incremental', today_date + nwp_sync.DAY
+        selected = nwp_sync.parse_sources(sources)
+        if not 1 <= workers <= 12:
+            raise typer.BadParameter('--workers 必须在 1–12 之间')
+        summary = nwp_sync.sync_window(
+            targets, selected, workers=workers, mode=mode, today=today_date,
+            primary_target=primary, dry_run=dry_run, write_db=db,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    emit(summary)
+    if not dry_run and summary['counts']['error']:
+        raise typer.Exit(code=1)
+
 
 if __name__=='__main__':app()

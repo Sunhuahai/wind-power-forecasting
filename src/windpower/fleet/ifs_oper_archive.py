@@ -1,4 +1,4 @@
-"""Resumable D+1 archive of ECMWF Open Data operational 12Z 100 m wind.
+"""Resumable D+1 archive of ECMWF Open Data operational 12Z/18Z 100 m wind.
 
 Run with uv run --with eccodes --with "httpx[socks]" python -m windpower.fleet.ifs_oper_archive.
 Only point-neighbourhood summaries and object provenance are persisted.
@@ -21,42 +21,72 @@ from windpower.fleet.data import DAY, GFS_CONTEXT_HOURS, day_times
 from windpower.fleet.ifs_oper_store import canonical_bytes, publish_snapshot, read_snapshot
 
 STORE = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"
+FALLBACK_STORE = "https://data.ecmwf.int/forecasts"
 CACHE = Path("runs/ifs_oper_12z")
 AIFS_CACHE = Path("runs/aifs_single_12z")
+AIFS_18Z_CACHE = Path("runs/aifs_single_18z")
 GRID = (24.75, 109.75)
 # Target midnight is +28h. The two outer native hours bracket the 24 target hours.
 LEADS = tuple(range(27, 52, 3))
 AIFS_LEADS = tuple(range(24, 55, 6))
-SOURCES = {"ifs": date(2024, 3, 7), "aifs-single": date(2025, 2, 27)}
+# 18Z D-2 run: f018/f024 sit before target midnight UTC D-1 16Z and f048 after UTC D 16Z.
+AIFS_18Z_LEADS = (18, 24, 30, 36, 42, 48)
+SOURCES = {"ifs": date(2024, 3, 7), "aifs-single": date(2025, 2, 27),
+           "aifs-single-18z": date(2025, 2, 27)}
 TRAIN_START = date(2023, 12, 11)
 VALIDATION_STOP = date(2026, 4, 20)
 
+# model key -> (S3 model directory, cycle, cache attribute, lead attribute)
+MODEL_SPECS = {
+    "ifs": ("ifs", 12, "CACHE", "LEADS"),
+    "aifs-single": ("aifs-single", 12, "AIFS_CACHE", "AIFS_LEADS"),
+    "aifs-single-18z": ("aifs-single", 18, "AIFS_18Z_CACHE", "AIFS_18Z_LEADS"),
+}
+
+
+class LateObjectError(ValueError):
+    """S3 object Last-Modified passed the D-1 08:45 CST causal cutoff."""
+
+    def __init__(self, message, modified):
+        super().__init__(message)
+        self.modified = modified
+
+
+def _model_spec(model):
+    try:
+        return MODEL_SPECS[model]
+    except KeyError as exc:
+        raise ValueError("Unknown ECMWF operational model") from exc
+
+
+def model_cycle(model):
+    return _model_spec(model)[1]
+
 
 def archive_settings(model):
-    if model == "ifs":
-        return CACHE, LEADS
-    if model == "aifs-single":
-        return AIFS_CACHE, AIFS_LEADS
-    raise ValueError("Unknown ECMWF operational model")
+    _, _, cache_name, leads_name = _model_spec(model)
+    return globals()[cache_name], globals()[leads_name]
 
 
 def object_key(target, lead, model="ifs"):
-    issued, _, _ = day_times(target, 12)
+    s3_model, cycle, _, _ = _model_spec(model)
+    issued, _, _ = day_times(target, cycle)
     stamp = issued.strftime("%Y%m%d")
-    return f"{stamp}/12z/{model}/0p25/oper/{stamp}120000-{lead}h-oper-fc"
+    return f"{stamp}/{cycle:02d}z/{s3_model}/0p25/oper/{stamp}{cycle:02d}0000-{lead}h-oper-fc"
 
 
 def wind_ranges(index, target, lead, model="ifs"):
-    issued, _, _ = day_times(target, 12)
+    s3_model, cycle, _, _ = _model_spec(model)
+    issued, _, _ = day_times(target, cycle)
     fields = {}
     for line in index.splitlines():
         row = json.loads(line)
         name = row["param"]
         if name not in ("100u", "100v"):
             continue
-        if (row["date"] != issued.strftime("%Y%m%d") or row["time"] != "1200"
+        if (row["date"] != issued.strftime("%Y%m%d") or row["time"] != f"{cycle:02d}00"
                 or row["type"] != "fc" or row["stream"] != "oper" or row["levtype"] != "sfc"
-                or row["class"] != ("od" if model == "ifs" else "ai")
+                or row["class"] != ("od" if s3_model == "ifs" else "ai")
                 or int(row["step"]) != lead or name in fields):
             raise ValueError("Mismatched or duplicate ECMWF operational field")
         start, size = row["_offset"], row["_length"]
@@ -68,13 +98,14 @@ def wind_ranges(index, target, lead, model="ifs"):
     return fields
 
 
-def decode_tile(message, target, lead, component):
+def decode_tile(message, target, lead, component, model="ifs"):
     import eccodes as ec
 
-    issued, _, _ = day_times(target, 12)
+    cycle = model_cycle(model)
+    issued, _, _ = day_times(target, cycle)
     handle = ec.codes_new_from_message(message)
     try:
-        expected = dict(dataDate=int(issued.strftime("%Y%m%d")), dataTime=1200, step=lead,
+        expected = dict(dataDate=int(issued.strftime("%Y%m%d")), dataTime=cycle * 100, step=lead,
                         typeOfLevel="heightAboveGround", level=100, Ni=1440, Nj=721, scanningMode=0,
                         latitudeOfFirstGridPointInDegrees=90., iDirectionIncrementInDegrees=.25,
                         jDirectionIncrementInDegrees=.25, totalLength=len(message))
@@ -93,23 +124,25 @@ def decode_tile(message, target, lead, component):
         ec.codes_release(handle)
 
 
-def fetch_tile(client, target, lead, model="ifs"):
-    issued, _, cutoff = day_times(target, 12)
+def _fetch_tile_from_store(client, store, target, lead, model):
+    issued, _, cutoff = day_times(target, model_cycle(model))
     key = object_key(target, lead, model)
-    index = client.get(f"{STORE}/{key}.index").raise_for_status()
+    index = client.get(f"{store}/{key}.index").raise_for_status()
     ranges = wind_ranges(index.content, target, lead, model)
     version = None
     tiles, digests = [], {}
     for name in ("100u", "100v"):
         start, end = ranges[name]
         headers = {"Range": f"bytes={start}-{end}"}
-        with client.stream("GET", f"{STORE}/{key}.grib2", headers=headers) as response:
+        with client.stream("GET", f"{store}/{key}.grib2", headers=headers) as response:
             response.raise_for_status()
             if response.status_code != 206 or not response.headers["Content-Range"].startswith(f"bytes {start}-{end}/"):
                 raise ValueError("ECMWF object did not honour requested byte range")
             modified = parsedate_to_datetime(response.headers["Last-Modified"])
             etag = response.headers["ETag"]
-            if not issued <= modified <= cutoff:
+            if modified > cutoff:
+                raise LateObjectError(f"ECMWF object published after cutoff: {modified}", modified)
+            if modified < issued:
                 raise ValueError(f"ECMWF object outside publication window: {modified}")
             if version is not None and version != (etag, modified):
                 raise ValueError("ECMWF object changed between ranges")
@@ -117,10 +150,21 @@ def fetch_tile(client, target, lead, model="ifs"):
             message = response.read()
         if len(message) != end - start + 1:
             raise ValueError("Truncated GRIB message")
-        tiles.append(decode_tile(message, target, lead, name))
+        tiles.append(decode_tile(message, target, lead, name, model))
         digests[name] = hashlib.sha256(message).hexdigest()
     return {"key": key, "issued": issued.isoformat(), "modified": modified.isoformat(), "etag": etag,
             "ranges": ranges, "sha256": digests, "grid": GRID, "wind": np.stack(tiles, axis=-1).tolist()}
+
+
+def fetch_tile(client, target, lead, model="ifs"):
+    for store in (STORE, FALLBACK_STORE):
+        try:
+            return _fetch_tile_from_store(client, store, target, lead, model)
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if store == STORE and status in (429, 500, 502, 503, 504):
+                continue
+            raise
 
 
 def tile_path(target, lead, model="ifs"):
@@ -145,6 +189,7 @@ def download(client, target, lead, model="ifs"):
     tmp = path.with_suffix(".part")
     tmp.write_text(json.dumps(row, allow_nan=False))
     tmp.replace(path)
+    return row
 
 
 def _valid_ranges(ranges):
@@ -160,20 +205,21 @@ def _valid_ranges(ranges):
 
 
 def checked_wind(row, target, lead, model="ifs"):
-    issued, _, cutoff = day_times(target, 12)
+    cycle = model_cycle(model)
+    issued, _, cutoff = day_times(target, cycle)
     _, leads = archive_settings(model)
-    if (not TRAIN_START <= target < VALIDATION_STOP or type(lead) is not int or lead not in leads
+    if (not TRAIN_START <= target or type(lead) is not int or lead not in leads
             or row["key"] != object_key(target, lead, model) or tuple(row["grid"]) != GRID
             or row["issued"] != issued.isoformat() or not row["etag"]
             or not issued <= datetime.fromisoformat(row["modified"]) <= cutoff
             or set(row["sha256"]) != {"100u", "100v"}
             or any(not re.fullmatch("[0-9a-f]{64}", v) for v in row["sha256"].values())
             or not _valid_ranges(row.get("ranges"))):
-        raise ValueError(f"Invalid ECMWF 12Z provenance for {target} f{lead:03d}")
+        raise ValueError(f"Invalid ECMWF {cycle}Z provenance for {target} f{lead:03d}")
     tile = np.asarray(row["wind"])
     if (tile.shape != (3, 3, 2) or tile.dtype.kind not in "fiu"
             or not np.isfinite(tile).all() or np.max(abs(tile.astype(float))) > 150):
-        raise ValueError("Invalid ECMWF 12Z tile")
+        raise ValueError(f"Invalid ECMWF {cycle}Z tile")
     return tile
 
 

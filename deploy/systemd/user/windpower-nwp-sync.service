@@ -1,0 +1,19 @@
+[Unit]
+Description=广西十机日前 NWP P0 每日自动采集
+Documentation=file:///home/venti/Projects/wind-power-forecasting/docs/部署与工程/每日气象自动采集.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/venti/Projects/wind-power-forecasting
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-%h/.config/windpower/nwp-sync.env
+ExecStart=/usr/bin/flock -n %t/windpower-nwp-sync.lock /home/venti/Projects/wind-power-forecasting/.venv/bin/windpower sync-nwp
+TimeoutStartSec=30min
+Nice=10
+SyslogIdentifier=windpower-nwp-sync

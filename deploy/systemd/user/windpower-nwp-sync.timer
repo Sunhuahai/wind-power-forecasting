@@ -1,0 +1,15 @@
+[Unit]
+Description=广西十机日前 NWP P0 每日定时采集（05:00/07:30/08:15/08:30 CST）
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+OnCalendar=*-*-* 07:30:00
+OnCalendar=*-*-* 08:15:00
+OnCalendar=*-*-* 08:30:00
+Persistent=true
+RandomizedDelaySec=20s
+AccuracySec=5s
+Unit=windpower-nwp-sync.service
+
+[Install]
+WantedBy=timers.target
