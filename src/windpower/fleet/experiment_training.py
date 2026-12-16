@@ -777,7 +777,8 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                                                 training_capacity_kw(labels[:stop]))
         origin = config.windows.train_start
         calibration = {
-            "weights": weights.tolist(), "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
+            "weights": weights.tolist(), "weight_source": "training_oof_fit_fleet_blend",
+            "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
             "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
             "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
         }

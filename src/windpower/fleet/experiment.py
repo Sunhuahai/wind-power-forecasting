@@ -16,8 +16,8 @@ import polars as pl
 
 from windpower.data.scada_grid import STEP, STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import (
-    D1_CUTOFF, SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs, load_gfs_day_context,
-    load_medium_gfs, read_scada_matrix, training_capacity_kw,
+    D1_CUTOFF, GFS_CONTEXT_HOURS, SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs,
+    load_gfs_day_context, load_medium_gfs, read_scada_matrix, training_capacity_kw,
 )
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
@@ -28,7 +28,7 @@ from windpower.fleet.experiment_products import MEDIUM_LEADS, ULTRA_LEADS, fit_u
 from windpower.fleet.experiment_training import (
     DayAheadForecast, RETRAIN_SCHEDULES, fit_day_ahead, site_wind_schedule, training_oof_schedule,
 )
-from windpower.fleet.features import cross_source_wind, local_ifs_wind, rolling_scada_physics
+from windpower.fleet.features import cross_source_wind, fleet_hourly_wind, local_ifs_wind, rolling_scada_physics
 from windpower.fleet.gefs_ens_archive import load_gefs_context
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
@@ -112,6 +112,85 @@ def _bounded_oper_delta(oper, ensemble_weather):
     return np.where(np.isfinite(mean), bounded, np.nan)
 
 
+AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS = 28
+AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS = 14
+
+
+def _causal_debias_aifs(oper, observed_wind, start, stop, windows):
+    """Debias AIFS 12Z wind speed with fleet nacelle errors strictly before the issue cutoff.
+
+    Each target day only sees historical hourly pairs from the trailing 28 days
+    ending before D-1 08:45 local time, and needs at least 14 valid days.
+    """
+    days = (stop - start).days
+    if (oper.ndim != 3 or oper.shape != (days, len(GFS_CONTEXT_HOURS), 3)
+            or observed_wind.ndim != 2 or len(observed_wind) != days * STEPS_PER_DAY):
+        raise ValueError("Expected daily AIFS 12Z contexts and aligned ten-minute nacelle winds")
+    hourly_observed = fleet_hourly_wind(observed_wind)
+    aifs_speed = oper[:, 6:30, 2]
+    residual = hourly_observed.reshape(-1) - aifs_speed.reshape(-1)
+    biases = np.full(days, np.nan)
+    valid_days = np.zeros(days, dtype=int)
+    valid_hours = np.zeros(days, dtype=int)
+    for day in range(days):
+        # Complete hours strictly before local D-1 08:45 (08:00 is the last full hour).
+        cutoff = (day - 1) * 24 + D1_CUTOFF.hour
+        if cutoff <= 0:
+            continue
+        left = max(0, cutoff - AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS * 24)
+        window = np.arange(left, cutoff)
+        finite = np.isfinite(residual[window])
+        if not finite.any():
+            continue
+        days_seen = np.unique(window[finite] // 24).size
+        valid_days[day] = int(days_seen)
+        valid_hours[day] = int(finite.sum())
+        if days_seen < AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS:
+            continue
+        biases[day] = float(residual[window][finite].mean())
+    corrected = oper.copy()
+    for day in range(days):
+        if not np.isfinite(biases[day]):
+            continue
+        speed = oper[day, 6:30, 2]
+        finite = np.isfinite(speed)
+        new_speed = np.where(finite, np.maximum(0., speed + biases[day]), np.nan)
+        positive = finite & (speed > 0.)
+        scale = np.zeros_like(speed)
+        np.divide(new_speed, speed, out=scale, where=positive)
+        for channel in (0, 1):
+            corrected[day, 6:30, channel] = np.where(
+                finite, np.where(positive, oper[day, 6:30, channel] * scale, 0.), np.nan)
+        corrected[day, 6:30, 2] = np.where(finite, np.where(positive, new_speed, 0.), np.nan)
+    by_split = {}
+    for split in ("train", "validation"):
+        left = max(start, datetime.fromisoformat(windows[f"{split}_start"]).date())
+        right = min(stop, datetime.fromisoformat(windows[f"{split}_end_exclusive"]).date())
+        if left >= right:
+            continue
+        values = biases[(left - start).days:(right - start).days]
+        applied = values[np.isfinite(values)]
+        by_split[split] = {
+            "days": len(values), "applied_days": int(applied.size),
+            "mean_bias_ms": float(applied.mean()) if applied.size else None,
+        }
+    applied = biases[np.isfinite(biases)]
+    audit = {
+        "lookback_days": AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS,
+        "minimum_valid_days": AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS,
+        "start": start.isoformat(), "stop_exclusive": stop.isoformat(),
+        "applied_days": int(applied.size),
+        "mean_bias_ms": float(applied.mean()) if applied.size else None,
+        "min_bias_ms": float(applied.min()) if applied.size else None,
+        "max_bias_ms": float(applied.max()) if applied.size else None,
+        "by_split": by_split,
+        "daily_bias_ms": [float(value) if np.isfinite(value) else None for value in biases],
+        "valid_days": valid_days.tolist(),
+        "valid_hours": valid_hours.tolist(),
+    }
+    return corrected, audit
+
+
 def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash):
     """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
     scada = data["scada"]
@@ -142,7 +221,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                     use_observed_wind=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     observed_wind = None
-    if use_observed_wind:
+    if use_observed_wind or data.get("aifs_single_12z_causal_debias", False):
         scada = data["scada"]
         observations, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
                                             ("nacelle_wind_speed_ms",),
@@ -179,6 +258,12 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         if source == "ifs_oper_12z" and data.get("ifs_oper_12z_bounded_delta", False):
             oper = _bounded_oper_delta(oper, ensemble_weather)
             audit["ifs_oper_12z_bounded_delta"] = True
+        if source == "aifs_single_12z" and data.get("aifs_single_12z_causal_debias", False):
+            if observed_wind is None:
+                raise ValueError("Causal AIFS 12Z debias requires aligned observed nacelle wind")
+            oper, debias_audit = _causal_debias_aifs(oper, observed_wind, start.date(), stop.date(),
+                                                     data["windows"])
+            audit["aifs_single_12z_causal_debias"] = debias_audit
         weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
         ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):

@@ -292,3 +292,115 @@ def test_bounded_oper_delta_config_requires_pinned_snapshot():
     del cfg["data"]["ifs_oper_12z_snapshot"]
     with pytest.raises(ValueError, match="Bounded operational 12Z"):
         parse_experiment_config(json.dumps(cfg).encode())
+
+
+def test_causal_aifs_debias_uses_only_strictly_past_hours_and_scales_vectors():
+    from windpower.data.scada_grid import STEPS_PER_DAY
+    from windpower.fleet.experiment import _causal_debias_aifs
+
+    days = 20
+    start, stop = date(2025, 1, 1), date(2025, 1, 21)
+    windows = {
+        "train_start": "2025-01-01", "train_end_exclusive": "2025-01-18",
+        "validation_start": "2025-01-18", "validation_end_exclusive": "2025-01-21",
+    }
+    bias_true = 0.64
+    observed_hourly = np.full((days, 24), 8.0)
+    observed = np.repeat(observed_hourly.reshape(-1), 6)[:, None] * np.ones((1, 2))
+    speed = observed_hourly - bias_true
+    theta = np.radians(35.)
+    oper = np.full((days, 36, 3), np.nan)
+    oper[:, 6:30, 0] = speed * np.cos(theta)
+    oper[:, 6:30, 1] = speed * np.sin(theta)
+    oper[:, 6:30, 2] = speed
+    oper[19, 6, :] = 0.  # Zero speed must stay finite without division by zero.
+    oper[19, 7, :] = np.nan
+    corrected, audit = _causal_debias_aifs(oper, observed, start, stop, windows)
+    assert audit["lookback_days"] == 28 and audit["minimum_valid_days"] == 14
+    assert audit["daily_bias_ms"][13] is None
+    assert audit["valid_days"][13] == 13
+    assert audit["daily_bias_ms"][14] == pytest.approx(bias_true)
+    assert audit["valid_days"][14] == 14
+    np.testing.assert_array_equal(corrected[13], oper[13])
+    expected_speed = speed[14] + bias_true
+    assert np.allclose(corrected[14, 6:30, 2], expected_speed)
+    np.testing.assert_allclose(corrected[14, 6:30, 0] / expected_speed, np.cos(theta))
+    np.testing.assert_allclose(corrected[14, 6:30, 1] / expected_speed, np.sin(theta))
+    np.testing.assert_allclose(np.hypot(corrected[14, 6:30, 0], corrected[14, 6:30, 1]), expected_speed)
+    np.testing.assert_array_equal(corrected[19, 6], [0., 0., 0.])
+    assert np.isnan(corrected[19, 7]).all()
+    assert audit["by_split"]["validation"]["applied_days"] == 3
+    assert audit["by_split"]["validation"]["mean_bias_ms"] == pytest.approx(bias_true)
+
+    # Changing observations at or after the D-1 08:45 cutoff must not affect past target days.
+    changed = observed.copy()
+    cutoff = (16 - 1) * 24 + 8
+    changed[cutoff * 6:] += 25.
+    corrected_changed, audit_changed = _causal_debias_aifs(oper, changed, start, stop, windows)
+    np.testing.assert_array_equal(corrected_changed[:17], corrected[:17])
+    assert audit_changed["daily_bias_ms"][16] == pytest.approx(audit["daily_bias_ms"][16])
+    assert audit_changed["daily_bias_ms"][17] != audit["daily_bias_ms"][17]
+
+    # Strong negative bias clamps speed at zero while keeping direction scaling finite.
+    residual_obs = np.zeros((days, 1))
+    zeros = np.zeros((days * STEPS_PER_DAY, 1))
+    high = np.full((days, 24), 12.)
+    oper_high = np.full((days, 36, 3), np.nan)
+    oper_high[:, 6:30, 0] = high * 0.6
+    oper_high[:, 6:30, 1] = high * 0.8
+    oper_high[:, 6:30, 2] = high
+    clamped, _ = _causal_debias_aifs(oper_high, zeros, start, stop, windows)
+    np.testing.assert_array_equal(clamped[14, 6:30], 0.)
+    assert residual_obs.sum() == 0.
+
+
+def test_causal_aifs_debias_config_requires_pinned_snapshot():
+    cfg = json.loads(Path("configs/experiments/v25_d1_01_lgbm_ifs_aifs12z.json").read_text())
+    cfg["data"]["aifs_single_12z_causal_debias"] = True
+    assert parse_experiment_config(json.dumps(cfg).encode()).document["data"]["aifs_single_12z_causal_debias"]
+    del cfg["data"]["aifs_single_12z_snapshot"]
+    with pytest.raises(ValueError, match="Causal AIFS 12Z debias"):
+        parse_experiment_config(json.dumps(cfg).encode())
+
+
+def test_causal_aifs_debias_loads_only_aifs_channels_and_default_off_is_unchanged(monkeypatch):
+    from datetime import datetime
+    from windpower.data.scada_grid import STEPS_PER_DAY
+    from windpower.fleet import experiment
+
+    source = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
+    data = json.loads(source.read_text())["data"] | {
+        "ifs_oper_12z_snapshot": "a" * 64, "aifs_single_12z_snapshot": "b" * 64,
+    }
+    start, end = datetime(2025, 9, 1), datetime(2025, 10, 2)
+    days = (end - start).days
+    ensemble = np.full((days, 36, 12), 5.)
+    oper = np.full((days, 36, 3), np.nan)
+    oper[:, 6:30, 0] = 6. * 0.6
+    oper[:, 6:30, 1] = 6. * 0.8
+    oper[:, 6:30, 2] = 6.
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+    monkeypatch.setattr(experiment, "load_oper_context", lambda *a, **kw: oper.copy())
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (np.full((days * STEPS_PER_DAY, 10, 1), 8.), (24.75, 109.75)))
+    baseline = experiment._load_day_ahead(data, start, end)
+    assert baseline[6].shape == (days, 36, 18)
+    np.testing.assert_equal(baseline[6][..., 12:15], oper)
+    np.testing.assert_equal(baseline[6][..., 15:], oper)
+    assert "aifs_single_12z_causal_debias" not in baseline[7]
+
+    data["aifs_single_12z_causal_debias"] = True
+    enabled = experiment._load_day_ahead(data, start, end)
+    assert enabled[6].shape == baseline[6].shape
+    np.testing.assert_equal(enabled[6][..., :12], ensemble)
+    np.testing.assert_equal(enabled[6][..., 12:15], oper)
+    assert not np.array_equal(enabled[6][..., 15:], oper)
+    np.testing.assert_allclose(enabled[6][14:, 6:30, 17], 8.)
+    np.testing.assert_allclose(enabled[6][:14, 6:30, 17], 6.)
+    np.testing.assert_equal(enabled[6][..., :15], baseline[6][..., :15])
+    np.testing.assert_equal(enabled[6][:, :6], baseline[6][:, :6])
+    assert enabled[7]["aifs_single_12z_causal_debias"]["minimum_valid_days"] == 14
+    assert enabled[7]["aifs_single_12z_causal_debias"]["mean_bias_ms"] == pytest.approx(2.)

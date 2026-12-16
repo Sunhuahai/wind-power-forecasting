@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import experiment
 from windpower.fleet.experiment_config import parse_experiment_config
 from windpower.fleet.features import local_ifs_wind
@@ -198,8 +199,6 @@ def test_operational_12z_coexists_with_site_wind_and_local_blend(monkeypatch):
     cfg["data"]["ifs_oper_12z_snapshot"] = "a" * 64
     parsed = parse_experiment_config(json.dumps(cfg).encode())
     assert parsed.document["data"]["ifs_oper_12z_snapshot"] == "a" * 64
-
-    from windpower.fleet import experiment
 
     data = parsed.document["data"]
     start, end = datetime(2025, 10, 20), datetime(2025, 10, 22)
@@ -435,3 +434,56 @@ def test_member_drop_operational_12z_slices_only_the_12z_channels(monkeypatch):
     bad["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
     with pytest.raises(ValueError, match="Dropping operational 12Z"):
         parse_experiment_config(json.dumps(bad).encode())
+
+
+def test_oof_member_weights_with_local_wind_blend_are_training_only(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v26_d1_01_oof_member_weights.json").read_text())
+    raw["data"]["windows"] = {
+        "train_start": "2025-01-01", "train_end_exclusive": "2025-04-15",
+        "validation_start": "2025-04-16", "validation_end_exclusive": "2025-04-19",
+        "test_start": "2025-04-19", "test_end_exclusive": "2025-04-22", "gap_days": 1,
+    }
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    training_days = (cfg.windows.train_end_exclusive - cfg.windows.train_start).days
+    total_days = training_days + 4
+    steps = total_days * STEPS_PER_DAY
+    index = np.arange(steps, dtype=float)[:, None]
+    power = 1000. + 120. * np.sin(index / 17.) + np.arange(10)[None, :] * 5.
+    schedule = (training.FitWindow(slice(0, training_days * STEPS_PER_DAY), None,
+                                   slice((training_days + 1) * STEPS_PER_DAY, steps)),)
+    weather = np.zeros((total_days, 36, 29))
+    original_fit = training.fit_day_ahead
+
+    def fake_fit_day_ahead(config, power, gfs, schedule, *, online=None, issue_days_before=1,
+                           sequence_weather=None, spatial_weather=None, ifs_weather=None, observed_wind=None):
+        if config.document["model"].get("ensemble"):
+            return original_fit(config, power, gfs, schedule, online=online,
+                                issue_days_before=issue_days_before, sequence_weather=sequence_weather,
+                                spatial_weather=spatial_weather, ifs_weather=ifs_weather,
+                                observed_wind=observed_wind)
+        t = np.arange(len(power), dtype=float)[:, None]
+        if config.document["model"]["type"] == "lightgbm":
+            estimate = power + 160. * np.sin(t / 900.)
+        else:
+            estimate = power + 160. * np.cos(t / 1300.)
+        return training.DayAheadForecast(estimate, None, [{}])
+
+    monkeypatch.setattr(training, "fit_day_ahead", fake_fit_day_ahead)
+    result = original_fit(cfg, power, None, schedule, ifs_weather=weather)
+    main = result.fits[0]["ensemble_calibration"]
+    reference = result.fits[0]["local_wind_blend"]["reference_fits"][0]["ensemble_calibration"]
+    assert main["weight_source"] == reference["weight_source"] == "training_oof_fit_fleet_blend"
+    assert len(main["weights"]) == 2 and len(reference["weights"]) == 2
+    assert all(0. <= weight <= 1. for weight in (*main["weights"], *reference["weights"]))
+    assert main["oof_end_exclusive"] == cfg.windows.train_end_exclusive.isoformat()
+
+    changed = power.copy()
+    changed[(training_days + 1) * STEPS_PER_DAY:] = changed[(training_days + 1) * STEPS_PER_DAY:] * 50. + 9000.
+    modified = original_fit(cfg, changed, None, schedule, ifs_weather=weather)
+    assert modified.fits[0]["ensemble_calibration"]["weights"] == main["weights"]
+    assert (modified.fits[0]["local_wind_blend"]["reference_fits"][0]["ensemble_calibration"]["weights"]
+            == reference["weights"])
+    assert not np.array_equal(modified.turbines_kw[(training_days + 1) * STEPS_PER_DAY:],
+                              result.turbines_kw[(training_days + 1) * STEPS_PER_DAY:])

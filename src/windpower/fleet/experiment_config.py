@@ -124,6 +124,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         task != "day_ahead" or "ifs_oper_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
     ):
         raise ValueError("Bounded operational 12Z delta requires D+1 IFS ENS and a pinned ifs_oper_12z_snapshot")
+    if document["data"].get("aifs_single_12z_causal_debias", False) and (
+        task != "day_ahead" or "aifs_single_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
+    ):
+        raise ValueError("Causal AIFS 12Z debias requires D+1 IFS ENS and a pinned aifs_single_12z_snapshot")
     for estimator in (document["model"], *document["model"].get("ensemble", {}).get("members", ())):
         if estimator.get("drop_operational_12z", False) and (
             task != "day_ahead" or not operational or "ifs_ens" not in document["data"]
@@ -158,13 +162,16 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if ifs.get("site_wind_model", {}).get("params", {}).get("flow_channels") \
                 and ifs.get("site_wind_model", {}).get("type") != "lightgbm":
             raise ValueError("Flow quantile channels require the LightGBM site wind model")
+        oof_ensemble = ("block_days" in ensemble and "folds" in ensemble
+                        and "frozen_weights" not in ensemble and "frozen_weights_by_lead" not in ensemble)
         frozen_ensemble = ("frozen_weights" in ensemble
-                           or (task == "medium_term" and "frozen_weights_by_lead" in ensemble))
+                           or (task == "medium_term" and "frozen_weights_by_lead" in ensemble)
+                           or oof_ensemble)
         if "local_wind_blend" in ifs and (
             not ifs.get("local_wind_correction") or not frozen_ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
         ):
-            raise ValueError("Local wind blending requires local correction and frozen turbine ensembles")
+            raise ValueError("Local wind blending requires local correction and training-fixed turbine ensembles")
         if ifs.get("local_wind_blend") == "oof":
             training_days = (windows.train_end_exclusive - windows.train_start).days
             if training_days <= LOCAL_WIND_OOF_FOLDS * LOCAL_WIND_OOF_BLOCK_DAYS + windows.gap_days + 3:

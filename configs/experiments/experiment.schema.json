@@ -622,6 +622,10 @@
         "ifs_oper_12z_bounded_delta": {
           "type": "boolean",
           "default": false
+        },
+        "aifs_single_12z_causal_debias": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
