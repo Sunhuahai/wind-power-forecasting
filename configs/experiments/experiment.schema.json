@@ -648,6 +648,14 @@
         "ifs_oper_12z_causal_debias": {
           "type": "boolean",
           "default": false
+        },
+        "oper_12z_scalar_speed_interp": {
+          "type": "boolean",
+          "default": false
+        },
+        "ifs_oper_12z_spatial_mean": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -973,6 +981,12 @@
             "weight_source": {
               "type": "string",
               "minLength": 1
+            },
+            "min_member_weight": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.5,
+              "default": 0.0
             },
             "members": {
               "type": "array",

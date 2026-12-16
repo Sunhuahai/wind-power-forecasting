@@ -234,16 +234,30 @@ def freeze_archive(first, stop, model="ifs"):
     return {"snapshot": digest, "tiles": len(rows), "inserted": inserted}
 
 
-def load_oper_context(snapshot, grid, first, stop, model="ifs"):
+def load_oper_context(snapshot, grid, first, stop, model="ifs", *, scalar_speed_interp=False,
+                      spatial_mean_speed=False):
     """Return 12Z central U, V, speed. Missing leads never borrow another cycle."""
     if tuple(grid) != GRID or not TRAIN_START <= first < stop <= VALIDATION_STOP:
         raise ValueError("ECMWF 12Z only supports the registered validation grid and period")
+    if spatial_mean_speed and model != "ifs":
+        raise ValueError("ECMWF 12Z 3x3 spatial mean speed is registered only for IFS")
     _, leads = archive_settings(model)
     native = np.full(((stop - first).days, len(leads), 2), np.nan)
+    scalar_speed = np.full(((stop - first).days, len(leads)), np.nan) \
+        if scalar_speed_interp or spatial_mean_speed else None
     for stamp, lead, row in read_snapshot(model, snapshot):
         target = date.fromisoformat(stamp)
         if first <= target < stop:
-            native[(target - first).days, leads.index(lead)] = checked_wind(row, target, lead, model)[1, 1]
+            tile = checked_wind(row, target, lead, model)
+            day, index = (target - first).days, leads.index(lead)
+            native[day, index] = tile[1, 1]
+            if spatial_mean_speed:
+                speeds = np.hypot(tile[..., 0], tile[..., 1])
+                finite = np.isfinite(speeds)
+                if finite.any():
+                    scalar_speed[day, index] = speeds[finite].mean()
+            elif scalar_speed_interp:
+                scalar_speed[day, index] = np.hypot(tile[1, 1, 0], tile[1, 1, 1])
     if not np.isfinite(native).any():
         raise ValueError("No overlapping ECMWF 12Z forecast data")
     # Local 00:00–23:00 = f028–051. Keep non-target context masked.
@@ -253,7 +267,11 @@ def load_oper_context(snapshot, grid, first, stop, model="ifs"):
     uv = before + (after - before) * (part[None, :, None] / step)
     out = np.full((len(native), len(GFS_CONTEXT_HOURS), 3), np.nan)
     out[:, 6:30, :2] = uv
-    out[:, 6:30, 2] = np.hypot(uv[..., 0], uv[..., 1])
+    if scalar_speed is None:
+        out[:, 6:30, 2] = np.hypot(uv[..., 0], uv[..., 1])
+    else:
+        speed_before, speed_after = scalar_speed[:, lower], scalar_speed[:, lower + (part > 0)]
+        out[:, 6:30, 2] = speed_before + (speed_after - speed_before) * (part[None, :] / step)
     return out
 
 

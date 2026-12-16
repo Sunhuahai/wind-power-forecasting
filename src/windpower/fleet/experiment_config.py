@@ -138,6 +138,19 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         task != "day_ahead" or "ifs_oper_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
     ):
         raise ValueError("Causal IFS 12Z debias requires D+1 IFS ENS and a pinned ifs_oper_12z_snapshot")
+    if document["data"].get("oper_12z_scalar_speed_interp", False) and (
+        task != "day_ahead" or not operational or "ifs_ens" not in document["data"]
+    ):
+        raise ValueError("Scalar operational 12Z speed interpolation requires D+1 IFS ENS and pinned 12Z")
+    if document["data"].get("ifs_oper_12z_spatial_mean", False) and (
+        task != "day_ahead" or "ifs_oper_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
+    ):
+        raise ValueError("IFS 12Z 3x3 spatial mean speed requires D+1 IFS ENS and a pinned ifs_oper_12z_snapshot")
+    if "min_member_weight" in ensemble:
+        weight = ensemble["min_member_weight"]
+        if (isinstance(weight, bool) or not isinstance(weight, (int, float))
+                or not math.isfinite(weight) or not 0.0 <= weight <= 0.5):
+            raise ValueError("Ensemble min_member_weight must be within [0.0, 0.5]")
     for estimator in (document["model"], *document["model"].get("ensemble", {}).get("members", ())):
         if estimator.get("drop_operational_12z", False) and (
             task != "day_ahead" or not operational or "ifs_ens" not in document["data"]

@@ -52,9 +52,12 @@ def _calibrate_ultra_weights(config, power, ensemble, *, weather=None):
     actual = power.sum(axis=1)
     capacity = training_capacity_kw(actual[:stop])
     estimates = curves.mean(axis=1).sum(axis=-1).T
-    weights, days = fit_fleet_blend(actual[first:stop], estimates, capacity)
+    min_member_weight = float(ensemble.get("min_member_weight", 0.0))
+    weights, days = fit_fleet_blend(actual[first:stop], estimates, capacity,
+                                    min_member_weight=min_member_weight)
     return weights, {
         "weights": weights.tolist(), "common_oof_complete_days": days,
+        "min_member_weight": min_member_weight,
         "fold_days": ensemble["block_days"],
         "folds": [{"training_target_stop_exclusive": fold.training.stop,
                    "prediction_start": fold.prediction.start, "prediction_stop": fold.prediction.stop} for fold in folds],

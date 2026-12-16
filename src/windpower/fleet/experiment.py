@@ -321,7 +321,14 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         snapshot = data.get(f"{source}_snapshot")
         if not snapshot:
             continue
-        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model)
+        oper_kwargs = {}
+        if data.get("oper_12z_scalar_speed_interp", False):
+            oper_kwargs["scalar_speed_interp"] = True
+            audit["oper_12z_scalar_speed_interp"] = True
+        if source == "ifs_oper_12z" and data.get("ifs_oper_12z_spatial_mean", False):
+            oper_kwargs["spatial_mean_speed"] = True
+            audit["ifs_oper_12z_spatial_mean"] = True
+        oper = load_oper_context(snapshot, grid, start.date(), stop.date(), model, **oper_kwargs)
         # This source supplies only the target day, not the six-hour prefix and suffix.
         known = np.isfinite(oper[:, 6:30]).all(axis=-1)
         audit[f"{source}_coverage"] = _target_coverage(known)

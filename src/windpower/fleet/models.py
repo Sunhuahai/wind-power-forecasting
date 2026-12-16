@@ -427,8 +427,12 @@ class DayTransformerModel:
             raise ValueError("Set WINDPOWER_TORCH_PYTHON to a compatible Python with PyTorch") from exc
 
 
-def fit_fleet_blend(actual, predictions, capacity_kw):
+def fit_fleet_blend(actual, predictions, capacity_kw, min_member_weight=0.0):
     """Fit nonnegative sum-to-one weights on common complete OOF days."""
+    if (isinstance(min_member_weight, bool) or not isinstance(min_member_weight, (int, float, np.floating, np.integer))
+            or not np.isfinite(min_member_weight) or not 0.0 <= min_member_weight <= 0.5):
+        raise ValueError("min_member_weight must be a finite number within [0.0, 0.5]")
+    min_member_weight = float(min_member_weight)
     actual = actual.reshape(-1, STEPS_PER_DAY)
     predictions = predictions.reshape(*actual.shape, -1)
     complete = np.isfinite(actual).all(axis=1) & np.isfinite(predictions).all(axis=(1, 2))
@@ -446,12 +450,15 @@ def fit_fleet_blend(actual, predictions, capacity_kw):
         return rmse.mean(), gradient
 
     result = minimize(loss, np.full(n_members, 1. / n_members), method="SLSQP", jac=True,
-                      bounds=[(0., 1.)] * n_members,
+                      bounds=[(min_member_weight, 1. - min_member_weight)] * n_members,
                       constraints=[{"type": "eq", "fun": lambda weights: weights.sum() - 1.}],
                       options={"ftol": 1e-10})
     if not result.success:
         raise ValueError(f"Could not fit OOF ensemble weights: {result.message}")
-    values = np.maximum(result.x, 0.)
+    if min_member_weight > 0.:
+        values = np.clip(result.x, min_member_weight, 1. - min_member_weight)
+    else:
+        values = np.maximum(result.x, 0.)
     return values / values.sum(), int(complete.sum())
 
 

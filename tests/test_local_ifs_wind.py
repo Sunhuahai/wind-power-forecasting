@@ -891,3 +891,32 @@ def test_local_wind_kernel_config_and_transformer_channel_layout():
     invalid["model"]["ensemble"]["members"][0]["params"]["num_layers"] = 1
     with pytest.raises(ValueError, match="Multi-scale"):
         parse_experiment_config(json.dumps(invalid).encode())
+
+
+def test_v31_oper_speed_interpolation_and_guarded_oof_configs():
+    base = Path("configs/experiments")
+    scalar = parse_experiment_config((base / "v31_d1_01_scalar_speed_interp.json").read_bytes())
+    assert scalar.document["data"]["oper_12z_scalar_speed_interp"] is True
+    assert "ifs_oper_12z_spatial_mean" not in scalar.document["data"]
+    assert "min_member_weight" not in scalar.document["model"]["ensemble"]
+    combined = parse_experiment_config((base / "v31_d1_02_ifs_3x3_mean_speed.json").read_bytes())
+    assert combined.document["data"]["oper_12z_scalar_speed_interp"] is True
+    assert combined.document["data"]["ifs_oper_12z_spatial_mean"] is True
+    guarded = parse_experiment_config((base / "v31_d1_03_diurnal_kernel_guarded_oof.json").read_bytes())
+    assert guarded.document["model"]["ensemble"]["min_member_weight"] == 0.25
+    assert guarded.document["data"]["ifs_ens"]["local_wind_kernel"] == "diurnal_gaussian"
+
+    invalid = json.loads((base / "v31_d1_03_diurnal_kernel_guarded_oof.json").read_text())
+    invalid["model"]["ensemble"]["min_member_weight"] = 0.6
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(invalid).encode())
+    invalid = json.loads((base / "v31_d1_02_ifs_3x3_mean_speed.json").read_text())
+    del invalid["data"]["ifs_oper_12z_snapshot"]
+    with pytest.raises(ValueError, match="spatial mean"):
+        parse_experiment_config(json.dumps(invalid).encode())
+    invalid = json.loads((base / "v31_d1_01_scalar_speed_interp.json").read_text())
+    del invalid["data"]["ifs_oper_12z_snapshot"]
+    del invalid["data"]["aifs_single_12z_snapshot"]
+    invalid["data"]["aifs_single_12z_causal_debias"] = False
+    with pytest.raises(ValueError, match="Scalar operational 12Z"):
+        parse_experiment_config(json.dumps(invalid).encode())

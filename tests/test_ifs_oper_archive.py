@@ -602,3 +602,66 @@ def test_causal_aifs_affine_debias_mode_config_validation():
     invalid["data"]["aifs_single_12z_causal_debias_mode"] = "quadratic"
     with pytest.raises(ValueError):
         parse_experiment_config(json.dumps(invalid).encode())
+
+
+def test_oper_scalar_speed_interp_preserves_speed_under_direction_rotation(tmp_path, monkeypatch, snapshots):
+    monkeypatch.setattr(oper, "AIFS_CACHE", tmp_path)
+    speeds = {24: 2., 30: 6., 36: 6., 42: 9., 48: 4., 54: 5.}
+    directions = {24: 1., 30: 1., 36: -1., 42: -1., 48: 1., 54: 1.}
+    for lead in oper.AIFS_LEADS:
+        row = _row(lead)
+        row["key"] = oper.object_key(TARGET, lead, "aifs-single")
+        row["wind"] = np.tile([speeds[lead] * directions[lead], 0.], (3, 3, 1)).tolist()
+        path = oper.tile_path(TARGET, lead, "aifs-single")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(row))
+    digest = oper.freeze_archive(TARGET, STOP, "aifs-single")["snapshot"]
+    default = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single")
+    disabled = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single",
+                                      scalar_speed_interp=False)
+    np.testing.assert_array_equal(default, disabled)
+    enabled = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single",
+                                     scalar_speed_interp=True)
+    np.testing.assert_array_equal(enabled[..., :2], default[..., :2])
+    leads = np.asarray(oper.AIFS_LEADS, dtype=float)
+    native_speed = np.asarray([speeds[lead] for lead in oper.AIFS_LEADS])
+    np.testing.assert_allclose(enabled[0, 6:30, 2], np.interp(np.arange(28, 52), leads, native_speed))
+    # f33 lies midway between opposite f30/f36 vectors: linear (u, v) cancels while scalar speed stays 6.
+    midpoint = 6 + (33 - 28)
+    assert np.hypot(default[0, midpoint, 0], default[0, midpoint, 1]) == pytest.approx(0., abs=1e-12)
+    assert enabled[0, midpoint, 2] == pytest.approx(6.)
+    assert np.isnan(enabled[0, :6]).all() and np.isnan(enabled[0, 30:]).all()
+
+
+def test_oper_spatial_mean_speed_uses_3x3_mean_and_keeps_center_vectors(tmp_path, monkeypatch, snapshots):
+    monkeypatch.setattr(oper, "CACHE", tmp_path)
+    means, centers = [], []
+    for lead in oper.LEADS:
+        row = _row(lead)
+        tile = np.zeros((3, 3, 2))
+        tile[0, 0, 0] = 10.
+        tile[1, 1, 0] = float(lead)
+        tile[2, 2, 1] = 3.
+        row["wind"] = tile.tolist()
+        path = oper.tile_path(TARGET, lead)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(row))
+        speeds = np.hypot(tile[..., 0], tile[..., 1])
+        means.append(speeds[np.isfinite(speeds)].mean())
+        centers.append(float(np.hypot(*tile[1, 1])))
+    digest = oper.freeze_archive(TARGET, STOP)["snapshot"]
+    default = oper.load_oper_context(digest, oper.GRID, TARGET, STOP)
+    disabled = oper.load_oper_context(digest, oper.GRID, TARGET, STOP,
+                                      scalar_speed_interp=False, spatial_mean_speed=False)
+    np.testing.assert_array_equal(default, disabled)
+    spatial = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, spatial_mean_speed=True)
+    scalar = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, scalar_speed_interp=True)
+    assert spatial.shape == (1, 36, 3)
+    np.testing.assert_array_equal(spatial[..., :2], default[..., :2])
+    leads = np.asarray(oper.LEADS, dtype=float)
+    np.testing.assert_allclose(spatial[0, 6:30, 2], np.interp(np.arange(28, 52), leads, means))
+    np.testing.assert_allclose(scalar[0, 6:30, 2], np.interp(np.arange(28, 52), leads, centers))
+    assert not np.allclose(spatial[0, 6:30, 2], scalar[0, 6:30, 2])
+    assert np.isnan(spatial[0, :6]).all() and np.isnan(spatial[0, 30:]).all()
+    with pytest.raises(ValueError, match="spatial mean"):
+        oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single", spatial_mean_speed=True)

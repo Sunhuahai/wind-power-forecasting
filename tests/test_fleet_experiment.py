@@ -660,3 +660,34 @@ def test_point_quantile_ensemble_calibration_is_registered_training_only():
     for fold in folds:
         assert fold.training.stop + STEPS_PER_DAY <= fold.prediction.start
         assert fold.prediction.stop - fold.prediction.start == 42 * STEPS_PER_DAY
+
+
+def test_fit_fleet_blend_min_member_weight_clamps_and_validates():
+    from windpower.fleet.models import fit_fleet_blend
+
+    y = np.full(2 * STEPS_PER_DAY, 100.)
+    candidates = np.column_stack((y - 10, y - 50))
+    free, complete = fit_fleet_blend(y, candidates, 120.)
+    assert complete == 2
+    np.testing.assert_allclose(free, [1., 0.], atol=1e-4)
+    default = fit_fleet_blend(y, candidates, 120., min_member_weight=0.0)
+    np.testing.assert_array_equal(default[0], free)
+    clamped, _ = fit_fleet_blend(y, candidates, 120., min_member_weight=0.25)
+    np.testing.assert_allclose(clamped, [0.75, 0.25], atol=1e-4)
+    assert sum(clamped) == pytest.approx(1.0)
+    for bad in (-0.01, 0.51, float("nan"), True):
+        with pytest.raises(ValueError, match="min_member_weight"):
+            fit_fleet_blend(y, candidates, 120., min_member_weight=bad)
+
+
+def test_ensemble_min_member_weight_is_audited(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    alternate = config["model"] | {"type": "day_ridge", "params": {"alpha": 100.}}
+    config["model"]["ensemble"] = {"block_days": 1, "folds": 2, "members": [alternate],
+                                   "min_member_weight": 0.25}
+    output = tmp_path / "guarded_ensemble"
+    _invoke_run(config, path, output)
+    calibration = json.loads((output / "manifest.json").read_text())["fits"][0]["ensemble_calibration"]
+    assert calibration["min_member_weight"] == 0.25
+    assert sum(calibration["weights"]) == pytest.approx(1.0)
+    assert all(0.25 - 1e-9 <= weight <= 0.75 + 1e-9 for weight in calibration["weights"])
