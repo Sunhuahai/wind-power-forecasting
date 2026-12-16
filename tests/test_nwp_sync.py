@@ -241,3 +241,20 @@ def test_health_requires_all_p0_sources_and_compliant_cutoff(isolated):
     assert report["healthy"] is False
     aifs18 = [row for row in report["sources"] if row["source"] == "aifs_single_18z"][0]
     assert aifs18["missing_leads"] == [18] and aifs18["complete"] is False
+
+
+def test_publish_db_keeps_aifs_18z_in_its_own_model(monkeypatch):
+    from windpower.fleet import ifs_oper_store as store
+
+    published = []
+
+    def publish(model, digest, rows):
+        published.append((model, len(rows)))
+        return len(rows)
+
+    monkeypatch.setattr(store, "publish_snapshot", publish)
+    rows = [(TARGET.isoformat(), lead, _row(TARGET, lead, "aifs-single-18z"))
+            for lead in oper.AIFS_18Z_LEADS]
+    out = nwp_sync._publish_db({"aifs_single_18z": rows})
+    assert out["aifs_single_18z"]["model"] == "aifs-single-18z"
+    assert published == [("aifs-single-18z", 6)]

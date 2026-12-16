@@ -117,7 +117,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 or document["data"]["gfs"]["cycle_utc"] != 18
                 or not any(model["type"] == "day_transformer" for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
-    operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys()
+    operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot",
+                   "aifs_single_18z_snapshot"} & document["data"].keys()
     if operational and (task != "day_ahead" or "ifs_ens" not in document["data"]):
         raise ValueError("Operational 12Z wind requires a D+1 IFS ENS baseline")
     if document["data"].get("ifs_oper_12z_bounded_delta", False) and (
@@ -128,6 +129,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         task != "day_ahead" or "aifs_single_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
     ):
         raise ValueError("Causal AIFS 12Z debias requires D+1 IFS ENS and a pinned aifs_single_12z_snapshot")
+    if document["data"].get("aifs_single_18z_causal_debias", False) and (
+        task != "day_ahead" or "aifs_single_18z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
+    ):
+        raise ValueError("Causal AIFS 18Z debias requires D+1 IFS ENS and a pinned aifs_single_18z_snapshot")
     if "aifs_single_12z_causal_debias_mode" in document["data"] and (
         not document["data"].get("aifs_single_12z_causal_debias", False)
     ):
@@ -183,13 +188,16 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task not in ("day_ahead", "medium_term"):
             raise ValueError("Local IFS wind correction requires D+1 or medium D+4 forecasts")
+        aifs_blend_ready = any(
+            document["data"].get(f"{source}_snapshot")
+            and document["data"].get(f"{source}_causal_debias", False)
+            for source in ("aifs_single_12z", "aifs_single_18z")
+        )
         if ifs.get("local_wind_aifs_blend", False) and (
-            task != "day_ahead" or not ifs.get("local_wind_correction", False)
-            or "aifs_single_12z_snapshot" not in document["data"]
-            or not document["data"].get("aifs_single_12z_causal_debias", False)
+            task != "day_ahead" or not ifs.get("local_wind_correction", False) or not aifs_blend_ready
         ):
             raise ValueError(
-                "Local wind AIFS blending requires D+1 local wind correction, debiased AIFS 12Z and its snapshot")
+                "Local wind AIFS blending requires D+1 local wind correction, debiased AIFS and its snapshot")
         if ifs.get("local_wind_kernel", "hard") != "hard" and not ifs.get("local_wind_correction", False):
             raise ValueError("Local wind kernel requires local wind correction")
         if "site_wind_model" in ifs:
@@ -234,7 +242,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                 raise ValueError("OOF local wind blending requires enough training days for chronological folds")
         if ifs.get("reference_drop_operational", False) and (
             "local_wind_blend" not in ifs
-            or not ({"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot"} & document["data"].keys())
+            or not ({"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot",
+                     "aifs_single_18z_snapshot"} & document["data"].keys())
         ):
             raise ValueError("Dropping operational 12Z from the reference requires local wind blending and 12Z")
         expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)

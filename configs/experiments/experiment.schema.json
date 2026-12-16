@@ -171,6 +171,10 @@
           "type": "string",
           "pattern": "^[a-f0-9]{64}$"
         },
+        "aifs_single_18z_snapshot": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
         "ifs_oper_12z_snapshot": {
           "type": "string",
           "pattern": "^[a-f0-9]{64}$"
@@ -644,6 +648,10 @@
             "affine"
           ],
           "default": "scalar"
+        },
+        "aifs_single_18z_causal_debias": {
+          "type": "boolean",
+          "default": false
         },
         "ifs_oper_12z_causal_debias": {
           "type": "boolean",
@@ -1180,7 +1188,8 @@
           "items": {
             "enum": [
               "ifs_oper_12z",
-              "aifs_single_12z"
+              "aifs_single_12z",
+              "aifs_single_18z"
             ]
           },
           "default": []
@@ -1197,7 +1206,8 @@
               "items": {
                 "enum": [
                   "ifs_oper_12z",
-                  "aifs_single_12z"
+                  "aifs_single_12z",
+                  "aifs_single_18z"
                 ]
               }
             }

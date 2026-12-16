@@ -48,3 +48,28 @@ def test_versioned_tiles_deduplicate_and_rollback():
                 store._read(cursor, "ifs", "0"*64)
         finally:
             transaction.rollback()
+
+
+@pytest.mark.skipif(os.getenv("WINDPOWER_TEST_DB") != "1", reason="Requires local TimescaleDB")
+def test_aifs_18z_snapshot_is_isolated_from_12z_model():
+    target = date(2025, 11, 1)
+    issued, _, cutoff = day_times(target, 18)
+    row = [target.isoformat(), 18, {
+        "key": object_key(target, 18, "aifs-single-18z"), "grid": list(GRID),
+        "issued": issued.isoformat(), "modified": cutoff.isoformat(),
+        "etag": "synthetic", "ranges": {"100u": [0, 9], "100v": [10, 19]},
+        "sha256": {"100u": "c" * 64, "100v": "d" * 64},
+        "wind": np.ones((3, 3, 2)).tolist(),
+    }]
+    digest = _digest([row])
+    with local_database().connect() as conn, conn.connection.cursor() as cursor:
+        transaction = conn.begin()
+        try:
+            assert store._publish(cursor, "aifs-single-18z", digest, [row]) == 1
+            assert store._read(cursor, "aifs-single-18z", digest) == [row]
+            with pytest.raises(ValueError, match="No registered"):
+                store._read(cursor, "aifs-single", digest)
+            with pytest.raises(ValueError, match="No registered"):
+                store._read(cursor, "ifs", digest)
+        finally:
+            transaction.rollback()

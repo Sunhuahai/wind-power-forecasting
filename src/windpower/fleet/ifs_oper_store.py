@@ -1,4 +1,4 @@
-"""Immutable ECMWF 12Z snapshots in the local TimescaleDB research schema."""
+"""Immutable ECMWF 12Z/18Z snapshots in the local TimescaleDB research schema."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -30,7 +30,8 @@ def _ensure_tables(cursor):
     cursor.execute("CREATE SCHEMA IF NOT EXISTS research_nwp")
     cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS {TILES} (
-            model text NOT NULL CHECK (model IN ('ifs', 'aifs-single')),
+            model text NOT NULL CONSTRAINT fleet_ecmwf_12z_tiles_model_check
+                CHECK (model IN ('ifs', 'aifs-single', 'aifs-single-18z')),
             issued_at timestamptz NOT NULL,
             lead_hour smallint NOT NULL,
             tile_sha256 text NOT NULL CHECK (length(tile_sha256) = 64),
@@ -43,6 +44,17 @@ def _ensure_tables(cursor):
         SELECT create_hypertable('{TILES}', 'issued_at', chunk_time_interval => INTERVAL '90 days',
                                  if_not_exists => TRUE, create_default_indexes => FALSE)
     """)
+    # Existing databases predate the AIFS 18Z snapshot source; widen the model check in place.
+    definition = cursor.execute("""
+        SELECT pg_get_constraintdef(oid) FROM pg_constraint
+        WHERE conrelid = to_regclass(%s) AND conname = 'fleet_ecmwf_12z_tiles_model_check'
+    """, (TILES,)).fetchone()
+    if definition is None or "'aifs-single-18z'" not in definition[0]:
+        cursor.execute(f"ALTER TABLE {TILES} DROP CONSTRAINT IF EXISTS fleet_ecmwf_12z_tiles_model_check")
+        cursor.execute(f"""
+            ALTER TABLE {TILES} ADD CONSTRAINT fleet_ecmwf_12z_tiles_model_check
+            CHECK (model IN ('ifs', 'aifs-single', 'aifs-single-18z'))
+        """)
     cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS {MEMBERS} (
             snapshot text NOT NULL CHECK (length(snapshot) = 64),

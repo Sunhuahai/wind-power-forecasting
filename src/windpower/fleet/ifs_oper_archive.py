@@ -282,9 +282,9 @@ def freeze_archive(first, stop, model="ifs"):
 
 def load_oper_context(snapshot, grid, first, stop, model="ifs", *, scalar_speed_interp=False,
                       spatial_mean_speed=False):
-    """Return 12Z central U, V, speed. Missing leads never borrow another cycle."""
+    """Return operational central U, V, speed. Missing leads never borrow another cycle."""
     if tuple(grid) != GRID or not TRAIN_START <= first < stop <= VALIDATION_STOP:
-        raise ValueError("ECMWF 12Z only supports the registered validation grid and period")
+        raise ValueError("ECMWF operational only supports the registered validation grid and period")
     if spatial_mean_speed and model != "ifs":
         raise ValueError("ECMWF 12Z 3x3 spatial mean speed is registered only for IFS")
     _, leads = archive_settings(model)
@@ -305,10 +305,11 @@ def load_oper_context(snapshot, grid, first, stop, model="ifs", *, scalar_speed_
             elif scalar_speed_interp:
                 scalar_speed[day, index] = np.hypot(tile[1, 1, 0], tile[1, 1, 1])
     if not np.isfinite(native).any():
-        raise ValueError("No overlapping ECMWF 12Z forecast data")
-    # Local 00:00–23:00 = f028–051. Keep non-target context masked.
+        raise ValueError("No overlapping ECMWF operational forecast data")
+    # Local 00:00–23:00 starts at lead 40 - cycle (f028 for 12Z, f022 for 18Z).
+    start_lead = 40 - model_cycle(model)
     step = leads[1] - leads[0]
-    lower, part = np.divmod(np.arange(28, 52) - leads[0], step)
+    lower, part = np.divmod(np.arange(start_lead, start_lead + 24) - leads[0], step)
     before, after = native[:, lower], native[:, lower + (part > 0)]
     uv = before + (after - before) * (part[None, :, None] / step)
     out = np.full((len(native), len(GFS_CONTEXT_HOURS), 3), np.nan)

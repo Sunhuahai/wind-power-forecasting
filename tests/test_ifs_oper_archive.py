@@ -665,3 +665,35 @@ def test_oper_spatial_mean_speed_uses_3x3_mean_and_keeps_center_vectors(tmp_path
     assert np.isnan(spatial[0, :6]).all() and np.isnan(spatial[0, 30:]).all()
     with pytest.raises(ValueError, match="spatial mean"):
         oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single", spatial_mean_speed=True)
+
+
+def test_aifs_18z_freeze_uses_independent_model_and_target_hours(tmp_path, monkeypatch, snapshots):
+    monkeypatch.setattr(oper, "AIFS_18Z_CACHE", tmp_path)
+    issued, _, cutoff = day_times(TARGET, 18)
+    for lead in oper.AIFS_18Z_LEADS:
+        row = {
+            "key": oper.object_key(TARGET, lead, "aifs-single-18z"),
+            "grid": oper.GRID,
+            "issued": issued.isoformat(),
+            "modified": cutoff.isoformat(),
+            "ranges": {"100u": [0, 19], "100v": [20, 39]},
+            "etag": "etag",
+            "sha256": {"100u": "a" * 64, "100v": "b" * 64},
+            "wind": np.tile([float(lead), 0.], (3, 3, 1)).tolist(),
+        }
+        path = oper.tile_path(TARGET, lead, "aifs-single-18z")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(row))
+    frozen = oper.freeze_archive(TARGET, STOP, "aifs-single-18z")
+    digest = frozen["snapshot"]
+    assert frozen["tiles"] == 6
+    assert ("aifs-single-18z", digest) in snapshots
+    assert ("aifs-single", digest) not in snapshots
+    data = oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single-18z")
+    assert data.shape == (1, 36, 3)
+    np.testing.assert_allclose(data[0, 6, 0], 22.)   # local 00:00 = lead 22h from D-2 18Z
+    np.testing.assert_allclose(data[0, 29, 0], 45.)  # local 23:00 = lead 45h from D-2 18Z
+    np.testing.assert_allclose(data[0, 6:30, 2], np.arange(22., 46.))
+    assert np.isnan(data[0, :6]).all() and np.isnan(data[0, 30:]).all()
+    with pytest.raises(KeyError):
+        oper.load_oper_context(digest, oper.GRID, TARGET, STOP, "aifs-single")

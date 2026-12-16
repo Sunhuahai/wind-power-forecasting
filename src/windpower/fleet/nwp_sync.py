@@ -343,7 +343,7 @@ def _publish_db(downloaded_rows):
         spec = SOURCE_REGISTRY[source_name]
         if spec.backend != "oper":
             continue
-        db_model = "ifs" if spec.model == "ifs" else "aifs-single"
+        db_model = spec.model
         ordered = sorted(rows, key=lambda item: (item[0], item[1]))
         digest = hashlib.sha256(canonical_bytes(ordered)).hexdigest()
         inserted = publish_snapshot(db_model, digest, ordered)

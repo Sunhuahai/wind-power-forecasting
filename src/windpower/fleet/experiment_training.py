@@ -391,7 +391,7 @@ def _transformer_turbine_channels(config, weather_width, sequence_width):
         return (), weather_width
     model = config.document["model"]
     data = config.document["data"]
-    order = [source for source in ("ifs_oper_12z", "aifs_single_12z") if data.get(f"{source}_snapshot")]
+    order = [source for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z") if data.get(f"{source}_snapshot")]
     kept = list(order)
     if model.get("drop_operational_12z", False):
         kept = []
@@ -613,7 +613,7 @@ def fit_day_ahead(
         drop_channels = channels
         reference_drop_operational = bool(ifs.get("reference_drop_operational", False))
         if reference_drop_operational:
-            operational = sum(3 for source in ("ifs_oper_12z", "aifs_single_12z")
+            operational = sum(3 for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z")
                               if document["data"].get(f"{source}_snapshot"))
             if operational == 0 or ifs_weather.shape[-1] <= channels + operational:
                 raise ValueError("Dropping operational 12Z from the reference requires pinned 12Z channels")
@@ -787,7 +787,7 @@ def _ifs_channel_layout(config):
         base += 6
     if ifs.get("cross_source_physics", False):
         base += 5
-    operational = 3 * sum(1 for source in ("ifs_oper_12z", "aifs_single_12z")
+    operational = 3 * sum(1 for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z")
                           if data.get(f"{source}_snapshot"))
     site_model = ifs.get("site_wind_model", {})
     params = site_model.get("params", {})
@@ -821,7 +821,7 @@ def _drop_operational_12z_channels(config, ifs_weather):
     if sources:
         if total not in (base + operational + local, base + operational):
             raise ValueError("IFS weather channel layout does not match operational 12Z slicing")
-        order = [source for source in ("ifs_oper_12z", "aifs_single_12z")
+        order = [source for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z")
                  if data.get(f"{source}_snapshot")]
         unknown = [source for source in sources if source not in order]
         if unknown:
@@ -863,7 +863,7 @@ def _split_operational_12z_bypass(config, ifs_weather):
         if len(flagged) == 1:
             model = flagged[0]
     requested = model.get("pointwise_bypass_12z", False)
-    order = [source for source in ("ifs_oper_12z", "aifs_single_12z")
+    order = [source for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z")
              if data.get(f"{source}_snapshot")]
     if requested is True:
         wanted = set(order)
