@@ -1,5 +1,5 @@
 [Unit]
-Description=广西十机日前 NWP P0 每日自动采集
+Description=广西十机日前 NWP 每日自动采集（P0 核心 + P1/P2 前瞻扩展）
 Documentation=file:///home/venti/Projects/wind-power-forecasting/docs/部署与工程/每日气象自动采集.md
 After=network-online.target
 Wants=network-online.target

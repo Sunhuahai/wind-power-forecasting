@@ -1,5 +1,5 @@
 [Unit]
-Description=广西十机日前 NWP P0 每日定时采集（05:00/07:30/08:15/08:30 CST）
+Description=广西十机日前 NWP 每日定时采集（P0 核心 + P1/P2 扩展；05:00/07:30/08:15/08:30 CST）
 
 [Timer]
 OnCalendar=*-*-* 05:00:00

@@ -297,14 +297,15 @@ def calibrate_ultra_residual_cmd(config: Path, receipt: Path, half_life_hours: f
 def sync_nwp(
     dry_run: Annotated[bool, typer.Option('--dry-run', help='仅打印拉取计划，不写盘也不联网')] = False,
     health_check: Annotated[bool, typer.Option('--health', help='检查当日目标日 D+1 的 P0 必选源是否齐备合规')] = False,
-    sources: str | None = typer.Option(None, '--sources', help='源列表，如 aifs18 或逗号分隔；默认全部 P0'),
+    group: str | None = typer.Option(None, '--group', help='按源组选择：p0/p1/p2/extended/all/experimental'),
+    sources: str | None = typer.Option(None, '--sources', help='源列表，如 aifs18 或逗号分隔；默认全部已稳定接入源'),
     start: str | None = typer.Option(None, '--start', help='回补起始目标日 YYYY-MM-DD'),
     stop_exclusive: str | None = typer.Option(None, '--stop-exclusive', help='回补结束目标日 YYYY-MM-DD，不含'),
     workers: int = typer.Option(3, '--workers', help='并发下载线程数 1–12'),
     db: Annotated[bool, typer.Option('--db', help='将新拉取合规瓦片幂等登记到本机 TimescaleDB 底层表')] = False,
     today: str | None = typer.Option(None, '--today', help='回放/测试用北京时间今日 YYYY-MM-DD，默认当前 CST 日期'),
 ):
-    """每日增量采集或历史回补广西日前 P0 NWP，并维护本地状态账本。"""
+    """每日增量采集或历史回补广西日前 P0 核心与 P1/P2 前瞻 NWP，并维护本地状态账本。"""
     from datetime import date
     from windpower.fleet import nwp_sync
 
@@ -315,7 +316,7 @@ def sync_nwp(
                 raise typer.BadParameter('--health 不能与 --dry-run/--start/--stop-exclusive/--db 同用')
             report = nwp_sync.health_report(today_date)
             emit(report)
-            raise typer.Exit(code=0 if report['healthy'] else 1)
+            raise typer.Exit(code=0 if report['p0_healthy'] else 1)
         if (start is None) != (stop_exclusive is None):
             raise typer.BadParameter('--start 与 --stop-exclusive 必须同时提供')
         if start is not None:
@@ -329,7 +330,12 @@ def sync_nwp(
         else:
             targets = nwp_sync.default_targets(today_date)
             mode, primary = 'incremental', today_date + nwp_sync.DAY
-        selected = nwp_sync.parse_sources(sources)
+        if group is not None and sources is not None:
+            raise typer.BadParameter('--group 与 --sources 不能同时提供')
+        if group is not None:
+            selected = nwp_sync.parse_group(group)
+        else:
+            selected = nwp_sync.parse_sources(sources)
         if not 1 <= workers <= 12:
             raise typer.BadParameter('--workers 必须在 1–12 之间')
         summary = nwp_sync.sync_window(
@@ -339,8 +345,16 @@ def sync_nwp(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     emit(summary)
-    if not dry_run and summary['counts']['error']:
-        raise typer.Exit(code=1)
+    if not dry_run:
+        p0_selected = [name for name in selected
+                       if nwp_sync.SOURCE_REGISTRY[name].group == 'p0']
+        if p0_selected:
+            failed = any(slot['status'] == 'error' and slot['source'] in p0_selected
+                         for slot in summary['slots'])
+        else:
+            failed = bool(summary['counts']['error'])
+        if failed:
+            raise typer.Exit(code=1)
 
 
 if __name__=='__main__':app()

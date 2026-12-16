@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from windpower.cli import app
 from windpower.fleet import ifs_oper_archive as oper
+from windpower.fleet import nwp_extended as ext
 from windpower.fleet import nwp_sync
 from windpower.fleet.data import day_times
 
@@ -42,6 +43,11 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(oper, "CACHE", tmp_path / "ifs_oper_12z")
     monkeypatch.setattr(oper, "AIFS_CACHE", tmp_path / "aifs_single_12z")
     monkeypatch.setattr(oper, "AIFS_18Z_CACHE", tmp_path / "aifs_single_18z")
+    monkeypatch.setattr(ext, "GFS_18Z_CACHE", tmp_path / "gfs_18z_sync")
+    monkeypatch.setattr(ext, "GEFS_18Z_CACHE", tmp_path / "gefs_18z_sync")
+    monkeypatch.setattr(ext, "IFS_ENS_00Z_CACHE", tmp_path / "ifs_ens_00z_sync")
+    monkeypatch.setattr(ext, "AIFS_ENS_12Z_CACHE", tmp_path / "aifs_ens_12z_sync")
+    monkeypatch.setattr(ext, "AIGFS_12Z_CACHE", tmp_path / "aigfs_12z_sync")
     monkeypatch.setattr(nwp_sync, "SYNC_DIR", tmp_path / "nwp_sync")
     return tmp_path
 
