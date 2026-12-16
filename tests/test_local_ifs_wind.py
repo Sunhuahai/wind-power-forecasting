@@ -536,6 +536,146 @@ def test_local_wind_aifs_blend_uses_target_hours_and_falls_back(monkeypatch):
     assert "local_wind_aifs_blend" not in off_audit
 
 
+def test_local_wind_aifs_laf_blend_uses_25pct_each_and_falls_back(monkeypatch):
+    raw = json.loads(Path("configs/experiments/v33_d1_02_laf_analogue_blend.json").read_text())
+    assert parse_experiment_config(json.dumps(raw).encode()).document["data"]["ifs_ens"]["local_wind_aifs_blend"] == "laf"
+    raw_bool = json.loads(json.dumps(raw))
+    raw_bool["data"]["ifs_ens"]["local_wind_aifs_blend"] = True
+    assert parse_experiment_config(json.dumps(raw_bool).encode()).document["data"]["ifs_ens"]["local_wind_aifs_blend"] is True
+    invalid = json.loads(json.dumps(raw))
+    invalid["data"]["ifs_ens"]["local_wind_aifs_blend"] = "latest"
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(invalid).encode())
+    for mutate in (
+        lambda c: (c["data"].pop("aifs_single_18z_snapshot"),
+                   c["data"].__setitem__("aifs_single_18z_causal_debias", False)),
+        lambda c: c["data"].__setitem__("aifs_single_18z_causal_debias", False),
+    ):
+        bad = json.loads(json.dumps(raw))
+        mutate(bad)
+        with pytest.raises(ValueError, match="LAF"):
+            parse_experiment_config(json.dumps(bad).encode())
+
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 3)
+    days = 2
+    ensemble = np.zeros((days, 36, 9), dtype=float)
+    ensemble[..., :6] = 10.
+    original = ensemble.copy()
+    aifs12 = np.zeros((days, 36, 3), dtype=float)
+    aifs18 = np.zeros((days, 36, 3), dtype=float)
+    aifs12[:, 6:30, :] = 20.
+    aifs18[:, 6:30, :] = 30.
+    aifs12[0, 10, :] = np.nan  # 12Z missing: use ENS 0.5 + 18Z 0.5.
+    aifs18[0, 11, 2] = np.nan  # Any missing channel excludes 18Z for the hour.
+    aifs12[0, 12, :] = np.nan
+    aifs18[0, 12, :] = np.nan  # Both missing: pure ENS.
+    captured = []
+
+    def fake_local(ifs, nacelle, *, issue_days_before=1):
+        captured.append(ifs.copy())
+        return np.zeros((len(ifs), 36, 1))
+
+    monkeypatch.setattr(experiment, "local_ifs_wind", fake_local)
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (np.full((days * STEPS_PER_DAY, 10, 1), 8.), (0., 0.)))
+    data = raw["data"]
+    data["ifs_ens"].pop("site_wind_model")
+    data["ifs_ens"]["local_wind_aifs_blend"] = "laf"
+    corrected, _, audit = experiment._local_wind_correction(
+        data, (0., 0.), ensemble, None, start, end, 1, (), "base",
+        aifs_wind_12z=aifs12, aifs_wind_18z=aifs18)
+    blended = captured[-1]
+    expected = original[..., :6].copy()
+    expected[:, 6:30, :3] = 0.5 * original[:, 6:30, :3] + 0.25 * 20. + 0.25 * 30.
+    expected[0, 10, :3] = 0.5 * 10. + 0.5 * 30.
+    expected[0, 11, :3] = 0.5 * 10. + 0.5 * 20.
+    expected[0, 12, :3] = 10.
+    np.testing.assert_allclose(blended, expected)
+    np.testing.assert_equal(blended[:, :6], original[:, :6, :6])
+    np.testing.assert_equal(blended[:, 30:], original[:, 30:, :6])
+    assert audit["local_wind_aifs_blend"] == "laf"
+
+    data["ifs_ens"].pop("local_wind_aifs_blend")
+    _, _, off_audit = experiment._local_wind_correction(
+        data, (0., 0.), ensemble, None, start, end, 1, (), "base",
+        aifs_wind_12z=aifs12, aifs_wind_18z=aifs18)
+    np.testing.assert_array_equal(captured[-1], original[..., :6])
+    assert "local_wind_aifs_blend" not in off_audit
+
+
+def test_load_day_ahead_laf_passes_both_debiased_aifs_sources(monkeypatch):
+    raw = json.loads(Path("configs/experiments/v33_d1_02_laf_analogue_blend.json").read_text())
+    data = raw["data"]
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 3)
+    days = 2
+    ensemble = np.full((days, 36, 24), 5.)
+    captured = {}
+
+    def fake_local(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash, **kwargs):
+        captured.update(kwargs)
+        return ensemble_weather, weather_hash, {"local_wind_aifs_blend": "laf"}
+
+    def fake_oper(snapshot, grid, start, stop, model, **kwargs):
+        value = 20. if model == "aifs-single" else 30.
+        oper = np.full((days, 36, 3), np.nan)
+        oper[:, 6:30, :] = value
+        return oper
+
+    monkeypatch.setattr(experiment, "_local_wind_correction", fake_local)
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+    monkeypatch.setattr(experiment, "load_oper_context", fake_oper)
+    monkeypatch.setattr(experiment, "_causal_debias_oper",
+                        lambda oper, observed, start, stop, windows, mode="scalar": (oper, {}))
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (np.full((days * STEPS_PER_DAY, 10, 1), 8.), (24.75, 109.75)))
+    result = experiment._load_day_ahead(data, start, end)
+    assert result[7]["local_wind_aifs_blend"] == "laf"
+    assert np.all(captured["aifs_wind_12z"][:, 6:30, :] == 20.)
+    assert np.all(captured["aifs_wind_18z"][:, 6:30, :] == 30.)
+
+
+def test_medium_d4_oof_ensemble_weights_are_training_only_and_guarded(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    cfg = parse_experiment_config(Path("configs/experiments/v33_med_01_d4_oof_weights.json").read_bytes())
+    ensemble = cfg.document["model"]["ensemble"]
+    assert "frozen_weights_by_lead" not in ensemble and "frozen_weights" not in ensemble
+    assert ensemble["min_member_weight"] == 0.1
+    training_days = (cfg.windows.train_end_exclusive - cfg.windows.train_start).days
+    total_days = training_days + 4
+    steps = total_days * STEPS_PER_DAY
+    index = np.arange(steps, dtype=float)[:, None]
+    power = 1000. + 120. * np.sin(index / 17.) + np.arange(10)[None, :] * 5.
+    schedule = (training.FitWindow(slice(0, training_days * STEPS_PER_DAY), None,
+                                   slice(training_days * STEPS_PER_DAY, steps)),)
+
+    def fake_fit_day_ahead(config, power, weather, schedule, *, online=None, issue_days_before=1,
+                           sequence_weather=None, spatial_weather=None, ifs_weather=None, observed_wind=None):
+        if config.document["model"]["type"] == "lightgbm":
+            estimate = power.copy()
+        else:
+            estimate = power + 500.
+        return training.DayAheadForecast(estimate, None, [{}])
+
+    monkeypatch.setattr(training, "fit_day_ahead", fake_fit_day_ahead)
+    result = training._fit_ensemble(cfg, power, None, schedule, None, 4, None, None, None)
+    calibration = result.fits[0]["ensemble_calibration"]
+    assert calibration["weight_source"] == "training_oof_fit_fleet_blend"
+    assert calibration["min_member_weight"] == 0.1
+    assert calibration["oof_end_exclusive"] == cfg.windows.train_end_exclusive.isoformat()
+    weights = np.asarray(calibration["weights"])
+    assert len(weights) == 2 and np.all(weights >= 0.1 - 1e-12) and np.isclose(weights.sum(), 1.)
+    np.testing.assert_allclose(weights, [0.9, 0.1], atol=1e-6)
+
+    changed = power.copy()
+    changed[training_days * STEPS_PER_DAY:] = changed[training_days * STEPS_PER_DAY:] * 30. + 9000.
+    modified = training._fit_ensemble(cfg, changed, None, schedule, None, 4, None, None, None)
+    assert modified.fits[0]["ensemble_calibration"]["weights"] == calibration["weights"]
+
+
 def test_local_wind_aifs_blend_config_requires_debiased_aifs_and_correction():
     cfg = json.loads(Path("configs/experiments/v26_d1_03_oof_weights_aifs_debias.json").read_text())
     cfg["data"]["ifs_ens"]["local_wind_aifs_blend"] = True

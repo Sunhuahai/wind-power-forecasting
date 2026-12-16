@@ -1240,3 +1240,15 @@ IFS 通道布局：基础 12 通道（6 ENS + 6 3×3 spatial）；业务确定�
 2. **相对 V6 累计跃升 +1.806 pp**：从 V6 基线 59.557% / 85 日一路无泄漏推至 **61.363% / 95 日**（CI [+1.107, +2.733]，MAE −166.4 kW、RMSE −225.9 kW）。
 
 **最终判定：主控终审确认将 `v32_d1_02_aifs12z_18z_both` 晋级为新日前 Champion（61.363%、95/162，替代 V27 `v27_d1_02_ens_aifs_analogue`）。** 全部 V32 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`（共同 25,754/26,208 有效点、162/182 完整日），产物保存在本机 `runs/v32_d1_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 410 项、跳过 9 项（DB 契约测试单独 `WINDPOWER_TEST_DB=1` 通过 2 项）；`uv run python scripts/check_repository.py` 通过。
+
+## 32. V33 日前 LAF 相似日融合（97 日创新高）与中期 D+4 训练 OOF 成员权重（143 日全项超越 V6）
+
+1. **日前 V33（基于 V32 冠军 61.363% / 95 日）**：
+   - `v33_d1_01_laf_ifs3x3`：叠加 `oper_12z_scalar_speed_interp=true` 与 `ifs_oper_12z_spatial_mean=true`，结果 **61.308% / 95 日**（相对 V32 −0.055 pp `[−0.178, +0.058]`，MAE −13.2 / RMSE −20.4 / Bias +61.4 kW），不晋级。
+   - `v33_d1_02_laf_analogue_blend`：新增 `local_wind_aifs_blend="laf"`（目标 24 小时 `0.5·ENS + 0.25·AIFS12Z + 0.25·AIFS18Z`，单源缺测自动回退 0.5/0.5、双缺回退纯 ENS），结果 **61.353% / 97/162 达标日**（相对 V32 −0.010 pp `[−0.070, +0.043]`，但**达标日 95→97（+2/−0 零失守）**，且 MAE −10.3 kW、RMSE −15.3 kW、Bias +33.1 kW 全面改善；相对 V27 +0.203 pp `[+0.109, +0.297]`、95→97；相对 V6 +1.796 pp `[+1.129, +2.671]`、85→97）。按严格主指标均值门槛暂保留 V32（61.363%、95 日）为日前均值 Champion，同时将 `v33_d1_02` 列为最高达标日（97/162）帕累托并列候选；按止损未跑组合。
+2. **中期 D+4（`v33_med_01_d4_oof_weights`）**：
+   - 在 `v22_med_02_d4_deviation_blend` 上移除 V6 时代冻结权重，改用训练集 2×42 天 OOF（26 完整日）+ `min_member_weight=0.1` 护栏重估成员权重（D+4 LGBM/Trans 权重由 `[0.110, 0.890]` 调至 `[0.283, 0.717]`）。
+   - 结果：**57.298%、40% 政策达标日 143/162**，MAE **5932.5 kW**、RMSE **8279.8 kW**、Bias **−2597.4 kW**；相对中期 V6（56.835% / 141 日）+0.463 pp `[−0.405, +1.295]`、**达标日 141→143（+5/−3）**、MAE −337.3 kW、RMSE −572.7 kW、Bias +722.6 kW；相对 V22（57.287% / 140 日）+0.011 pp `[−0.428, +0.440]`、**达标日 140→143（+5/−2）**、MAE −97.4 kW、RMSE −200.0 kW、Bias +298.4 kW。虽 7 天块 CI 仍跨零，但**首次在中期 D+4 实现准确率、40% 达标日、MAE、RMSE、Bias 五项指标全面超越 V6 与 V22**，更新为中期 D+4 当前最强验证候选。
+3. **超短期 V7 核查**：`v7_us_01_ifs_spatial_3x3_rolling`（75.219%、139/161）为单模型 `rolling_joint_gx`（无 `model.ensemble`），V15 已系统探尽 17 项通用变体，本轮不凑数，保持 V7。
+
+全部 V33 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`，产物保存在本机 `runs/v33_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 413 项、跳过 9 项；`uv run python scripts/check_repository.py` 通过。

@@ -251,7 +251,7 @@ _causal_debias_aifs = _causal_debias_oper
 
 
 def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash,
-                           *, aifs_wind=None):
+                           *, aifs_wind=None, aifs_wind_12z=None, aifs_wind_18z=None):
     """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
     scada = data["scada"]
     cutoff = stop - timedelta(days=lead + 1) + timedelta(hours=D1_CUTOFF.hour) - STEP
@@ -261,17 +261,46 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
     # The six ENS point statistics always precede the optional spatial channels.
     local_input = ensemble_weather[..., :6]
     audit = {}
-    if data["ifs_ens"].get("local_wind_aifs_blend", False):
-        if aifs_wind is None:
-            raise ValueError("Local wind AIFS blending requires debiased AIFS wind")
-        if aifs_wind.shape != (len(ensemble_weather), len(GFS_CONTEXT_HOURS), 3):
-            raise ValueError("Local wind AIFS blending requires aligned daily AIFS wind")
-        local_input = local_input.copy()
-        ens_target = local_input[:, 6:30, :3]
-        aifs_target = aifs_wind[:, 6:30, :3]
-        finite = np.isfinite(aifs_target).all(axis=-1, keepdims=True)
-        local_input[:, 6:30, :3] = np.where(finite, 0.5 * ens_target + 0.5 * aifs_target, ens_target)
-        audit["local_wind_aifs_blend"] = True
+    blend_mode = data["ifs_ens"].get("local_wind_aifs_blend", False)
+    if blend_mode:
+        if blend_mode == "laf":
+            sources = [source for source in (aifs_wind_12z, aifs_wind_18z) if source is not None]
+            if not sources:
+                raise ValueError("Local wind AIFS LAF blending requires debiased AIFS wind")
+            for source in sources:
+                if source.shape != (len(ensemble_weather), len(GFS_CONTEXT_HOURS), 3):
+                    raise ValueError("Local wind AIFS blending requires aligned daily AIFS wind")
+            local_input = local_input.copy()
+            target = local_input[:, 6:30, :3].copy()
+            aifs12 = aifs_wind_12z[:, 6:30, :3] if aifs_wind_12z is not None else None
+            aifs18 = aifs_wind_18z[:, 6:30, :3] if aifs_wind_18z is not None else None
+            finite12 = (np.isfinite(aifs12).all(axis=-1) if aifs12 is not None
+                        else np.zeros(target.shape[:2], dtype=bool))
+            finite18 = (np.isfinite(aifs18).all(axis=-1) if aifs18 is not None
+                        else np.zeros(target.shape[:2], dtype=bool))
+            both = finite12 & finite18
+            only12 = finite12 & ~finite18
+            only18 = finite18 & ~finite12
+            blended = target.copy()
+            if both.any():
+                blended[both] = (0.5 * target[both] + 0.25 * aifs12[both] + 0.25 * aifs18[both])
+            if only12.any():
+                blended[only12] = 0.5 * target[only12] + 0.5 * aifs12[only12]
+            if only18.any():
+                blended[only18] = 0.5 * target[only18] + 0.5 * aifs18[only18]
+            local_input[:, 6:30, :3] = blended
+            audit["local_wind_aifs_blend"] = "laf"
+        else:
+            if aifs_wind is None:
+                raise ValueError("Local wind AIFS blending requires debiased AIFS wind")
+            if aifs_wind.shape != (len(ensemble_weather), len(GFS_CONTEXT_HOURS), 3):
+                raise ValueError("Local wind AIFS blending requires aligned daily AIFS wind")
+            local_input = local_input.copy()
+            ens_target = local_input[:, 6:30, :3]
+            aifs_target = aifs_wind[:, 6:30, :3]
+            finite = np.isfinite(aifs_target).all(axis=-1, keepdims=True)
+            local_input[:, 6:30, :3] = np.where(finite, 0.5 * ens_target + 0.5 * aifs_target, ens_target)
+            audit["local_wind_aifs_blend"] = True
     kernel = data["ifs_ens"].get("local_wind_kernel", "hard")
     if kernel == "hard":
         local = local_ifs_wind(local_input, wind[..., 0], issue_days_before=lead)
@@ -374,11 +403,13 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         aifs_wind = aifs_12z
     if data.get("ifs_ens", {}).get("local_wind_correction", False):
         blend_aifs = data["ifs_ens"].get("local_wind_aifs_blend", False)
-        if blend_aifs and aifs_wind is None:
+        if blend_aifs and aifs_wind is None and blend_aifs != "laf":
             raise ValueError("Local wind AIFS blending requires debiased AIFS wind")
         ensemble_weather, weather_hash, local_audit = _local_wind_correction(
             data, grid, ensemble_weather, power, start, stop, 1, site_windows, weather_hash,
-            aifs_wind=aifs_wind if blend_aifs else None)
+            aifs_wind=aifs_wind if blend_aifs else None,
+            aifs_wind_12z=aifs_12z if blend_aifs == "laf" else None,
+            aifs_wind_18z=aifs_18z if blend_aifs == "laf" else None)
         audit.update(local_audit)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit, observed_wind
 

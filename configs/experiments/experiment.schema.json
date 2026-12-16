@@ -545,7 +545,14 @@
               "default": false
             },
             "local_wind_aifs_blend": {
-              "type": "boolean",
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "const": "laf"
+                }
+              ],
               "default": false
             },
             "local_wind_kernel": {

@@ -193,11 +193,20 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             and document["data"].get(f"{source}_causal_debias", False)
             for source in ("aifs_single_12z", "aifs_single_18z")
         )
-        if ifs.get("local_wind_aifs_blend", False) and (
+        aifs_blend = ifs.get("local_wind_aifs_blend", False)
+        if not (isinstance(aifs_blend, bool) or aifs_blend == "laf"):
+            raise ValueError("Local wind AIFS blending must be a boolean or 'laf'")
+        if aifs_blend and (
             task != "day_ahead" or not ifs.get("local_wind_correction", False) or not aifs_blend_ready
         ):
             raise ValueError(
                 "Local wind AIFS blending requires D+1 local wind correction, debiased AIFS and its snapshot")
+        if aifs_blend == "laf" and not all(
+            document["data"].get(f"{source}_snapshot")
+            and document["data"].get(f"{source}_causal_debias", False)
+            for source in ("aifs_single_12z", "aifs_single_18z")
+        ):
+            raise ValueError("Local wind AIFS LAF blending requires both debiased AIFS 12Z and 18Z snapshots")
         if ifs.get("local_wind_kernel", "hard") != "hard" and not ifs.get("local_wind_correction", False):
             raise ValueError("Local wind kernel requires local wind correction")
         if "site_wind_model" in ifs:
