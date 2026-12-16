@@ -116,8 +116,8 @@ AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS = 28
 AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS = 14
 
 
-def _causal_debias_aifs(oper, observed_wind, start, stop, windows):
-    """Debias AIFS 12Z wind speed with fleet nacelle errors strictly before the issue cutoff.
+def _causal_debias_oper(oper, observed_wind, start, stop, windows):
+    """Debias operational 12Z wind speed with fleet nacelle errors strictly before the issue cutoff.
 
     Each target day only sees historical hourly pairs from the trailing 28 days
     ending before D-1 08:45 local time, and needs at least 14 valid days.
@@ -191,7 +191,12 @@ def _causal_debias_aifs(oper, observed_wind, start, stop, windows):
     return corrected, audit
 
 
-def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash):
+# Backward-compatible alias for the original AIFS-only entry point.
+_causal_debias_aifs = _causal_debias_oper
+
+
+def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash,
+                           *, aifs_wind=None):
     """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
     scada = data["scada"]
     cutoff = stop - timedelta(days=lead + 1) + timedelta(hours=D1_CUTOFF.hour) - STEP
@@ -199,8 +204,20 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
                                 ("nacelle_wind_speed_ms",), all_partitions=scada["partition"] is None,
                                 scada_cutoff=cutoff)
     # The six ENS point statistics always precede the optional spatial channels.
-    local = local_ifs_wind(ensemble_weather[..., :6], wind[..., 0], issue_days_before=lead)
+    local_input = ensemble_weather[..., :6]
     audit = {}
+    if data["ifs_ens"].get("local_wind_aifs_blend", False):
+        if aifs_wind is None:
+            raise ValueError("Local wind AIFS blending requires debiased AIFS 12Z wind")
+        if aifs_wind.shape != (len(ensemble_weather), len(GFS_CONTEXT_HOURS), 3):
+            raise ValueError("Local wind AIFS blending requires aligned daily AIFS 12Z wind")
+        local_input = local_input.copy()
+        ens_target = local_input[:, 6:30, :3]
+        aifs_target = aifs_wind[:, 6:30, :3]
+        finite = np.isfinite(aifs_target).all(axis=-1, keepdims=True)
+        local_input[:, 6:30, :3] = np.where(finite, 0.5 * ens_target + 0.5 * aifs_target, ens_target)
+        audit["local_wind_aifs_blend"] = True
+    local = local_ifs_wind(local_input, wind[..., 0], issue_days_before=lead)
     if settings := data["ifs_ens"].get("site_wind_model"):
         tile = None
         if settings["type"] == "graph":
@@ -221,7 +238,8 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                     use_observed_wind=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     observed_wind = None
-    if use_observed_wind or data.get("aifs_single_12z_causal_debias", False):
+    if (use_observed_wind or data.get("aifs_single_12z_causal_debias", False)
+            or data.get("ifs_oper_12z_causal_debias", False)):
         scada = data["scada"]
         observations, _ = read_scada_matrix(scada | {"turbines": data["turbines"]}, start, stop,
                                             ("nacelle_wind_speed_ms",),
@@ -238,6 +256,7 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
     ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash,
                                                                gfs_context=context)
+    aifs_wind = None
     for source, model in (("ifs_oper_12z", "ifs"), ("aifs_single_12z", "aifs-single")):
         snapshot = data.get(f"{source}_snapshot")
         if not snapshot:
@@ -258,17 +277,23 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         if source == "ifs_oper_12z" and data.get("ifs_oper_12z_bounded_delta", False):
             oper = _bounded_oper_delta(oper, ensemble_weather)
             audit["ifs_oper_12z_bounded_delta"] = True
-        if source == "aifs_single_12z" and data.get("aifs_single_12z_causal_debias", False):
+        if data.get(f"{source}_causal_debias", False):
             if observed_wind is None:
-                raise ValueError("Causal AIFS 12Z debias requires aligned observed nacelle wind")
-            oper, debias_audit = _causal_debias_aifs(oper, observed_wind, start.date(), stop.date(),
+                raise ValueError(f"Causal {source} 12Z debias requires aligned observed nacelle wind")
+            oper, debias_audit = _causal_debias_oper(oper, observed_wind, start.date(), stop.date(),
                                                      data["windows"])
-            audit["aifs_single_12z_causal_debias"] = debias_audit
+            audit[f"{source}_causal_debias"] = debias_audit
+        if source == "aifs_single_12z":
+            aifs_wind = oper
         weather_hash = hashlib.sha256((weather_hash + snapshot).encode()).hexdigest()
         ensemble_weather = np.concatenate((ensemble_weather, oper), axis=-1)
     if data.get("ifs_ens", {}).get("local_wind_correction", False):
+        blend_aifs = data["ifs_ens"].get("local_wind_aifs_blend", False)
+        if blend_aifs and aifs_wind is None:
+            raise ValueError("Local wind AIFS blending requires debiased AIFS 12Z wind")
         ensemble_weather, weather_hash, local_audit = _local_wind_correction(
-            data, grid, ensemble_weather, power, start, stop, 1, site_windows, weather_hash)
+            data, grid, ensemble_weather, power, start, stop, 1, site_windows, weather_hash,
+            aifs_wind=aifs_wind if blend_aifs else None)
         audit.update(local_audit)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit, observed_wind
 

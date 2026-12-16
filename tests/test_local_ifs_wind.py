@@ -487,3 +487,112 @@ def test_oof_member_weights_with_local_wind_blend_are_training_only(monkeypatch)
             == reference["weights"])
     assert not np.array_equal(modified.turbines_kw[(training_days + 1) * STEPS_PER_DAY:],
                               result.turbines_kw[(training_days + 1) * STEPS_PER_DAY:])
+
+
+def test_local_wind_aifs_blend_uses_target_hours_and_falls_back(monkeypatch):
+    raw = json.loads(Path("configs/experiments/v26_d1_03_oof_weights_aifs_debias.json").read_text())
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 3)
+    days = 2
+    ensemble = np.arange(days * 36 * 9, dtype=float).reshape(days, 36, 9) + 1.
+    original = ensemble.copy()
+    aifs = np.full((days, 36, 3), np.nan)
+    aifs[:, 6:30, :] = 100.
+    aifs[0, 10, :] = np.nan  # Missing target hour falls back to pure ENS.
+    aifs[1, 20, 2] = np.nan  # Any missing target channel falls back for the whole hour.
+    captured = []
+
+    def fake_local(ifs, nacelle, *, issue_days_before=1):
+        captured.append(ifs.copy())
+        return np.zeros((len(ifs), 36, 1))
+
+    monkeypatch.setattr(experiment, "local_ifs_wind", fake_local)
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (np.full((days * STEPS_PER_DAY, 10, 1), 8.), (0., 0.)))
+    data = raw["data"]
+    data["ifs_ens"].pop("site_wind_model")
+    data["ifs_ens"]["local_wind_aifs_blend"] = True
+    corrected, _, audit = experiment._local_wind_correction(
+        data, (0., 0.), ensemble, None, start, end, 1, (), "base", aifs_wind=aifs)
+    blended = captured[-1]
+    ens = original[..., :6]
+    expected = ens.copy()
+    finite = np.isfinite(aifs).all(axis=-1, keepdims=True)
+    expected[:, 6:30, :3] = np.where(
+        finite[:, 6:30], 0.5 * ens[:, 6:30, :3] + 0.5 * aifs[:, 6:30], ens[:, 6:30, :3])
+    assert blended.shape == (days, 36, 6)
+    np.testing.assert_allclose(blended, expected)
+    np.testing.assert_equal(blended[0, :6], ens[0, :6])
+    np.testing.assert_equal(blended[0, 30:], ens[0, 30:])
+    np.testing.assert_equal(blended[0, 10, :3], ens[0, 10, :3])
+    np.testing.assert_equal(blended[1, 20, :3], ens[1, 20, :3])
+    np.testing.assert_equal(ensemble, original)
+    np.testing.assert_equal(corrected[..., :-1], original)
+    assert audit["local_wind_aifs_blend"] is True
+
+    data["ifs_ens"].pop("local_wind_aifs_blend")
+    _, _, off_audit = experiment._local_wind_correction(
+        data, (0., 0.), ensemble, None, start, end, 1, (), "base", aifs_wind=aifs)
+    np.testing.assert_array_equal(captured[-1], ens)
+    assert "local_wind_aifs_blend" not in off_audit
+
+
+def test_local_wind_aifs_blend_config_requires_debiased_aifs_and_correction():
+    cfg = json.loads(Path("configs/experiments/v26_d1_03_oof_weights_aifs_debias.json").read_text())
+    cfg["data"]["ifs_ens"]["local_wind_aifs_blend"] = True
+    assert parse_experiment_config(json.dumps(cfg).encode()).document["data"]["ifs_ens"]["local_wind_aifs_blend"]
+    for mutate in (
+        lambda c: c["data"]["ifs_ens"].__setitem__("local_wind_correction", False),
+        lambda c: c["data"].__setitem__("aifs_single_12z_causal_debias", False),
+        lambda c: c["data"].pop("aifs_single_12z_snapshot"),
+    ):
+        bad = json.loads(json.dumps(cfg))
+        mutate(bad)
+        with pytest.raises(ValueError, match="Local wind AIFS blending|Causal AIFS 12Z debias"):
+            parse_experiment_config(json.dumps(bad).encode())
+
+
+def test_local_wind_aifs_blend_reads_debiased_aifs_without_future_leakage(monkeypatch):
+    raw = json.loads(Path("configs/experiments/v26_d1_03_oof_weights_aifs_debias.json").read_text())
+    data = raw["data"]
+    data["ifs_ens"].pop("site_wind_model")
+    data["ifs_ens"]["local_wind_aifs_blend"] = True
+    start, end = datetime(2025, 9, 1), datetime(2025, 10, 2)
+    days = (end - start).days
+    ensemble = np.full((days, 36, 12), 5.)
+    oper = np.full((days, 36, 3), np.nan)
+    oper[:, 6:30, :] = [3., 4., 6.]
+    observed = np.full((days * STEPS_PER_DAY, 10), 8.)
+    captured = []
+
+    def fake_local(ifs, nacelle, *, issue_days_before=1):
+        captured.append(ifs.copy())
+        return np.zeros((len(ifs), 36, 1))
+
+    monkeypatch.setattr(experiment, "local_ifs_wind", fake_local)
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+    monkeypatch.setattr(experiment, "load_oper_context", lambda *a, **kw: oper.copy())
+    seed = {"observed": observed}
+
+    def read_scada(config, left, right, fields, **kwargs):
+        return seed["observed"].copy()[..., None], (24.75, 109.75)
+
+    monkeypatch.setattr(experiment, "read_scada_matrix", read_scada)
+    baseline = experiment._load_day_ahead(data, start, end)
+    assert "local_wind_aifs_blend" in baseline[7]
+    blended = captured[-1]
+    assert blended.shape == (days, 36, 6)
+    np.testing.assert_equal(blended[:, :6], 5.)
+    np.testing.assert_equal(blended[:, 30:], 5.)
+    np.testing.assert_allclose(blended[:14, 6:30, :3], np.broadcast_to([4., 4.5, 5.5], (14, 24, 3)))
+    # Debiased AIFS speed equals observed 8 m/s from day 14 onward; u/v scale with speed.
+    np.testing.assert_allclose(blended[14:, 6:30, :3], np.broadcast_to([4.5, 31. / 6., 6.5], (days - 14, 24, 3)))
+
+    changed = observed.copy()
+    changed[((16 - 1) * 24 + 8) * 6:] += 25.
+    seed["observed"] = changed
+    experiment._load_day_ahead(data, start, end)
+    np.testing.assert_array_equal(captured[-1][:17], blended[:17])
+    assert not np.allclose(captured[-1][17, 6:30, :3], blended[17, 6:30, :3])

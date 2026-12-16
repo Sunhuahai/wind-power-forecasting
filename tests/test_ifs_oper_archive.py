@@ -404,3 +404,74 @@ def test_causal_aifs_debias_loads_only_aifs_channels_and_default_off_is_unchange
     np.testing.assert_equal(enabled[6][:, :6], baseline[6][:, :6])
     assert enabled[7]["aifs_single_12z_causal_debias"]["minimum_valid_days"] == 14
     assert enabled[7]["aifs_single_12z_causal_debias"]["mean_bias_ms"] == pytest.approx(2.)
+
+
+def test_causal_ifs_debias_config_requires_pinned_snapshot():
+    cfg = json.loads(Path("configs/experiments/v25_d1_01_lgbm_ifs_aifs12z.json").read_text())
+    cfg["data"]["ifs_oper_12z_causal_debias"] = True
+    assert parse_experiment_config(json.dumps(cfg).encode()).document["data"]["ifs_oper_12z_causal_debias"]
+    del cfg["data"]["ifs_oper_12z_snapshot"]
+    with pytest.raises(ValueError, match="Causal IFS 12Z debias"):
+        parse_experiment_config(json.dumps(cfg).encode())
+
+
+def test_causal_ifs_debias_only_changes_ifs_oper_and_is_causal(monkeypatch):
+    from datetime import datetime
+    from windpower.data.scada_grid import STEPS_PER_DAY
+    from windpower.fleet import experiment
+
+    source = Path("configs/experiments/v6_d1_01_ifs_ens_spatial_3x3.json")
+    data = json.loads(source.read_text())["data"] | {
+        "ifs_oper_12z_snapshot": "a" * 64, "aifs_single_12z_snapshot": "b" * 64,
+    }
+    start, end = datetime(2025, 9, 1), datetime(2025, 10, 2)
+    days = (end - start).days
+    ensemble = np.full((days, 36, 12), 5.)
+
+    def make_oper(speed):
+        oper = np.full((days, 36, 3), np.nan)
+        oper[:, 6:30, 0] = speed * 0.6
+        oper[:, 6:30, 1] = speed * 0.8
+        oper[:, 6:30, 2] = speed
+        return oper
+
+    ifs_oper, aifs_oper = make_oper(6.), make_oper(7.)
+    observed = np.full((days * STEPS_PER_DAY, 10), 8.)
+    monkeypatch.setattr(experiment, "_load_power", lambda *a: (None, (24.75, 109.75), None))
+    monkeypatch.setattr(experiment, "load_gfs", lambda *a, **kw: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_transformer_context", lambda *a: (None, "gfs"))
+    monkeypatch.setattr(experiment, "_ensemble_context", lambda *a, **kw: (ensemble, "base", {}))
+    monkeypatch.setattr(experiment, "load_oper_context",
+                        lambda snapshot, grid, first, stop, model:
+                        ifs_oper.copy() if model == "ifs" else aifs_oper.copy())
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (observed.copy()[..., None], (24.75, 109.75)))
+    baseline = experiment._load_day_ahead(data, start, end)
+    assert baseline[6].shape == (days, 36, 18)
+    np.testing.assert_equal(baseline[6][..., 12:15], ifs_oper)
+    np.testing.assert_equal(baseline[6][..., 15:], aifs_oper)
+    assert "ifs_oper_12z_causal_debias" not in baseline[7]
+    assert "aifs_single_12z_causal_debias" not in baseline[7]
+
+    data["ifs_oper_12z_causal_debias"] = True
+    enabled = experiment._load_day_ahead(data, start, end)
+    assert enabled[6].shape == baseline[6].shape
+    np.testing.assert_equal(enabled[6][..., :12], ensemble)
+    np.testing.assert_equal(enabled[6][..., 15:], aifs_oper)
+    np.testing.assert_equal(enabled[6][:, :6, 12:15], ifs_oper[:, :6])
+    np.testing.assert_allclose(enabled[6][14:, 6:30, 12], 8. * 0.6)
+    np.testing.assert_allclose(enabled[6][14:, 6:30, 13], 8. * 0.8)
+    np.testing.assert_allclose(enabled[6][14:, 6:30, 14], 8.)
+    np.testing.assert_allclose(enabled[6][:14, 6:30, 14], 6.)
+    assert enabled[7]["ifs_oper_12z_causal_debias"]["minimum_valid_days"] == 14
+    assert enabled[7]["ifs_oper_12z_causal_debias"]["mean_bias_ms"] == pytest.approx(2.)
+    assert "aifs_single_12z_causal_debias" not in enabled[7]
+
+    # Observations at or after the D-1 08:45 cutoff must not alter earlier target days.
+    changed = observed.copy()
+    changed[((16 - 1) * 24 + 8) * 6:] += 25.
+    monkeypatch.setattr(experiment, "read_scada_matrix",
+                        lambda *a, **kw: (changed.copy()[..., None], (24.75, 109.75)))
+    future = experiment._load_day_ahead(data, start, end)
+    np.testing.assert_array_equal(future[6][:17, :, 12:15], enabled[6][:17, :, 12:15])
+    assert not np.allclose(future[6][17, 6:30, 14], enabled[6][17, 6:30, 14])

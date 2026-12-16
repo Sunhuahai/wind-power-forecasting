@@ -540,6 +540,10 @@
               "type": "boolean",
               "default": false
             },
+            "local_wind_aifs_blend": {
+              "type": "boolean",
+              "default": false
+            },
             "cross_source_physics": {
               "type": "boolean",
               "default": false
@@ -624,6 +628,10 @@
           "default": false
         },
         "aifs_single_12z_causal_debias": {
+          "type": "boolean",
+          "default": false
+        },
+        "ifs_oper_12z_causal_debias": {
           "type": "boolean",
           "default": false
         }
