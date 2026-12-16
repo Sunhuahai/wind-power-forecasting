@@ -177,6 +177,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         ):
             raise ValueError(
                 "Local wind AIFS blending requires D+1 local wind correction, debiased AIFS 12Z and its snapshot")
+        if ifs.get("local_wind_kernel", "hard") != "hard" and not ifs.get("local_wind_correction", False):
+            raise ValueError("Local wind kernel requires local wind correction")
         if "site_wind_model" in ifs:
             site = ifs["site_wind_model"]
             common_bad = (not ifs.get("local_wind_correction") or not ifs.get("spatial_context")
@@ -357,6 +359,15 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
                 or not all(groups[name] for name in ("wind_speed", "power_lag_48h", "time_of_day"))
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
             raise ValueError("Day Transformer requires 18Z, wind and history groups, missing-feature masks and GX loss")
+        if params.get("turbine_wind_film", False):
+            ifs = document["data"].get("ifs_ens", {})
+            site_params = ifs.get("site_wind_model", {}).get("params", {})
+            if not (ifs.get("local_wind_correction", False)
+                    and (site_params.get("per_turbine_deviation", False)
+                         or site_params.get("deviation_only", False))):
+                raise ValueError("Turbine wind FiLM requires per-turbine local IFS wind correction")
+        if params.get("multi_scale_conv", False) and params["num_layers"] < 2:
+            raise ValueError("Multi-scale convolution requires at least two Transformer layers")
         if (params["d_model"] % params["nhead"] or model.get("fleet_head") or model.get("prediction_bounds_kw")
                 or model.get("ensemble")):
             raise ValueError("Day Transformer requires divisible attention heads and a single capacity-bounded fleet output")

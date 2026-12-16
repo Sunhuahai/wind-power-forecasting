@@ -67,7 +67,12 @@ def fleet_hourly_wind(nacelle):
     return observed.reshape(-1, 24, STEPS_PER_HOUR, nacelle.shape[1]).mean(axis=(2, 3))
 
 
-def local_ifs_wind(ifs, nacelle, *, issue_days_before=1):
+DIURNAL_KERNEL_WINDOW_DAYS = 28
+DIURNAL_KERNEL_BANDWIDTH_MS = 2.0
+DIURNAL_KERNEL_PHASE_STRENGTH = 2.0
+
+
+def local_ifs_wind(ifs, nacelle, *, issue_days_before=1, kernel="hard"):
     """Adjust ENS speed with prior fleet wind errors under similar forecast vectors.
 
     Use only the 24 target hours of each historical forecast, never its
@@ -79,19 +84,47 @@ def local_ifs_wind(ifs, nacelle, *, issue_days_before=1):
             or len(nacelle) != days * STEPS_PER_DAY or type(issue_days_before) is not int
             or issue_days_before < 1):
         raise ValueError("Expected aligned daily IFS contexts, 10-minute nacelle winds and issue lead")
+    if kernel not in ("hard", "diurnal_gaussian"):
+        raise ValueError("Expected local wind kernel 'hard' or 'diurnal_gaussian'")
     hourly = fleet_hourly_wind(nacelle).ravel()
     history = ifs[:, 6:30, :3].reshape(-1, 3)
     residual = hourly - history[:, 2]
     corrected = np.full((*ifs.shape[:2], 1), np.nan)
+    if kernel == "diurnal_gaussian":
+        query_hours = np.asarray(GFS_CONTEXT_HOURS) % 24
+        bandwidth = DIURNAL_KERNEL_BANDWIDTH_MS
+        strength = DIURNAL_KERNEL_PHASE_STRENGTH
     for day in range(issue_days_before, days):
         # [07:00, 08:00) is the last full hour before the 08:45 local issue cutoff.
         end = (day - issue_days_before) * 24 + D1_CUTOFF.hour
         past = slice(max(0, end - 28 * 24), end)
-        delta = ifs[day, :, None, :2] - history[None, past, :2]
-        similar = (np.square(delta).sum(axis=-1) <= 2.0 ** 2) & np.isfinite(residual[past])
-        count = similar.sum(axis=1)
-        total = np.where(similar, residual[past], 0.).sum(axis=1)
-        bias = np.divide(total, count, out=np.full(total.shape, np.nan), where=count >= 6)
+        if kernel == "hard":
+            delta = ifs[day, :, None, :2] - history[None, past, :2]
+            similar = (np.square(delta).sum(axis=-1) <= 2.0 ** 2) & np.isfinite(residual[past])
+            count = similar.sum(axis=1)
+            total = np.where(similar, residual[past], 0.).sum(axis=1)
+            bias = np.divide(total, count, out=np.full(total.shape, np.nan), where=count >= 6)
+        else:
+            past_residual = residual[past]
+            valid = np.isfinite(past_residual)
+            bias = np.zeros(len(query_hours))
+            if valid.any():
+                delta = ifs[day, :, None, :2] - history[None, past, :2]
+                squared = np.square(delta).sum(axis=-1)
+                past_hours = np.arange(past.start, past.stop) % 24
+                log_w = (-squared / (2.0 * bandwidth ** 2)
+                         + strength * (np.cos(2.0 * np.pi * (query_hours[:, None] - past_hours[None, :]) / 24.0) - 1.0))
+                usable = valid[None, :] & np.isfinite(log_w)
+                log_ok = np.where(usable, log_w, -np.inf)
+                maximum = log_ok.max(axis=1)
+                rows = np.isfinite(maximum)
+                safe_maximum = np.where(rows, maximum, 0.0)
+                with np.errstate(under="ignore"):
+                    weights = np.where(usable, np.exp(np.where(usable, log_w, 0.0) - safe_maximum[:, None]), 0.0)
+                values = np.where(valid, past_residual, 0.0)
+                total = weights.sum(axis=1)
+                np.divide((weights * values[None, :]).sum(axis=1), total, out=bias,
+                          where=rows & (total > 0.0))
         corrected[day, :, 0] = np.maximum(0., ifs[day, :, 2] + bias)
     return corrected
 

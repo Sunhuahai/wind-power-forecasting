@@ -272,7 +272,12 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
         finite = np.isfinite(aifs_target).all(axis=-1, keepdims=True)
         local_input[:, 6:30, :3] = np.where(finite, 0.5 * ens_target + 0.5 * aifs_target, ens_target)
         audit["local_wind_aifs_blend"] = True
-    local = local_ifs_wind(local_input, wind[..., 0], issue_days_before=lead)
+    kernel = data["ifs_ens"].get("local_wind_kernel", "hard")
+    if kernel == "hard":
+        local = local_ifs_wind(local_input, wind[..., 0], issue_days_before=lead)
+    else:
+        local = local_ifs_wind(local_input, wind[..., 0], issue_days_before=lead, kernel=kernel)
+        audit["local_wind_kernel"] = kernel
     if settings := data["ifs_ens"].get("site_wind_model"):
         tile = None
         if settings["type"] == "graph":

@@ -22,12 +22,17 @@ def transformer_layers(settings):
     )
 
 
-def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypass_width=0):
+def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypass_width=0,
+                      turbine_channels=(), raw_weather_channels=None):
     import torch
     from torch import nn
 
     width = settings["d_model"]
     quantiles = len(settings.get("quantiles", ()))
+    turbine_channels = tuple(turbine_channels)
+    use_wind_film = bool(settings.get("turbine_wind_film", False)) and bool(turbine_channels)
+    if use_wind_film and raw_weather_channels is None:
+        raise ValueError("Turbine wind FiLM requires the raw weather channel count")
 
     class DayTransformer(nn.Module):
         def __init__(self):
@@ -40,6 +45,21 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
             self.turbine = nn.Embedding(turbines, width)
             self.history = nn.Linear(12, width)
             self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6 * max(quantiles, 1)))
+            self.turbine_channels = turbine_channels if use_wind_film else ()
+            self.raw_weather_channels = raw_weather_channels
+            if use_wind_film:
+                # Condition turbine modulations on each turbine's issued wind and validity mask.
+                self.wind_cond = nn.Linear(2, width)
+                self.film = nn.Linear(width, 2 * width)
+                # Zero-initialize the modulation head so the model starts exactly at the champion trunk.
+                nn.init.zeros_(self.film.weight)
+                nn.init.zeros_(self.film.bias)
+            if settings.get("multi_scale_conv", False):
+                # Multi-scale depthwise temporal filters between encoder layers.
+                self.conv_norm = nn.LayerNorm(width)
+                self.conv3 = nn.Conv1d(width, width, 3, padding=1, groups=width)
+                self.conv5 = nn.Conv1d(width, width, 5, padding=2, groups=width)
+                self.conv_gate = nn.Parameter(torch.zeros(2))
             if bypass_width:
                 # Pointwise residual bypass: each target hour is transformed independently by an MLP.
                 # Its final layer starts at zero so enabling the bypass is identical to the champion trunk.
@@ -62,7 +82,16 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
             # Give an entirely masked sequence a finite attention key.
             padding = torch.cat((padding[:, :1] & ~padding.all(dim=1, keepdim=True), padding[:, 1:]), dim=1)
             tokens = self.weather(weather) + self.position
-            for layer in self.encoder:
+            use_conv = hasattr(self, "conv_norm")
+            for index, layer in enumerate(self.encoder):
+                if use_conv and index == 1:
+                    valid = (~padding).unsqueeze(-1).to(tokens.dtype)
+                    masked = tokens * valid
+                    normalized = self.conv_norm(masked).transpose(1, 2)
+                    residual3 = self.conv3(normalized).transpose(1, 2)
+                    residual5 = self.conv5(normalized).transpose(1, 2)
+                    gate = torch.tanh(self.conv_gate)
+                    tokens = tokens + valid * (gate[0] * residual3 + gate[1] * residual5)
                 tokens = layer(tokens, src_key_padding_mask=padding)
             if memory is not None:
                 unavailable = memory_padding.all(dim=1)
@@ -82,6 +111,17 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
                 residual = torch.where(valid_hour, residual, torch.zeros_like(residual))
                 target_hours = target_hours + residual[:, :, None, :]
             joint = target_hours + self.turbine.weight + self.history(history)
+            if self.turbine_channels:
+                target_weather = weather[:, 6:30]
+                turbines = torch.tensor(self.turbine_channels, dtype=torch.long, device=weather.device)
+                masks = self.raw_weather_channels + turbines
+                wind = target_weather[..., turbines]
+                valid = target_weather[..., masks]
+                condition = torch.stack((wind, valid), dim=-1)
+                hidden = torch.nn.functional.gelu(self.wind_cond(condition) + self.turbine.weight[None, None, :, :])
+                gamma, beta = self.film(hidden).chunk(2, dim=-1)
+                gate = valid.unsqueeze(-1)
+                joint = joint * (1.0 + gate * gamma) + gate * beta
             normalized = self.head(joint).sigmoid()
             if quantiles:
                 samples = normalized.unflatten(-1, (6, quantiles)).transpose(1, 2).flatten(2, 3)
@@ -195,7 +235,9 @@ def train_transformer(arrays, settings):
             memory_width = tensors[f"{split}_memory"].shape[-1] if use_memory else 0
             bypass_width = tensors[f"{split}_bypass"].shape[-1] if use_bypass else 0
             network = build_transformer(tensors[f"{split}_weather"].shape[-1], len(capacity), settings,
-                                        memory_width=memory_width, bypass_width=bypass_width).to(device)
+                                        memory_width=memory_width, bypass_width=bypass_width,
+                                        turbine_channels=settings.get("turbine_channels", ()),
+                                        raw_weather_channels=settings.get("raw_weather_channels")).to(device)
             optimizer = torch.optim.AdamW(network.parameters(), lr=settings["learning_rate"],
                                           weight_decay=settings["weight_decay"])
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, settings["epochs"])

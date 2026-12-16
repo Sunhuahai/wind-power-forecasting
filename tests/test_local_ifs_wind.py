@@ -807,3 +807,87 @@ def test_day_transformer_bypass_standardizer_fits_training_days_only(monkeypatch
     predicted_expected = (bypass[2:] - center) / scale
     np.testing.assert_allclose(arrays["predict_bypass"], predicted_expected, rtol=1e-6, atol=1e-6)
     assert not np.allclose(center, bypass.reshape(-1, 3).mean(axis=0))
+
+
+def test_local_ifs_wind_hard_kernel_matches_legacy_reference():
+    rng = np.random.default_rng(5)
+    days = 4
+    ifs = rng.normal(size=(days, 36, 6)) * 2 + [4., 3., 5., 2., 1., 3.]
+    ifs[0, 10, 0] = np.nan
+    wind = np.full((days * STEPS_PER_DAY, 10), 4.)
+    wind[::7] = np.nan
+    from windpower.fleet.features import fleet_hourly_wind
+
+    output = local_ifs_wind(ifs, wind, kernel="hard")
+    history = ifs[:, 6:30, :3].reshape(-1, 3)
+    hourly = fleet_hourly_wind(wind).ravel()
+    residual = hourly - history[:, 2]
+    expected = np.full((*ifs.shape[:2], 1), np.nan)
+    for day in range(1, days):
+        end = (day - 1) * 24 + 8
+        past = slice(max(0, end - 28 * 24), end)
+        delta = ifs[day, :, None, :2] - history[None, past, :2]
+        similar = (np.square(delta).sum(axis=-1) <= 4.) & np.isfinite(residual[past])
+        count = similar.sum(axis=1)
+        total = np.where(similar, residual[past], 0.).sum(axis=1)
+        bias = np.divide(total, count, out=np.full(total.shape, np.nan), where=count >= 6)
+        expected[day, :, 0] = np.maximum(0., ifs[day, :, 2] + bias)
+    np.testing.assert_equal(output, expected)
+    with pytest.raises(ValueError, match="kernel"):
+        local_ifs_wind(ifs, wind, kernel="unknown")
+
+
+def test_local_ifs_wind_diurnal_gaussian_phase_weighting_fallback_and_causality():
+    ifs = np.zeros((3, 36, 6))
+    ifs[..., :3] = [5., 0., 5.]
+    wind = np.full((3 * STEPS_PER_DAY, 10), np.nan)
+    wind[:6] = 7.  # Day-0 hour 0 has residual +2 m/s.
+    wind[36:42] = 3.  # Day-0 hour 6 has residual -2 m/s.
+    result = local_ifs_wind(ifs, wind, kernel="diurnal_gaussian")
+    expected_bias = 2. * (1. - np.exp(-2.)) / (1. + np.exp(-2.))
+    assert result[1, 24, 0] == pytest.approx(5. + expected_bias)
+    changed_wind = wind.copy()
+    changed_wind[48:] = 100.  # After the D-1 08:00 issue cutoff.
+    changed_ifs = ifs.copy()
+    changed_ifs[0, 14:] = [1., 2., 3., 4., 5., 6.]  # Day-0 hours 8+ never enter history.
+    np.testing.assert_array_equal(
+        local_ifs_wind(changed_ifs, changed_wind, kernel="diurnal_gaussian")[1],
+        result[1],
+    )
+    zero_wind = local_ifs_wind(ifs, np.full_like(wind, np.nan), kernel="diurnal_gaussian")
+    assert zero_wind[1, 24, 0] == 5.  # No valid history falls back to the issued speed.
+
+
+def test_local_wind_kernel_config_and_transformer_channel_layout():
+    from dataclasses import replace
+    from windpower.fleet.experiment_training import _transformer_turbine_channels
+
+    cfg = parse_experiment_config(Path("configs/experiments/v30_d1_01_diurnal_kernel.json").read_bytes())
+    assert cfg.document["data"]["ifs_ens"]["local_wind_kernel"] == "diurnal_gaussian"
+    bad = json.loads(Path("configs/experiments/v30_d1_01_diurnal_kernel.json").read_text())
+    bad["data"]["ifs_ens"]["local_wind_correction"] = False
+    bad["data"]["ifs_ens"]["local_wind_aifs_blend"] = False
+    with pytest.raises(ValueError, match="kernel"):
+        parse_experiment_config(json.dumps(bad).encode())
+    film = parse_experiment_config(Path("configs/experiments/v30_d1_02_turbine_film.json").read_bytes())
+    member_model = film.document["model"]["ensemble"]["members"][0]
+    assert member_model["drop_operational_12z"] is True
+    member = replace(film, document=film.document | {"model": member_model})
+    # 28 sequence + 6 GFS spatial + (12 ENS/spatial + 11 local wind, 12Z dropped) = 57.
+    channels, raw = _transformer_turbine_channels(member, 57, 28)
+    assert raw == 57 and channels == tuple(range(47, 57))
+    # Local-wind reference removes the 11 local channels, keeping 12 ENS/spatial channels.
+    reference_channels, reference_raw = _transformer_turbine_channels(member, 46, 28)
+    assert reference_channels == () and reference_raw == 46
+    with pytest.raises(ValueError, match="FiLM channel layout"):
+        _transformer_turbine_channels(member, 55, 28)
+    with pytest.raises(ValueError, match="FiLM channel layout"):
+        _transformer_turbine_channels(member, 61, 28)
+    invalid = json.loads(Path("configs/experiments/v30_d1_02_turbine_film.json").read_text())
+    invalid["data"]["ifs_ens"]["site_wind_model"]["params"].pop("deviation_only")
+    with pytest.raises(ValueError, match="FiLM"):
+        parse_experiment_config(json.dumps(invalid).encode())
+    invalid = json.loads(Path("configs/experiments/v30_d1_03_multiscale_conv.json").read_text())
+    invalid["model"]["ensemble"]["members"][0]["params"]["num_layers"] = 1
+    with pytest.raises(ValueError, match="Multi-scale"):
+        parse_experiment_config(json.dumps(invalid).encode())

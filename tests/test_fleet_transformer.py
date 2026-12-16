@@ -666,3 +666,110 @@ else:
     raise AssertionError("Expected missing bypass inputs to fail")
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_turbine_wind_film_is_zero_initialized_masked_and_turbine_local(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+torch.set_num_threads(1)
+module = runpy.run_path(sys.argv[1])
+settings = dict(d_model=16, nhead=4, num_layers=2, dim_feedforward=32, dropout=0.)
+torch.manual_seed(11)
+baseline = module["build_transformer"](20, 3, settings).eval()
+torch.manual_seed(11)
+network = module["build_transformer"](
+    20, 3, settings | {"turbine_wind_film": True},
+    turbine_channels=(1, 2, 3), raw_weather_channels=10,
+).eval()
+missing = network.load_state_dict(baseline.state_dict(), strict=False)
+assert not missing.unexpected_keys and missing.missing_keys
+assert all(key.startswith(("wind_cond.", "film.")) for key in missing.missing_keys)
+weather = torch.randn(2, 36, 20)
+weather[:, :, 10:] = (torch.rand(2, 36, 10) > .2).float()
+padding = torch.zeros(2, 36, dtype=torch.bool)
+history = torch.randn(2, 24, 3, 12)
+capacity = torch.tensor([100., 120., 80.])
+base = baseline(weather, padding, history, capacity)
+first = network(weather, padding, history, capacity)
+assert (first - base).abs().max().item() == 0
+
+with torch.no_grad():
+    network.film.weight.normal_(std=.1)
+    network.film.bias.normal_(std=.1)
+weather_masked = weather.clone()
+weather_masked[:, 6:30, [11, 12, 13]] = 0.
+masked_out = network(weather_masked, padding, history, capacity)
+base_masked = baseline(weather_masked, padding, history, capacity)
+assert (masked_out - base_masked).abs().max().item() == 0
+
+with torch.no_grad():
+    network.weather.weight[:, :].zero_()
+    network.weather.bias.zero_()
+    network.position.zero_()
+    network.encoder[0].self_attn.out_proj.weight.zero_()
+    network.encoder[0].self_attn.out_proj.bias.zero_()
+weather_all = weather.clone()
+weather_all[:, :, 10:] = 1.
+out = network(weather_all, padding, history, capacity)
+changed = weather_all.clone()
+changed[:, 6:30, 2] += .5
+out_changed = network(changed, padding, history, capacity)
+delta = (out_changed - out).reshape(2, 3, 24, 6)
+assert delta[:, 1].abs().max().item() > 0
+assert delta[:, 0].abs().max().item() == 0 and delta[:, 2].abs().max().item() == 0
+try:
+    module["build_transformer"](
+        20, 3, settings | {"turbine_wind_film": True}, turbine_channels=(1, 2, 3))
+except ValueError as error:
+    assert "raw weather" in str(error)
+else:
+    raise AssertionError("Expected missing raw weather channel count to fail")
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_multiscale_conv_is_zero_initialized_and_padding_invariant(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+torch.set_num_threads(1)
+module = runpy.run_path(sys.argv[1])
+settings = dict(d_model=16, nhead=4, num_layers=2, dim_feedforward=32, dropout=0.)
+torch.manual_seed(23)
+baseline = module["build_transformer"](8, 3, settings).eval()
+torch.manual_seed(23)
+network = module["build_transformer"](8, 3, settings | {"multi_scale_conv": True}).eval()
+missing = network.load_state_dict(baseline.state_dict(), strict=False)
+assert not missing.unexpected_keys and missing.missing_keys
+assert all(key.startswith(("conv_norm.", "conv3.", "conv5.", "conv_gate"))
+           for key in missing.missing_keys)
+weather = torch.randn(2, 36, 8)
+padding = torch.zeros(2, 36, dtype=torch.bool)
+padding[:, 35] = True
+history = torch.randn(2, 24, 3, 12)
+capacity = torch.tensor([100., 120., 80.])
+base = baseline(weather, padding, history, capacity)
+first = network(weather, padding, history, capacity)
+assert (first - base).abs().max().item() == 0
+with torch.no_grad():
+    network.conv_gate.copy_(torch.tensor([1., -.5]))
+out = network(weather, padding, history, capacity)
+changed = weather.clone()
+changed[:, 35] += 100.
+assert (network(changed, padding, history, capacity) - out).abs().max().item() == 0
+changed = weather.clone()
+changed[:, 5] += 100.
+padding2 = padding.clone()
+padding2[:, 5] = True
+out2 = network(weather, padding2, history, capacity)
+assert (network(changed, padding2, history, capacity) - out2).abs().max().item() == 0
+assert out.shape == (2, 3, 144) and torch.isfinite(out).all()
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

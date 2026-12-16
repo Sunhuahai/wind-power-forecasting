@@ -372,6 +372,57 @@ def _transformer_training(period, available, power, speed, cleaning, observed_wi
     return TransformerTraining(days, capacity, fleet_capacity, turbine_weights, fleet_weights)
 
 
+def _gfs_context_width(config):
+    gfs = config.document["data"].get("gfs", {})
+    width = 0
+    if 1 in gfs.get("spatial_context_leads", ()):
+        width += 6
+    if 1 in gfs.get("laf_context_leads", ()):
+        width += 13
+    if 1 in gfs.get("density_context_leads", ()):
+        width += 4
+    return width
+
+
+def _transformer_turbine_channels(config, weather_width, sequence_width):
+    """Locate per-turbine local wind channels in the concatenated Transformer weather input."""
+    base, operational, local = _ifs_channel_layout(config)
+    if weather_width <= sequence_width:
+        return (), weather_width
+    model = config.document["model"]
+    data = config.document["data"]
+    order = [source for source in ("ifs_oper_12z", "aifs_single_12z") if data.get(f"{source}_snapshot")]
+    kept = list(order)
+    if model.get("drop_operational_12z", False):
+        kept = []
+    elif sources := model.get("drop_operational_12z_sources"):
+        kept = [source for source in kept if source not in sources]
+    if bypass := model.get("pointwise_bypass_12z", False):
+        wanted = set(order) if bypass is True else set(bypass)
+        kept = [source for source in kept if source not in wanted]
+    operational_kept = 3 * len(kept)
+    extra = weather_width - sequence_width - _gfs_context_width(config)
+    has_local = False
+    if local > 0 and extra == base + operational_kept + local:
+        has_local = True
+    elif extra == base + operational_kept:
+        has_local = False
+    else:
+        raise ValueError("Transformer FiLM channel layout does not match concatenated weather inputs")
+    if not has_local:
+        return (), weather_width
+    site_model = data.get("ifs_ens", {}).get("site_wind_model", {})
+    params = site_model.get("params", {})
+    if not (params.get("per_turbine_deviation", False) or params.get("deviation_only", False)):
+        return (), weather_width
+    start = 3 if site_model.get("type") == "flow" else (2 if params.get("low_power_risk", False) else 1)
+    turbines = len(data["turbines"])
+    if start + turbines > local:
+        return (), weather_width
+    local_start = weather_width - local + start
+    return tuple(range(local_start, local_start + turbines)), weather_width
+
+
 def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online,
                          spatial_weather, *, observed_wind=None, bypass_weather=None):
     if sequence_weather is None:
@@ -390,8 +441,16 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     fields = config.document["data"]["gfs"]["variables"]
     weather_days = _issued_weather_rows(weather, fields, pbl).reshape(-1, 24).all(axis=1) & ~padding[:, 6:30].any(axis=1)
     weather_inputs = day_transformer_weather(sequence_weather, windows.train_start, pbl=pbl)
+    sequence_width = weather_inputs.shape[-1]
     if spatial_weather is not None:
         weather_inputs = np.concatenate((weather_inputs, spatial_weather), axis=-1)
+    transformer_params = settings["params"]
+    if transformer_params.get("turbine_wind_film", False):
+        turbine_channels, raw_weather_channels = _transformer_turbine_channels(
+            config, weather_inputs.shape[-1], sequence_width)
+        transformer_params = transformer_params | {
+            "turbine_channels": turbine_channels, "raw_weather_channels": raw_weather_channels,
+        }
     history = day_transformer_history(power, lag_steps=(issue_days_before + 1) * STEPS_PER_DAY,
                                       issue_days_before=issue_days_before)
     memory = None
@@ -430,7 +489,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
             raise ValueError("No eligible weather and labels in the Transformer training or early-stopping fold")
         refit_slice = slice(window.training.start // STEPS_PER_DAY, window.training.stop // STEPS_PER_DAY)
         refit = _transformer_training(refit_slice, available, raw_power, speed, cleaning, observed_days)
-        model = DayTransformerModel(settings["params"])
+        model = DayTransformerModel(transformer_params)
         predict_kwargs = {"selection": selection, "inner": inner_days, "early_stop": early_stop,
                           "memory": memory}
         if bypass_target is not None:

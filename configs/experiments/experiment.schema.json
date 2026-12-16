@@ -544,6 +544,13 @@
               "type": "boolean",
               "default": false
             },
+            "local_wind_kernel": {
+              "enum": [
+                "hard",
+                "diurnal_gaussian"
+              ],
+              "default": "hard"
+            },
             "cross_source_physics": {
               "type": "boolean",
               "default": false
@@ -1753,6 +1760,14 @@
             "exclusiveMinimum": 0,
             "exclusiveMaximum": 1
           }
+        },
+        "turbine_wind_film": {
+          "type": "boolean",
+          "default": false
+        },
+        "multi_scale_conv": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
