@@ -153,6 +153,20 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                                if f"{source}_snapshot" not in document["data"]]
             if not sources or missing_sources:
                 raise ValueError(f"Dropping operational 12Z sources requires pinned snapshots: {missing_sources}")
+        if bypass := estimator.get("pointwise_bypass_12z", False):
+            if estimator["type"] != "day_transformer":
+                raise ValueError("Pointwise bypass 12Z is registered only for Day Transformer")
+            if (estimator.get("drop_operational_12z", False)
+                    or "drop_operational_12z_sources" in estimator):
+                raise ValueError("pointwise_bypass_12z and drop_operational_12z are mutually exclusive")
+            if task != "day_ahead" or not operational or "ifs_ens" not in document["data"]:
+                raise ValueError("Pointwise bypass 12Z requires D+1 IFS ENS and pinned operational 12Z")
+            if isinstance(bypass, list):
+                missing_sources = [source for source in bypass
+                                   if f"{source}_snapshot" not in document["data"]]
+                if not bypass or missing_sources:
+                    raise ValueError(
+                        f"Pointwise bypass 12Z requires pinned snapshots: {missing_sources}")
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task not in ("day_ahead", "medium_term"):
             raise ValueError("Local IFS wind correction requires D+1 or medium D+4 forecasts")

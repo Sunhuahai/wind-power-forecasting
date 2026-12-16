@@ -1183,3 +1183,15 @@ IFS 通道布局：基础 12 通道（6 ENS + 6 3×3 spatial）；业务确定�
 2. **V28-B（`v28_d1_02_trans_keep_aifs`）**：通过 `drop_operational_12z_sources=["ifs_oper_12z"]` 仅隔离物理 IFS 12Z、允许去偏 AIFS 12Z（3 通道）直喂 Transformer（主融合 Transformer 23→26 通道、参数 115,782→116,166）。结果 **61.090%、88/162 日**，相对 V27 −0.060 pp［−0.572, +0.530］、**达标日 95→88（−7 日）**、MAE +158.5 kW、RMSE **+307.1 kW**（低段 +1.393 pp 但中段 −1.452 pp），不晋级。
 
 因两组单变量均未超过 V27（61.150%、95 日），按严格止损未运行组合实验。**结论：AIFS 因果标量去偏 + Transformer 彻底隔离全部单成员业务 12Z、仅经由 V27 融合相似日订正间接利用 AI 气象信号的结构已得到正反双向验证；日前 Champion 保持 `v27_d1_02_ens_aifs_analogue`（61.150%、95/162）。** 全部 V28 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`，产物保存在本机 `runs/v28_d1_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 366 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
+
+## 28. V29 双流解耦 12Z 逐点残差旁路与损失配比消融（均未晋级，保留 V27 冠军 61.150%）
+
+针对 V28-B 的神经注意力扩散假设，实现默认关闭的 **Local Pointwise Bypass** 架构创新（`pointwise_bypass_12z`，注意力主干彻底隔离 12Z 保持纯 ENS+spatial+local，选定 12Z 目标 24 小时经无跨时间注意力的逐点 MLP 残差支路 + 缺失掩码 + 末层零初始化加性注入），并单变量消融 Transformer 多任务损失配比（`β: 0.5→0.15, γ: 0.15→0.05`）：
+
+| 候选 | 改动 | 准确率 % | Δ vs V27［95% CI］ | 达标日（vs V27） | MAE / RMSE / Bias (kW) | 分出力段 Δacc vs V27（<20% / 中段） | 判定 |
+|---|---|---:|---:|---:|---|---:|---|
+| `v29_d1_01_pointwise_bypass_12z` | 双源 12Z（6ch）逐点残差旁路 | 60.810 | −0.340［−0.825, +0.217］ | 91/162（+1/−5） | 5604.1 / 8069.4 / −3226.4 | +0.6034 / −0.9434 pp | 不晋级 |
+| `v29_d1_02_pointwise_bypass_aifs` | 仅 AIFS（3ch）逐点残差旁路 | 61.170 | +0.021［−0.512, +0.673］ | 87/162（+1/−9） | 5640.3 / 8148.8 / −3483.5 | +1.6086 / −1.5875 pp | 不晋级（达标日 −8） |
+| `v29_d1_03_fleet_loss_focus` | 辅助损失降权（β=0.15, γ=0.05） | 61.155 | +0.005［−0.247, +0.289］ | 95/162（+1/−1） | 5525.4 / 7885.3 / −2988.0 | +0.3040 / −0.2987 pp | 不晋级（中性、RMSE +58.6 kW） |
+
+核心机理定论：即便完全切断跨时间注意力并采用零初始化与缺失掩码，神经网络旁路（`02`）仍复现了与直喂（V28-B）高度一致的失真（低段 +1.61 pp、中段 −1.59 pp、达标日 95→87、RMSE +322.1 kW）。根因在于 AIFS 仅覆盖训练集后 235 天（春夏秋低风季），神经网络梯度把旁路参数整体拟合到夏秋低风偏置，在验证期高风季全量激活后放大中出力少报；而树模型（LightGBM 原生 NaN 分裂）与非参数 28 天滚动相似日订正（V27）天然免疫该季节域错配。按止损未跑组合，**日前 Champion 保持 `v27_d1_02_ens_aifs_analogue`（61.150%、95/162）**。全部 V29 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`，产物保存在本机 `runs/v29_d1_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 371 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。

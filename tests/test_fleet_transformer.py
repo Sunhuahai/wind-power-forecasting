@@ -573,3 +573,96 @@ disabled, _ = train(arrays | {
 np.testing.assert_array_equal(disabled, reference)
 """, str(module_path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_pointwise_bypass_is_zero_initialized_and_time_isolated(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+torch.set_num_threads(1)
+module = runpy.run_path(sys.argv[1])
+settings = dict(d_model=16, nhead=4, num_layers=1, dim_feedforward=32, dropout=0.)
+torch.manual_seed(17)
+baseline = module["build_transformer"](8, 3, settings).eval()
+torch.manual_seed(17)
+network = module["build_transformer"](8, 3, settings, bypass_width=3).eval()
+missing = network.load_state_dict(baseline.state_dict(), strict=False)
+assert not missing.unexpected_keys and missing.missing_keys
+assert all(key.startswith("bypass.") for key in missing.missing_keys)
+weather = torch.randn(2, 36, 8)
+padding = torch.zeros(2, 36, dtype=torch.bool)
+history = torch.randn(2, 24, 3, 12)
+capacity = torch.tensor([100., 120., 80.])
+bypass = torch.randn(2, 24, 3)
+mask = torch.ones(2, 24, 3, dtype=torch.bool)
+base_out = baseline(weather, padding, history, capacity)
+out = network(weather, padding, history, capacity, bypass=bypass, bypass_mask=mask)
+assert (out - base_out).abs().max().item() == 0
+with torch.no_grad():
+    network.bypass[-1].weight.fill_(0.1)
+    network.bypass[-1].bias.fill_(0.05)
+out_valid = network(weather, padding, history, capacity, bypass=bypass, bypass_mask=mask)
+changed = bypass.clone()
+changed[0, 5] += 5.
+out_changed = network(weather, padding, history, capacity, bypass=changed, bypass_mask=mask)
+delta = (out_changed - out_valid).reshape(2, 3, 24, 6)
+assert delta[0, :, 5].abs().max().item() > 0
+hours = torch.ones(24, dtype=torch.bool)
+hours[5] = False
+assert delta[0, :, hours].abs().max().item() == 0
+assert delta[1].abs().max().item() == 0
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_pointwise_bypass_masks_missing_hours_and_requires_inputs(torch_python):
+    module_path = Path("src/windpower/fleet/transformer_network.py").resolve()
+    result = run([torch_python, "-c", """
+import runpy
+import sys
+import torch
+
+torch.set_num_threads(1)
+module = runpy.run_path(sys.argv[1])
+settings = dict(d_model=16, nhead=4, num_layers=1, dim_feedforward=32, dropout=0.)
+torch.manual_seed(23)
+baseline = module["build_transformer"](8, 3, settings).eval()
+torch.manual_seed(23)
+network = module["build_transformer"](8, 3, settings, bypass_width=3).eval()
+network.load_state_dict(baseline.state_dict(), strict=False)
+with torch.no_grad():
+    network.bypass[-1].weight.fill_(0.2)
+    network.bypass[-1].bias.fill_(0.05)
+weather = torch.randn(2, 36, 8)
+padding = torch.zeros(2, 36, dtype=torch.bool)
+history = torch.randn(2, 24, 3, 12)
+capacity = torch.tensor([100., 120., 80.])
+bypass = torch.randn(2, 24, 3)
+mask = torch.ones(2, 24, 3, dtype=torch.bool)
+mask[:, 7] = False
+out = network(weather, padding, history, capacity, bypass=bypass, bypass_mask=mask)
+base_out = baseline(weather, padding, history, capacity)
+hour7 = slice(7 * 6, 8 * 6)
+base_hour7 = base_out[:, :, hour7]
+assert (out[:, :, hour7] - base_hour7).abs().max().item() == 0
+assert (out[:, :, :7 * 6] - base_out[:, :, :7 * 6]).abs().max().item() > 0
+changed = bypass.clone()
+changed[:, 7] = 1.e6
+replaced = network(weather, padding, history, capacity, bypass=changed, bypass_mask=mask)
+assert (replaced - out).abs().max().item() == 0
+bypass.requires_grad_(True)
+grad_out = network(weather, padding, history, capacity, bypass=bypass, bypass_mask=mask)
+grad_out.mean().backward()
+assert bypass.grad is not None and torch.isfinite(bypass.grad).all()
+assert (bypass.grad[:, 7] == 0).all()
+try:
+    network(weather, padding, history, capacity)
+except ValueError as error:
+    assert "bypass" in str(error)
+else:
+    raise AssertionError("Expected missing bypass inputs to fail")
+""", str(module_path)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

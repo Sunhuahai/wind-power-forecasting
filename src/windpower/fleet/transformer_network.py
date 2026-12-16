@@ -22,7 +22,7 @@ def transformer_layers(settings):
     )
 
 
-def build_transformer(weather_width, turbines, settings, *, memory_width=0):
+def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypass_width=0):
     import torch
     from torch import nn
 
@@ -40,6 +40,14 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
             self.turbine = nn.Embedding(turbines, width)
             self.history = nn.Linear(12, width)
             self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 6 * max(quantiles, 1)))
+            if bypass_width:
+                # Pointwise residual bypass: each target hour is transformed independently by an MLP.
+                # Its final layer starts at zero so enabling the bypass is identical to the champion trunk.
+                self.bypass = nn.Sequential(
+                    nn.Linear(bypass_width, width), nn.GELU(), nn.Linear(width, width),
+                )
+                nn.init.zeros_(self.bypass[-1].weight)
+                nn.init.zeros_(self.bypass[-1].bias)
             if memory_width:
                 self.memory = nn.Linear(memory_width, width)
                 self.memory_position = nn.Parameter(torch.empty(settings["memory_hours"], width))
@@ -49,7 +57,8 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
                 self.cross = nn.MultiheadAttention(width, settings["nhead"], dropout=settings["dropout"],
                                                    batch_first=True)
 
-        def forward(self, weather, padding, history, capacity, memory=None, memory_padding=None):
+        def forward(self, weather, padding, history, capacity, memory=None, memory_padding=None,
+                    bypass=None, bypass_mask=None):
             # Give an entirely masked sequence a finite attention key.
             padding = torch.cat((padding[:, :1] & ~padding.all(dim=1, keepdim=True), padding[:, 1:]), dim=1)
             tokens = self.weather(weather) + self.position
@@ -63,6 +72,15 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0):
                                         need_weights=False)
                 tokens = tokens + torch.where(unavailable[:, None, None], 0., context)
             target_hours = self.norm(tokens[:, 6:30])[:, :, None, :]
+            if bypass_width:
+                if bypass is None or bypass_mask is None:
+                    raise ValueError("Pointwise bypass inputs require bypass and bypass_mask")
+                valid = bypass_mask.bool()
+                values = torch.where(valid, bypass, torch.zeros_like(bypass))
+                residual = self.bypass(values)
+                valid_hour = valid.any(dim=-1, keepdim=True)
+                residual = torch.where(valid_hour, residual, torch.zeros_like(residual))
+                target_hours = target_hours + residual[:, :, None, :]
             joint = target_hours + self.turbine.weight + self.history(history)
             normalized = self.head(joint).sigmoid()
             if quantiles:
@@ -138,12 +156,15 @@ def train_transformer(arrays, settings):
     torch.set_num_threads(1)
     tensors = {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
     use_memory = "predict_memory" in tensors
+    use_bypass = "predict_bypass" in tensors
     levels = torch.tensor(settings["quantiles"], device=device) if "quantiles" in settings else None
 
     def estimate(network, split, capacity, indices=slice(None)):
         inputs = tuple(tensors[f"{split}_{name}"][indices] for name in ("weather", "padding", "history"))
         memory = {name: tensors[f"{split}_{name}"][indices] for name in ("memory", "memory_padding")} if use_memory else {}
-        return network(*inputs, capacity, **memory)
+        bypass = ({name: tensors[f"{split}_{name}"][indices] for name in ("bypass", "bypass_mask")}
+                  if use_bypass else {})
+        return network(*inputs, capacity, **memory, **bypass)
 
     def loss(estimate, reference, capacity, fleet_capacity, turbine_weight, fleet_weight):
         if levels is None:
@@ -163,6 +184,7 @@ def train_transformer(arrays, settings):
     torch.use_deterministic_algorithms(True)
     devices = [torch.cuda.current_device()] if device == "cuda" else []
     final_capacity = tensors["refit_capacity"]
+    bypass_channels = int(tensors["predict_bypass"].shape[-1]) if use_bypass else 0
     mean = torch.zeros((len(tensors["predict_weather"]), len(final_capacity), 144), device=device)
     mass = torch.zeros_like(mean) if levels is not None else None
 
@@ -171,8 +193,9 @@ def train_transformer(arrays, settings):
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(seed)
             memory_width = tensors[f"{split}_memory"].shape[-1] if use_memory else 0
+            bypass_width = tensors[f"{split}_bypass"].shape[-1] if use_bypass else 0
             network = build_transformer(tensors[f"{split}_weather"].shape[-1], len(capacity), settings,
-                                        memory_width=memory_width).to(device)
+                                        memory_width=memory_width, bypass_width=bypass_width).to(device)
             optimizer = torch.optim.AdamW(network.parameters(), lr=settings["learning_rate"],
                                           weight_decay=settings["weight_decay"])
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, settings["epochs"])
@@ -230,6 +253,7 @@ def train_transformer(arrays, settings):
         "requested_device": requested, "device": device,
         "device_name": torch.cuda.get_device_name() if device == "cuda" else "CPU",
         "parameters": sum(parameter.numel() for parameter in network.parameters()),
+        "bypass_channels": bypass_channels,
         "elapsed_seconds": perf_counter() - started, "seeds": seed_records,
         "early_stopping_reused": early_stop is not None,
     }

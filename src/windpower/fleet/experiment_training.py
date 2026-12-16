@@ -373,12 +373,17 @@ def _transformer_training(period, available, power, speed, cleaning, observed_wi
 
 
 def _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online,
-                         spatial_weather, *, observed_wind=None):
+                         spatial_weather, *, observed_wind=None, bypass_weather=None):
     if sequence_weather is None:
         raise ValueError("Day Transformer requires issued GFS context")
     windows = config.windows
     settings = config.document["model"]
     raw_power = power.reshape(-1, STEPS_PER_DAY, power.shape[1]).transpose(0, 2, 1)
+    bypass_target = None
+    if bypass_weather is not None:
+        if bypass_weather.ndim != 3 or bypass_weather.shape[1] != 36 or len(bypass_weather) != len(raw_power):
+            raise ValueError("Pointwise bypass weather must align to the 36-hour daily transformer grid")
+        bypass_target = bypass_weather[:, 6:30]
     actual_days = np.isfinite(raw_power).any(axis=(1, 2))
     padding = day_context_padding(sequence_weather)
     pbl = config.document["features"]["groups"].get("boundary_layer_shear_gust", False)
@@ -426,9 +431,12 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
         refit_slice = slice(window.training.start // STEPS_PER_DAY, window.training.stop // STEPS_PER_DAY)
         refit = _transformer_training(refit_slice, available, raw_power, speed, cleaning, observed_days)
         model = DayTransformerModel(settings["params"])
+        predict_kwargs = {"selection": selection, "inner": inner_days, "early_stop": early_stop,
+                          "memory": memory}
+        if bypass_target is not None:
+            predict_kwargs["bypass"] = bypass_target
         estimates, runtime = model.fit_predict(
-            weather_inputs, padding, history, raw_power, refit, predict_days,
-            selection=selection, inner=inner_days, early_stop=early_stop, memory=memory,
+            weather_inputs, padding, history, raw_power, refit, predict_days, **predict_kwargs,
         )
         stop_profiles[profile_key] = runtime["seeds"]
         forecast[predict_days] = estimates
@@ -440,6 +448,8 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
             "turbine_capacity_kw": refit.capacity.tolist(), "fleet_capacity_kw": refit.fleet_capacity,
             "downweighted_training_points": int(np.count_nonzero(refit.turbine_weight < 1)),
             "downweighted_fleet_points": int(np.count_nonzero(refit.fleet_weight < 1)),
+            "bypass_channels": int(bypass_target.shape[-1]) if bypass_target is not None else 0,
+            "transformer_parameters": runtime.get("parameters"),
             "sequence_runtime": runtime,
         })
     return DayAheadForecast(forecast.transpose(0, 2, 1).reshape(power.shape), None, fits)
@@ -522,7 +532,7 @@ def fit_local_wind_share(reference, corrected, actual, capacity_kw, period):
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
     *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None, ifs_weather=None,
-    observed_wind=None,
+    observed_wind=None, bypass_weather=None,
 ) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
@@ -597,11 +607,17 @@ def fit_day_ahead(
         result.fits[0]["local_wind_blend"] = audit
         return DayAheadForecast(blended, None, result.fits)
     if settings["type"] == "day_transformer":
+        if settings.get("pointwise_bypass_12z") and bypass_weather is None and ifs_weather is not None:
+            ifs_weather, bypass_weather = _split_operational_12z_bypass(config, ifs_weather)
         if ifs_weather is not None:
             spatial_weather = (ifs_weather if spatial_weather is None
                                else np.concatenate((spatial_weather, ifs_weather), axis=-1))
-        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before, online,
-                                    spatial_weather, observed_wind=observed_wind)
+        if bypass_weather is None:
+            return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before,
+                                        online, spatial_weather, observed_wind=observed_wind)
+        return _fit_day_transformer(config, power, weather, sequence_weather, schedule, issue_days_before,
+                                    online, spatial_weather, observed_wind=observed_wind,
+                                    bypass_weather=bypass_weather)
     forecasts = np.full_like(power, np.nan)
     fit_records = []
     profiles = {}
@@ -770,19 +786,68 @@ def _drop_operational_12z_channels(config, ifs_weather):
     raise ValueError("IFS weather channel layout does not match operational 12Z slicing")
 
 
+def _split_operational_12z_bypass(config, ifs_weather):
+    """Isolate all operational 12Z from the trunk and return selected sources for the pointwise bypass."""
+    if ifs_weather is None:
+        raise ValueError("Pointwise bypass requires aligned IFS weather channels")
+    base, operational, local = _ifs_channel_layout(config)
+    if operational <= 0:
+        raise ValueError("Pointwise bypass requires pinned operational 12Z input")
+    total = ifs_weather.shape[-1]
+    if total not in (base + operational + local, base + operational):
+        raise ValueError("IFS weather channel layout does not match pointwise bypass slicing")
+    model = config.document["model"]
+    data = config.document["data"]
+    if "pointwise_bypass_12z" not in model:
+        members = model.get("ensemble", {}).get("members", ())
+        flagged = [member for member in members if "pointwise_bypass_12z" in member]
+        if len(flagged) == 1:
+            model = flagged[0]
+    requested = model.get("pointwise_bypass_12z", False)
+    order = [source for source in ("ifs_oper_12z", "aifs_single_12z")
+             if data.get(f"{source}_snapshot")]
+    if requested is True:
+        wanted = set(order)
+    elif isinstance(requested, list) and requested:
+        unknown = [source for source in requested if source not in order]
+        if unknown:
+            raise ValueError(f"Pointwise bypass sources require pinned 12Z channels: {unknown}")
+        wanted = set(requested)
+    else:
+        raise ValueError("Pointwise bypass expects true or a non-empty source list")
+    trunk = [ifs_weather[..., :base]]
+    if total == base + operational + local:
+        trunk.append(ifs_weather[..., base + operational:])
+    main = np.concatenate(trunk, axis=-1) if len(trunk) > 1 else ifs_weather[..., :base]
+    bypass_parts = []
+    offset = base
+    for source in order:
+        if source in wanted:
+            bypass_parts.append(ifs_weather[..., offset:offset + 3])
+        offset += 3
+    return main, np.concatenate(bypass_parts, axis=-1)
+
+
 def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather,
                   ifs_weather, *, observed_wind=None):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
-    member_weather = [
-        _drop_operational_12z_channels(member, ifs_weather)
-        if (member.document["model"].get("drop_operational_12z", False)
-            or member.document["model"].get("drop_operational_12z_sources"))
-        else ifs_weather
-        for member in members
-    ]
+    member_weather, member_bypass = [], []
+    for member in members:
+        member_model = member.document["model"]
+        if member_model.get("pointwise_bypass_12z"):
+            main, bypass = _split_operational_12z_bypass(member, ifs_weather)
+            member_weather.append(main)
+            member_bypass.append(bypass)
+        elif (member_model.get("drop_operational_12z", False)
+              or member_model.get("drop_operational_12z_sources")):
+            member_weather.append(_drop_operational_12z_channels(member, ifs_weather))
+            member_bypass.append(None)
+        else:
+            member_weather.append(ifs_weather)
+            member_bypass.append(None)
     frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
               if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
     if frozen is not None:
@@ -797,9 +862,11 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         for index, member in enumerate(members):
             folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
                                           issue_days_before=issue_days_before)
+            bypass_kwargs = ({"bypass_weather": member_bypass[index]}
+                             if member_bypass[index] is not None else {})
             result = fit_day_ahead(member, power, weather, folds, online=online, sequence_weather=sequence_weather,
                                    issue_days_before=issue_days_before, spatial_weather=spatial_weather,
-                                   ifs_weather=member_weather[index], observed_wind=observed_wind)
+                                   ifs_weather=member_weather[index], observed_wind=observed_wind, **bypass_kwargs)
             aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
             oof_estimates.append(aggregate[oof_period])
             metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
@@ -814,10 +881,13 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
             "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
         }
     active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
-    forecast = {index: fit_day_ahead(members[index], power, weather, schedule, online=online,
-                                    issue_days_before=issue_days_before, sequence_weather=sequence_weather,
-                                    spatial_weather=spatial_weather, ifs_weather=member_weather[index],
-                                    observed_wind=observed_wind)
+    forecast = {index: fit_day_ahead(
+                    members[index], power, weather, schedule, online=online,
+                    issue_days_before=issue_days_before, sequence_weather=sequence_weather,
+                    spatial_weather=spatial_weather, ifs_weather=member_weather[index],
+                    observed_wind=observed_wind,
+                    **({"bypass_weather": member_bypass[index]}
+                       if member_bypass[index] is not None else {}))
                 for index in active}
     blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
     fleet = None

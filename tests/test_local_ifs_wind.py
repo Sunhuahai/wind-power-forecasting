@@ -680,3 +680,130 @@ def test_drop_operational_12z_sources_config_validation():
     unknown["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = ["gfs_18z"]
     with pytest.raises(ValueError):
         parse_experiment_config(json.dumps(unknown).encode())
+
+
+def test_pointwise_bypass_config_splits_trunk_and_bypass_channels(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v27_d1_02_ens_aifs_analogue.json").read_text())
+    raw["model"]["ensemble"] = {
+        "members": [raw["model"]["ensemble"]["members"][0]],
+        "frozen_weights": [0.5, 0.5],
+        "weight_source": "unit_test",
+    }
+    member = raw["model"]["ensemble"]["members"][0]
+    member.pop("drop_operational_12z")
+    member["pointwise_bypass_12z"] = True
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    assert training._ifs_channel_layout(cfg) == (12, 6, 11)
+    weather = np.arange(2 * 36 * 29, dtype=float).reshape(2, 36, 29)
+    main, bypass = training._split_operational_12z_bypass(cfg, weather)
+    assert main.shape == (2, 36, 23) and bypass.shape == (2, 36, 6)
+    np.testing.assert_equal(main, np.concatenate((weather[..., :12], weather[..., 18:]), axis=-1))
+    np.testing.assert_equal(bypass, weather[..., 12:18])
+
+    raw_aifs = json.loads(json.dumps(raw))
+    raw_aifs["model"]["ensemble"]["members"][0]["pointwise_bypass_12z"] = ["aifs_single_12z"]
+    cfg_aifs = parse_experiment_config(json.dumps(raw_aifs).encode())
+    main_aifs, bypass_aifs = training._split_operational_12z_bypass(cfg_aifs, weather)
+    np.testing.assert_equal(main_aifs, main)
+    assert bypass_aifs.shape == (2, 36, 3)
+    np.testing.assert_equal(bypass_aifs, weather[..., 15:18])
+    with pytest.raises(ValueError, match="channel layout"):
+        training._split_operational_12z_bypass(cfg, weather[..., :20])
+
+    schedule = (training.FitWindow(slice(0, 144), None, slice(144, 288)),)
+    power = np.full((288, 10), 10.)
+    captured = []
+
+    def fake_day_ahead(config, power, weather, schedule, *, online=None, issue_days_before=1,
+                       sequence_weather=None, spatial_weather=None, ifs_weather=None, observed_wind=None,
+                       bypass_weather=None):
+        captured.append((None if ifs_weather is None else ifs_weather.copy(),
+                         None if bypass_weather is None else bypass_weather.copy()))
+        return training.DayAheadForecast(np.full_like(power, len(captured)), None, [{}])
+
+    monkeypatch.setattr(training, "fit_day_ahead", fake_day_ahead)
+    training._fit_ensemble(cfg, power, None, schedule, None, 1, None, None, weather)
+    assert captured[0][0].shape[-1] == 29 and captured[0][1] is None
+    assert captured[1][0].shape[-1] == 23 and captured[1][1].shape[-1] == 6
+    np.testing.assert_equal(captured[1][0], main)
+    np.testing.assert_equal(captured[1][1], bypass)
+
+
+def test_pointwise_bypass_config_validation():
+    raw = json.loads(Path("configs/experiments/v29_d1_01_pointwise_bypass_12z.json").read_text())
+    parsed = parse_experiment_config(json.dumps(raw).encode()).document
+    assert parsed["model"]["ensemble"]["members"][0]["pointwise_bypass_12z"] is True
+    both = json.loads(json.dumps(raw))
+    both["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_experiment_config(json.dumps(both).encode())
+    both_sources = json.loads(json.dumps(raw))
+    both_sources["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = ["ifs_oper_12z"]
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_experiment_config(json.dumps(both_sources).encode())
+    aifs = json.loads(Path("configs/experiments/v29_d1_02_pointwise_bypass_aifs.json").read_text())
+    missing = json.loads(json.dumps(aifs))
+    missing["data"].pop("aifs_single_12z_snapshot")
+    missing["data"]["aifs_single_12z_causal_debias"] = False
+    with pytest.raises(ValueError, match="Pointwise bypass 12Z requires pinned snapshots"):
+        parse_experiment_config(json.dumps(missing).encode())
+    empty = json.loads(json.dumps(raw))
+    empty["model"]["ensemble"]["members"][0]["pointwise_bypass_12z"] = []
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(empty).encode())
+    unknown = json.loads(json.dumps(raw))
+    unknown["model"]["ensemble"]["members"][0]["pointwise_bypass_12z"] = ["gfs_18z"]
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(unknown).encode())
+
+
+def test_day_transformer_bypass_standardizer_fits_training_days_only(monkeypatch):
+    from windpower.fleet import models
+    from windpower.fleet.models import DayTransformerModel, TransformerTraining
+
+    captured = []
+
+    def fake_train(arrays, settings):
+        captured.append({key: value.copy() for key, value in arrays.items()})
+        rows = len(arrays["predict_weather"])
+        turbines = arrays["refit_capacity"].shape[0]
+        return np.zeros((rows, turbines, STEPS_PER_DAY), dtype=np.float32), {"parameters": 0}
+
+    monkeypatch.delenv("WINDPOWER_TORCH_PYTHON", raising=False)
+    monkeypatch.setattr(models, "train_transformer", fake_train)
+    days, turbines = 4, 2
+    weather = np.ones((days, 36, 4))
+    padding = np.zeros((days, 36), dtype=bool)
+    history = np.ones((days, 24, turbines, 6))
+    bypass = np.arange(days * 24 * 3, dtype=float).reshape(days, 24, 3) * .25
+    bypass[0, 0, 0] = np.nan
+    power = np.ones((days, turbines, STEPS_PER_DAY))
+    weights = np.ones_like(power)
+    training = TransformerTraining(np.array([0, 1]), np.full(turbines, 100.), 200.,
+                                   weights[:2], weights[:2, :, 0])
+    model = DayTransformerModel({"device": "cpu"})
+    estimates, _ = model.fit_predict(
+        weather, padding, history, power, training, np.array([2, 3]),
+        selection=None, inner=None, early_stop={"seeds": [1]}, bypass=bypass,
+    )
+    assert estimates.shape == (2, turbines, STEPS_PER_DAY)
+    arrays = captured[0]
+    assert arrays["refit_bypass"].shape == (2, 24, 3)
+    assert arrays["refit_bypass_mask"].shape == (2, 24, 3)
+    assert arrays["refit_bypass_mask"].dtype == bool
+    assert not arrays["refit_bypass_mask"][0, 0, 0]
+    assert arrays["refit_bypass"][0, 0, 0] == 0
+    training_values = bypass[:2]
+    finite = np.isfinite(training_values)
+    center = np.where(finite, training_values, 0.).sum(axis=(0, 1)) / finite.sum(axis=(0, 1))
+    variance = (np.where(finite, (training_values - center) ** 2, 0.).sum(axis=(0, 1))
+                / finite.sum(axis=(0, 1)))
+    scale = np.sqrt(variance)
+    expected = np.where(finite, (training_values - center) / scale, 0.)
+    np.testing.assert_allclose(arrays["refit_bypass"], expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(arrays["refit_bypass_mask"], finite)
+    predicted_expected = (bypass[2:] - center) / scale
+    np.testing.assert_allclose(arrays["predict_bypass"], predicted_expected, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(center, bypass.reshape(-1, 3).mean(axis=0))

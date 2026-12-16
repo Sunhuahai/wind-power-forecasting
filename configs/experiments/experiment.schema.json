@@ -1163,6 +1163,25 @@
             ]
           },
           "default": []
+        },
+        "pointwise_bypass_12z": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "ifs_oper_12z",
+                  "aifs_single_12z"
+                ]
+              }
+            }
+          ],
+          "default": false
         }
       },
       "allOf": [
