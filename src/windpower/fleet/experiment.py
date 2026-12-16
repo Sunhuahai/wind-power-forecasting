@@ -116,20 +116,33 @@ AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS = 28
 AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS = 14
 
 
-def _causal_debias_oper(oper, observed_wind, start, stop, windows):
+AIFS_CAUSAL_DEBIAS_MIN_VARIANCE = 0.25
+AIFS_CAUSAL_DEBIAS_SLOPE_BOUNDS = (0.5, 1.5)
+
+
+def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"):
     """Debias operational 12Z wind speed with fleet nacelle errors strictly before the issue cutoff.
 
     Each target day only sees historical hourly pairs from the trailing 28 days
     ending before D-1 08:45 local time, and needs at least 14 valid days.
+    ``scalar`` keeps the historical additive correction. ``affine`` fits an OLS
+    line on the same causal window with a low-variance fallback to scalar and a
+    physical slope guardrail whose matched intercept preserves the window mean.
     """
+    if mode not in ("scalar", "affine"):
+        raise ValueError("Causal 12Z debias mode must be 'scalar' or 'affine'")
     days = (stop - start).days
     if (oper.ndim != 3 or oper.shape != (days, len(GFS_CONTEXT_HOURS), 3)
             or observed_wind.ndim != 2 or len(observed_wind) != days * STEPS_PER_DAY):
         raise ValueError("Expected daily AIFS 12Z contexts and aligned ten-minute nacelle winds")
     hourly_observed = fleet_hourly_wind(observed_wind)
     aifs_speed = oper[:, 6:30, 2]
-    residual = hourly_observed.reshape(-1) - aifs_speed.reshape(-1)
+    flat_aifs = aifs_speed.reshape(-1)
+    flat_observed = hourly_observed.reshape(-1)
+    residual = flat_observed - flat_aifs
     biases = np.full(days, np.nan)
+    slopes = np.full(days, np.nan)
+    intercepts = np.full(days, np.nan)
     valid_days = np.zeros(days, dtype=int)
     valid_hours = np.zeros(days, dtype=int)
     for day in range(days):
@@ -147,14 +160,38 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows):
         valid_hours[day] = int(finite.sum())
         if days_seen < AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS:
             continue
-        biases[day] = float(residual[window][finite].mean())
+        if mode == "scalar":
+            bias = float(residual[window][finite].mean())
+            biases[day] = bias
+            slopes[day] = 1.0
+            intercepts[day] = bias
+            continue
+        valid = window[finite]
+        x = flat_aifs[valid]
+        y = flat_observed[valid]
+        mean_x = float(x.mean())
+        mean_y = float(y.mean())
+        biases[day] = mean_y - mean_x
+        variance = float(np.mean((x - mean_x) ** 2))
+        if variance < AIFS_CAUSAL_DEBIAS_MIN_VARIANCE:
+            slope = 1.0
+            intercept = float(np.mean(y - x))
+        else:
+            covariance = float(np.mean((x - mean_x) * (y - mean_y)))
+            slope = float(np.clip(covariance / variance, *AIFS_CAUSAL_DEBIAS_SLOPE_BOUNDS))
+            intercept = mean_y - slope * mean_x
+        slopes[day] = slope
+        intercepts[day] = intercept
     corrected = oper.copy()
     for day in range(days):
-        if not np.isfinite(biases[day]):
+        if not np.isfinite(intercepts[day]):
             continue
         speed = oper[day, 6:30, 2]
         finite = np.isfinite(speed)
-        new_speed = np.where(finite, np.maximum(0., speed + biases[day]), np.nan)
+        if mode == "scalar":
+            new_speed = np.where(finite, np.maximum(0., speed + biases[day]), np.nan)
+        else:
+            new_speed = np.where(finite, np.maximum(0., slopes[day] * speed + intercepts[day]), np.nan)
         positive = finite & (speed > 0.)
         scale = np.zeros_like(speed)
         np.divide(new_speed, speed, out=scale, where=positive)
@@ -168,14 +205,26 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows):
         right = min(stop, datetime.fromisoformat(windows[f"{split}_end_exclusive"]).date())
         if left >= right:
             continue
-        values = biases[(left - start).days:(right - start).days]
+        extent = slice((left - start).days, (right - start).days)
+        values = biases[extent]
         applied = values[np.isfinite(values)]
+        slope_values = slopes[extent]
+        applied_slopes = slope_values[np.isfinite(slope_values)]
+        intercept_values = intercepts[extent]
+        applied_intercepts = intercept_values[np.isfinite(intercept_values)]
         by_split[split] = {
             "days": len(values), "applied_days": int(applied.size),
             "mean_bias_ms": float(applied.mean()) if applied.size else None,
+            "mean_slope": float(applied_slopes.mean()) if applied_slopes.size else None,
+            "min_slope": float(applied_slopes.min()) if applied_slopes.size else None,
+            "max_slope": float(applied_slopes.max()) if applied_slopes.size else None,
+            "mean_intercept": float(applied_intercepts.mean()) if applied_intercepts.size else None,
         }
     applied = biases[np.isfinite(biases)]
+    applied_slopes = slopes[np.isfinite(slopes)]
+    applied_intercepts = intercepts[np.isfinite(intercepts)]
     audit = {
+        "mode": mode,
         "lookback_days": AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS,
         "minimum_valid_days": AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS,
         "start": start.isoformat(), "stop_exclusive": stop.isoformat(),
@@ -183,8 +232,14 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows):
         "mean_bias_ms": float(applied.mean()) if applied.size else None,
         "min_bias_ms": float(applied.min()) if applied.size else None,
         "max_bias_ms": float(applied.max()) if applied.size else None,
+        "mean_slope": float(applied_slopes.mean()) if applied_slopes.size else None,
+        "min_slope": float(applied_slopes.min()) if applied_slopes.size else None,
+        "max_slope": float(applied_slopes.max()) if applied_slopes.size else None,
+        "mean_intercept": float(applied_intercepts.mean()) if applied_intercepts.size else None,
         "by_split": by_split,
         "daily_bias_ms": [float(value) if np.isfinite(value) else None for value in biases],
+        "daily_slope": [float(value) if np.isfinite(value) else None for value in slopes],
+        "daily_intercept": [float(value) if np.isfinite(value) else None for value in intercepts],
         "valid_days": valid_days.tolist(),
         "valid_hours": valid_hours.tolist(),
     }
@@ -280,8 +335,10 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         if data.get(f"{source}_causal_debias", False):
             if observed_wind is None:
                 raise ValueError(f"Causal {source} 12Z debias requires aligned observed nacelle wind")
+            mode = (data.get("aifs_single_12z_causal_debias_mode", "scalar")
+                    if source == "aifs_single_12z" else "scalar")
             oper, debias_audit = _causal_debias_oper(oper, observed_wind, start.date(), stop.date(),
-                                                     data["windows"])
+                                                     data["windows"], mode=mode)
             audit[f"{source}_causal_debias"] = debias_audit
         if source == "aifs_single_12z":
             aifs_wind = oper

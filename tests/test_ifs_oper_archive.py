@@ -475,3 +475,130 @@ def test_causal_ifs_debias_only_changes_ifs_oper_and_is_causal(monkeypatch):
     future = experiment._load_day_ahead(data, start, end)
     np.testing.assert_array_equal(future[6][:17, :, 12:15], enabled[6][:17, :, 12:15])
     assert not np.allclose(future[6][17, 6:30, 14], enabled[6][17, 6:30, 14])
+
+
+def test_causal_aifs_affine_debias_recovers_slope_and_scales_vectors():
+    from windpower.data.scada_grid import STEPS_PER_DAY
+    from windpower.fleet.experiment import _causal_debias_oper
+
+    days = 20
+    start, stop = date(2025, 1, 1), date(2025, 1, 21)
+    windows = {
+        "train_start": "2025-01-01", "train_end_exclusive": "2025-01-18",
+        "validation_start": "2025-01-18", "validation_end_exclusive": "2025-01-21",
+    }
+    hours = days * 24
+    speed_hourly = np.where(np.arange(hours) % 2 == 0, 3.0, 9.0).reshape(days, 24)
+    observed_hourly = 1.2 * speed_hourly + 0.5
+    observed = np.repeat(observed_hourly.reshape(-1), 6)[:, None] * np.ones((1, 2))
+    theta = np.radians(35.)
+    oper = np.full((days, 36, 3), np.nan)
+    oper[:, 6:30, 0] = speed_hourly * np.cos(theta)
+    oper[:, 6:30, 1] = speed_hourly * np.sin(theta)
+    oper[:, 6:30, 2] = speed_hourly
+    oper[19, 6, :] = 0.
+    oper[19, 7, :] = np.nan
+    corrected, audit = _causal_debias_oper(oper, observed, start, stop, windows, mode="affine")
+    assert audit["mode"] == "affine"
+    assert audit["daily_slope"][13] is None
+    assert audit["daily_slope"][14] == pytest.approx(1.2)
+    assert audit["daily_intercept"][14] == pytest.approx(0.5)
+    assert audit["mean_slope"] == pytest.approx(1.2)
+    assert audit["min_slope"] == pytest.approx(1.2)
+    assert audit["max_slope"] == pytest.approx(1.2)
+    assert audit["mean_intercept"] == pytest.approx(0.5)
+    assert audit["by_split"]["validation"]["applied_days"] == 3
+    assert audit["by_split"]["validation"]["mean_slope"] == pytest.approx(1.2)
+    assert audit["by_split"]["validation"]["mean_intercept"] == pytest.approx(0.5)
+    np.testing.assert_array_equal(corrected[13], oper[13])
+    expected_speed = 1.2 * speed_hourly[14] + 0.5
+    np.testing.assert_allclose(corrected[14, 6:30, 2], expected_speed)
+    np.testing.assert_allclose(corrected[14, 6:30, 0] / expected_speed, np.cos(theta))
+    np.testing.assert_allclose(corrected[14, 6:30, 1] / expected_speed, np.sin(theta))
+    np.testing.assert_allclose(np.hypot(corrected[14, 6:30, 0], corrected[14, 6:30, 1]), expected_speed)
+    np.testing.assert_array_equal(corrected[19, 6], [0., 0., 0.])
+    assert np.isnan(corrected[19, 7]).all()
+
+    # Scalar mode remains the default and is bit-identical to the historical entry point.
+    scalar_corrected, scalar_audit = _causal_debias_oper(oper, observed, start, stop, windows)
+    alias_corrected, alias_audit = _causal_debias_oper(oper, observed, start, stop, windows, mode="scalar")
+    np.testing.assert_array_equal(scalar_corrected, alias_corrected)
+    assert scalar_audit["mode"] == "scalar"
+    assert scalar_audit["mean_slope"] == 1.0
+    assert scalar_audit["mean_intercept"] == pytest.approx(scalar_audit["mean_bias_ms"])
+    assert alias_audit["daily_bias_ms"] == scalar_audit["daily_bias_ms"]
+    with pytest.raises(ValueError, match="debias mode"):
+        _causal_debias_oper(oper, observed, start, stop, windows, mode="quadratic")
+
+
+def test_causal_aifs_affine_debias_fallback_clip_and_leakage():
+    from windpower.data.scada_grid import STEPS_PER_DAY
+    from windpower.fleet.experiment import _causal_debias_oper
+
+    days = 20
+    start, stop = date(2025, 1, 1), date(2025, 1, 21)
+    windows = {
+        "train_start": "2025-01-01", "train_end_exclusive": "2025-01-18",
+        "validation_start": "2025-01-18", "validation_end_exclusive": "2025-01-21",
+    }
+
+    def make_oper(speed):
+        oper = np.full((days, 36, 3), np.nan)
+        oper[:, 6:30, 0] = speed * 0.6
+        oper[:, 6:30, 1] = speed * 0.8
+        oper[:, 6:30, 2] = speed
+        return oper
+
+    # Constant AIFS speed has zero variance: slope falls back to 1.0 and intercept to mean residual.
+    constant_speed = np.full((days, 24), 6.0)
+    observed_const = np.repeat(np.full(days * 24, 8.0), 6)[:, None] * np.ones((1, 2))
+    oper_const = make_oper(constant_speed)
+    corrected_const, audit_const = _causal_debias_oper(
+        oper_const, observed_const, start, stop, windows, mode="affine")
+    assert audit_const["daily_slope"][14] == 1.0
+    assert audit_const["daily_intercept"][14] == pytest.approx(2.0)
+    np.testing.assert_allclose(corrected_const[14, 6:30, 2], 8.0)
+
+    # Steep observed relation is physically clipped to a 1.5 slope with matched intercept.
+    vary = np.where(np.arange(days * 24) % 2 == 0, 3.0, 9.0).reshape(days, 24)
+    observed_steep = np.repeat((4.0 * vary).reshape(-1), 6)[:, None] * np.ones((1, 2))
+    oper_vary = make_oper(vary)
+    corrected_steep, audit_steep = _causal_debias_oper(
+        oper_vary, observed_steep, start, stop, windows, mode="affine")
+    assert audit_steep["daily_slope"][14] == pytest.approx(1.5)
+    assert audit_steep["daily_intercept"][14] == pytest.approx(24.0 - 1.5 * 6.0)
+    np.testing.assert_allclose(corrected_steep[14, 6:30, 2], 1.5 * vary[14] + 15.0)
+
+    # Changing observations at or after the D-1 08:45 cutoff must not affect earlier target days.
+    normal_obs = np.repeat((1.2 * vary + 0.5).reshape(-1), 6)[:, None] * np.ones((1, 2))
+    corrected, audit = _causal_debias_oper(oper_vary, normal_obs, start, stop, windows, mode="affine")
+    changed = normal_obs.copy()
+    cutoff = (16 - 1) * 24 + 8
+    changed[cutoff * 6:] += 25.0
+    corrected_changed, audit_changed = _causal_debias_oper(
+        oper_vary, changed, start, stop, windows, mode="affine")
+    np.testing.assert_array_equal(corrected_changed[:17], corrected[:17])
+    assert audit_changed["daily_slope"][16] == pytest.approx(audit["daily_slope"][16])
+    assert audit_changed["daily_intercept"][16] == pytest.approx(audit["daily_intercept"][16])
+    assert audit_changed["daily_intercept"][17] != audit["daily_intercept"][17]
+    assert np.isfinite(audit["valid_days"][14])
+    assert constant_speed.shape == (days, 24) and STEPS_PER_DAY > 0
+    assert np.isfinite(normal_obs).all()
+
+
+def test_causal_aifs_affine_debias_mode_config_validation():
+    raw = json.loads(Path("configs/experiments/v28_d1_01_aifs_affine_debias.json").read_text())
+    parsed = parse_experiment_config(json.dumps(raw).encode()).document
+    assert parsed["data"]["aifs_single_12z_causal_debias_mode"] == "affine"
+    scalar = json.loads(json.dumps(raw))
+    scalar["data"]["aifs_single_12z_causal_debias_mode"] = "scalar"
+    assert parse_experiment_config(json.dumps(scalar).encode()).document[
+        "data"]["aifs_single_12z_causal_debias_mode"] == "scalar"
+    disabled = json.loads(json.dumps(raw))
+    disabled["data"]["aifs_single_12z_causal_debias"] = False
+    with pytest.raises(ValueError, match="Causal AIFS 12Z debias mode"):
+        parse_experiment_config(json.dumps(disabled).encode())
+    invalid = json.loads(json.dumps(raw))
+    invalid["data"]["aifs_single_12z_causal_debias_mode"] = "quadratic"
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(invalid).encode())

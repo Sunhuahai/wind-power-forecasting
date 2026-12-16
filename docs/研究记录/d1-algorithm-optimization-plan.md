@@ -1175,3 +1175,11 @@ IFS 通道布局：基础 12 通道（6 ENS + 6 3×3 spatial）；业务确定�
 3. **P3 验证主分支权重稳健**：60 个完整日拟出的主分支权重 `[0.383, 0.617]` 与 V26-C 26 日拟出的 `[0.357, 0.643]` 高度一致（差 0.026），但 4 折方案因首折 AIFS 训练暴露偏短导致验证期 −0.102 pp，不替换 OOF 窗口。
 
 **最终判定：主控终审将 `v27_d1_02_ens_aifs_analogue`（61.150%、95/162）晋级为新日前 Champion（替代 V26-C `v26_d1_03_oof_weights_aifs_debias`），同时诚实注明其相对 V26-C 的 7 天块 95% CI `[−0.067, +0.388]` 略跨零（相对 V25 与 V6 均大幅严格转正）。** 全部 V27 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`（共同 25,754/26,208 有效点、162/182 完整日），产物保存在本机 `runs/v27_d1_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 361 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。
+
+## 27. V28 AIFS 因果仿射去偏与 Transformer 直喂 AIFS 消融（均未晋级，保留 V27 冠军 61.150%）
+
+围绕 V27 留下的两项单变量消融（均默认关闭/向后兼容）：
+1. **V28-A（`v28_d1_01_aifs_affine_debias`）**：将 AIFS 28 天因果去偏由标量升级为带斜率护栏 `[0.5, 1.5]` 的因果仿射去偏（审计均值 `slope=0.7901`、`intercept=+1.3353 m/s`）。结果 **60.960%、95/162 日**，相对 V27 **−0.190 pp［95% CI −0.384, −0.011］**、MAE +9.2 kW、RMSE +14.0 kW；中出力段虽小幅改善 +0.050 pp，但截距抬升导致低出力段显著退化 −0.240 pp，不晋级。
+2. **V28-B（`v28_d1_02_trans_keep_aifs`）**：通过 `drop_operational_12z_sources=["ifs_oper_12z"]` 仅隔离物理 IFS 12Z、允许去偏 AIFS 12Z（3 通道）直喂 Transformer（主融合 Transformer 23→26 通道、参数 115,782→116,166）。结果 **61.090%、88/162 日**，相对 V27 −0.060 pp［−0.572, +0.530］、**达标日 95→88（−7 日）**、MAE +158.5 kW、RMSE **+307.1 kW**（低段 +1.393 pp 但中段 −1.452 pp），不晋级。
+
+因两组单变量均未超过 V27（61.150%、95 日），按严格止损未运行组合实验。**结论：AIFS 因果标量去偏 + Transformer 彻底隔离全部单成员业务 12Z、仅经由 V27 融合相似日订正间接利用 AI 气象信号的结构已得到正反双向验证；日前 Champion 保持 `v27_d1_02_ens_aifs_analogue`（61.150%、95/162）。** 全部 V28 运行仅评分 `validation`、`test_unlocked=false`、`official_site_accuracy=null`，产物保存在本机 `runs/v28_d1_*`。全量 `uv run pytest -q`（`.venv-torch`，单线程 BLAS/OpenMP）通过 366 项、跳过 8 项；`uv run python scripts/check_repository.py` 通过。

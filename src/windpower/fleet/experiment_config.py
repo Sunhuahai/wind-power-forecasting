@@ -128,6 +128,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         task != "day_ahead" or "aifs_single_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
     ):
         raise ValueError("Causal AIFS 12Z debias requires D+1 IFS ENS and a pinned aifs_single_12z_snapshot")
+    if "aifs_single_12z_causal_debias_mode" in document["data"] and (
+        not document["data"].get("aifs_single_12z_causal_debias", False)
+    ):
+        raise ValueError("Causal AIFS 12Z debias mode requires aifs_single_12z_causal_debias")
+    if document["data"].get("aifs_single_12z_causal_debias_mode", "scalar") not in ("scalar", "affine"):
+        raise ValueError("Causal AIFS 12Z debias mode must be 'scalar' or 'affine'")
     if document["data"].get("ifs_oper_12z_causal_debias", False) and (
         task != "day_ahead" or "ifs_oper_12z_snapshot" not in document["data"] or "ifs_ens" not in document["data"]
     ):
@@ -137,6 +143,16 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             task != "day_ahead" or not operational or "ifs_ens" not in document["data"]
         ):
             raise ValueError("Dropping operational 12Z requires D+1 IFS ENS and pinned operational 12Z")
+        if "drop_operational_12z_sources" in estimator:
+            sources = estimator["drop_operational_12z_sources"]
+            if estimator.get("drop_operational_12z", False):
+                raise ValueError("drop_operational_12z and drop_operational_12z_sources are mutually exclusive")
+            if task != "day_ahead" or not operational or "ifs_ens" not in document["data"]:
+                raise ValueError("Dropping operational 12Z sources requires D+1 IFS ENS and pinned operational 12Z")
+            missing_sources = [source for source in sources
+                               if f"{source}_snapshot" not in document["data"]]
+            if not sources or missing_sources:
+                raise ValueError(f"Dropping operational 12Z sources requires pinned snapshots: {missing_sources}")
     if ifs := document["data"].get("ifs_ens"):
         if ifs.get("local_wind_correction", False) and task not in ("day_ahead", "medium_term"):
             raise ValueError("Local IFS wind correction requires D+1 or medium D+4 forecasts")

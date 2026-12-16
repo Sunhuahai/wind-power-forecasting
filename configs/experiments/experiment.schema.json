@@ -631,6 +631,13 @@
           "type": "boolean",
           "default": false
         },
+        "aifs_single_12z_causal_debias_mode": {
+          "enum": [
+            "scalar",
+            "affine"
+          ],
+          "default": "scalar"
+        },
         "ifs_oper_12z_causal_debias": {
           "type": "boolean",
           "default": false
@@ -1144,6 +1151,18 @@
         "drop_operational_12z": {
           "type": "boolean",
           "default": false
+        },
+        "drop_operational_12z_sources": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "ifs_oper_12z",
+              "aifs_single_12z"
+            ]
+          },
+          "default": []
         }
       },
       "allOf": [

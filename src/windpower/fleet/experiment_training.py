@@ -732,6 +732,35 @@ def _drop_operational_12z_channels(config, ifs_weather):
     if operational <= 0:
         raise ValueError("Dropping operational 12Z requires pinned operational 12Z input")
     total = ifs_weather.shape[-1]
+    model = config.document["model"]
+    data = config.document["data"]
+    sources = model.get("drop_operational_12z_sources")
+    if sources is None and not model.get("drop_operational_12z", False):
+        # Direct layout checks may pass the top-level config instead of a member config.
+        members = model.get("ensemble", {}).get("members", ())
+        flagged = [member for member in members if "drop_operational_12z_sources" in member]
+        if len(flagged) == 1 and not flagged[0].get("drop_operational_12z", False):
+            sources = flagged[0]["drop_operational_12z_sources"]
+    if model.get("drop_operational_12z", False) and sources:
+        raise ValueError("drop_operational_12z and drop_operational_12z_sources are mutually exclusive")
+    if sources:
+        if total not in (base + operational + local, base + operational):
+            raise ValueError("IFS weather channel layout does not match operational 12Z slicing")
+        order = [source for source in ("ifs_oper_12z", "aifs_single_12z")
+                 if data.get(f"{source}_snapshot")]
+        unknown = [source for source in sources if source not in order]
+        if unknown:
+            raise ValueError(f"Dropping operational 12Z sources requires pinned 12Z channels: {unknown}")
+        wanted = set(sources)
+        pieces = [ifs_weather[..., :base]]
+        offset = base
+        for source in order:
+            if source not in wanted:
+                pieces.append(ifs_weather[..., offset:offset + 3])
+            offset += 3
+        if total == base + operational + local:
+            pieces.append(ifs_weather[..., base + operational:])
+        return np.concatenate(pieces, axis=-1)
     if total == base + operational + local:
         return np.concatenate((ifs_weather[..., :base], ifs_weather[..., base + operational:]), axis=-1)
     if total == base + operational:
@@ -749,7 +778,9 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                for model in [incumbent, *settings["members"]]]
     member_weather = [
         _drop_operational_12z_channels(member, ifs_weather)
-        if member.document["model"].get("drop_operational_12z", False) else ifs_weather
+        if (member.document["model"].get("drop_operational_12z", False)
+            or member.document["model"].get("drop_operational_12z_sources"))
+        else ifs_weather
         for member in members
     ]
     frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]

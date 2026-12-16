@@ -596,3 +596,87 @@ def test_local_wind_aifs_blend_reads_debiased_aifs_without_future_leakage(monkey
     experiment._load_day_ahead(data, start, end)
     np.testing.assert_array_equal(captured[-1][:17], blended[:17])
     assert not np.allclose(captured[-1][17, 6:30, :3], blended[17, 6:30, :3])
+
+
+def test_drop_operational_12z_sources_slices_exact_channels_and_validates(monkeypatch):
+    from windpower.fleet import experiment_training as training
+
+    raw = json.loads(Path("configs/experiments/v27_d1_02_ens_aifs_analogue.json").read_text())
+    raw["model"]["ensemble"] = {
+        "members": [raw["model"]["ensemble"]["members"][0]],
+        "frozen_weights": [0.5, 0.5],
+        "weight_source": "unit_test",
+    }
+    raw["model"]["ensemble"]["members"][0].pop("drop_operational_12z")
+    raw["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = ["ifs_oper_12z"]
+    cfg = parse_experiment_config(json.dumps(raw).encode())
+    assert training._ifs_channel_layout(cfg) == (12, 6, 11)
+    weather = np.arange(2 * 36 * 29, dtype=float).reshape(2, 36, 29)
+
+    # Selective isolation keeps ENS/spatial (0:12), AIFS (15:18) and local wind (18:29).
+    dropped_ifs = training._drop_operational_12z_channels(cfg, weather)
+    assert dropped_ifs.shape == (2, 36, 26)
+    np.testing.assert_equal(dropped_ifs[..., :12], weather[..., :12])
+    np.testing.assert_equal(dropped_ifs[..., 12:15], weather[..., 15:18])
+    np.testing.assert_equal(dropped_ifs[..., 15:], weather[..., 18:])
+    np.testing.assert_equal(training._drop_operational_12z_channels(cfg, weather[..., :18]),
+                             np.concatenate((weather[..., :12], weather[..., 15:18]), axis=-1))
+
+    # Isolating AIFS instead keeps IFS 12Z and drops only its own three channels.
+    raw_aifs = json.loads(json.dumps(raw))
+    raw_aifs["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = ["aifs_single_12z"]
+    cfg_aifs = parse_experiment_config(json.dumps(raw_aifs).encode())
+    dropped_aifs = training._drop_operational_12z_channels(cfg_aifs, weather)
+    assert dropped_aifs.shape == (2, 36, 26)
+    np.testing.assert_equal(dropped_aifs[..., :15], weather[..., :15])
+    np.testing.assert_equal(dropped_aifs[..., 15:], weather[..., 18:])
+
+    # Legacy boolean still drops all six operational channels and keeps local wind.
+    legacy = json.loads(json.dumps(raw))
+    legacy["model"]["ensemble"]["members"][0].pop("drop_operational_12z_sources")
+    legacy["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
+    cfg_legacy = parse_experiment_config(json.dumps(legacy).encode())
+    dropped_legacy = training._drop_operational_12z_channels(cfg_legacy, weather)
+    assert dropped_legacy.shape == (2, 36, 23)
+    np.testing.assert_equal(dropped_legacy[..., :12], weather[..., :12])
+    np.testing.assert_equal(dropped_legacy[..., 12:], weather[..., 18:])
+
+    # Only the Transformer member loses IFS 12Z; the incumbent LightGBM keeps all 29 channels.
+    schedule = (training.FitWindow(slice(0, 144), None, slice(144, 288)),)
+    power = np.full((288, 10), 10.)
+    captured = []
+
+    def fake_day_ahead(config, power, weather, schedule, *, online=None, issue_days_before=1,
+                       sequence_weather=None, spatial_weather=None, ifs_weather=None, observed_wind=None):
+        captured.append(ifs_weather.copy() if ifs_weather is not None else None)
+        return training.DayAheadForecast(np.full_like(power, len(captured)), None, [{}])
+
+    monkeypatch.setattr(training, "fit_day_ahead", fake_day_ahead)
+    training._fit_ensemble(cfg, power, None, schedule, None, 1, None, None, weather)
+    assert captured[0].shape[-1] == 29
+    assert captured[1].shape[-1] == 26
+    np.testing.assert_equal(captured[1][..., :12], weather[..., :12])
+    np.testing.assert_equal(captured[1][..., 12:15], weather[..., 15:18])
+    np.testing.assert_equal(captured[1][..., 15:], weather[..., 18:])
+
+
+def test_drop_operational_12z_sources_config_validation():
+    raw = json.loads(Path("configs/experiments/v28_d1_02_trans_keep_aifs.json").read_text())
+    parsed = parse_experiment_config(json.dumps(raw).encode()).document
+    assert parsed["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] == ["ifs_oper_12z"]
+    both = json.loads(json.dumps(raw))
+    both["model"]["ensemble"]["members"][0]["drop_operational_12z"] = True
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_experiment_config(json.dumps(both).encode())
+    missing = json.loads(json.dumps(raw))
+    missing["data"].pop("ifs_oper_12z_snapshot")
+    with pytest.raises(ValueError, match="Dropping operational 12Z sources"):
+        parse_experiment_config(json.dumps(missing).encode())
+    empty = json.loads(json.dumps(raw))
+    empty["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = []
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(empty).encode())
+    unknown = json.loads(json.dumps(raw))
+    unknown["model"]["ensemble"]["members"][0]["drop_operational_12z_sources"] = ["gfs_18z"]
+    with pytest.raises(ValueError):
+        parse_experiment_config(json.dumps(unknown).encode())
