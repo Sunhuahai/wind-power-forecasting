@@ -22,11 +22,12 @@ from windpower.fleet.features import (
 from windpower.fleet.models import (
     DaySequenceModel, DayTransformerModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel,
     TransformerTraining, WeightedTreeModel,
-    blend_with_incumbent, fit_fleet_blend, search_lightgbm,
-    suspect_operation_weights,
+    blend_with_incumbent, fit_fleet_blend, fleet_shared_denominator_weights, monotone_wind_speed_constraints,
+    search_lightgbm, suspect_operation_weights,
 )
 
 from windpower.fleet.scada_memory import scada_memory
+from windpower.fleet.temporal_weighting import temporal_sample_weight
 
 
 @dataclass(frozen=True)
@@ -119,12 +120,24 @@ class FeaturePanel:
     eligible: np.ndarray
     power: np.ndarray
     observed_wind: np.ndarray | None = None
+    fleet_power: np.ndarray | None = None
+    feature_names: tuple[str, ...] = ()
 
     def at(self, positions: np.ndarray, identity: np.ndarray | None) -> np.ndarray:
         matrix = design(self.base, self.history, positions, self.history_days)
         if identity is not None:
             matrix = np.column_stack((matrix, np.broadcast_to(identity, (len(positions), len(identity)))))
         return matrix
+
+    def matrix_feature_names(self, identity_width: int = 0) -> tuple[str, ...]:
+        names = list(self.feature_names)
+        if names and len(names) != self.base.shape[1]:
+            raise ValueError("Feature names do not match the registered base feature matrix")
+        if self.history_days:
+            names.extend(f"power_history_{index}" for index in range(self.history_days * STEPS_PER_DAY))
+        if identity_width:
+            names.extend(f"turbine_identity_{index}" for index in range(identity_width))
+        return tuple(names)
 
     def labeled(self, period: slice, identity: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
         positions = self.label_positions(period)
@@ -134,8 +147,95 @@ class FeaturePanel:
         return period.start + np.flatnonzero(self.eligible[period] & np.isfinite(self.power[period]))
 
 
+def _curve_feature_names(groups: dict) -> list[str]:
+    names = []
+    if groups.get("wind_speed") or groups.get("wind_direction_components"):
+        if groups.get("wind_speed"):
+            names.append("gfs_wind_speed")
+        if groups.get("wind_direction_components"):
+            names.extend(("gfs_wind_speed_sin_direction", "gfs_wind_speed_cos_direction"))
+    if groups.get("power_lag_48h"):
+        names.append("power_lag_48h")
+    if groups.get("time_of_day"):
+        names.extend(("time_of_day_sin", "time_of_day_cos"))
+    return names
+
+
+def _cycle_evolution_feature_names() -> list[str]:
+    channels = ("u100", "v100", "speed100", "u80", "v80", "speed80", "gust", "speed100_minus_speed80")
+    return ([f"gfs_12z_{name}" for name in channels]
+            + [f"gfs_18z_minus_12z_{name}" for name in channels])
+
+
+def _ensemble_input_feature_names(config: dict, width: int | None = None) -> list[str]:
+    data = config["data"]
+    ifs = data.get("ifs_ens", {})
+    base: list[str] = []
+    if ifs:
+        base.extend(("ifs_ens_u", "ifs_ens_v", "ifs_ens_wind_speed", "ifs_ens_wind_spread",
+                     "ifs_ens_wind_p10", "ifs_ens_wind_p90"))
+        if ifs.get("spatial_context", False):
+            base.extend(("ifs_ens_spatial_east_west_u", "ifs_ens_spatial_east_west_v",
+                         "ifs_ens_spatial_north_south_u", "ifs_ens_spatial_north_south_v",
+                         "ifs_ens_spatial_upwind_peak", "ifs_ens_spatial_spread"))
+    if "gefs_ens" in data:
+        base.extend(("gefs_ens_u", "gefs_ens_v", "gefs_ens_wind_speed", "gefs_ens_wind_spread",
+                     "gefs_ens_wind_p10", "gefs_ens_wind_p90"))
+    if ifs.get("cross_source_physics", False):
+        base.extend(("cross_source_wind_mean", "cross_source_wind_delta", "cross_source_wind_delta_abs",
+                     "cross_source_wind_agreement", "cross_source_wind_ifs_cubic"))
+    operational: dict[str, list[str]] = {}
+    for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z"):
+        if data.get(f"{source}_snapshot"):
+            operational[source] = [f"{source}_u", f"{source}_v", f"{source}_wind_speed"]
+    local: list[str] = []
+    if ifs.get("local_wind_correction", False):
+        site = ifs.get("site_wind_model")
+        if not site:
+            local.append("local_ifs_wind_speed")
+        else:
+            site_params = site.get("params", {})
+            if site.get("type") == "flow":
+                local.extend(("local_ifs_flow_quantile_0", "local_ifs_flow_quantile_1",
+                              "local_ifs_flow_quantile_2"))
+            else:
+                local.append("local_ifs_wind_speed")
+                if site_params.get("low_power_risk", False):
+                    local.append("local_ifs_low_power_risk")
+            if site_params.get("per_turbine_deviation", False) or site_params.get("deviation_only", False):
+                local.extend(f"local_ifs_turbine_{turbine}_wind_speed" for turbine in data["turbines"])
+            if site_params.get("flow_channels", False):
+                local.extend(("local_ifs_flow_channel_0", "local_ifs_flow_channel_1",
+                              "local_ifs_flow_channel_2"))
+    if width is None:
+        return [*base, *(name for group in operational.values() for name in group), *local]
+    full = [*base, *(name for group in operational.values() for name in group), *local]
+    if width == len(full):
+        return full
+    # Reference ensembles may strip the trailing local-wind outputs (and optionally 12Z channels).
+    without_local = [*base, *(name for group in operational.values() for name in group)]
+    if width == len(without_local):
+        return without_local
+    if width == len(base):
+        return list(base)
+    if width == len(base) + len(local):
+        return [*base, *local]
+    model = config.get("model", {})
+    kept = list(operational)
+    if model.get("drop_operational_12z", False):
+        kept = []
+    elif sources := model.get("drop_operational_12z_sources"):
+        kept = [source for source in kept if source not in sources]
+    kept_operational = [name for source in kept for name in operational[source]]
+    for candidate in ([*base, *kept_operational, *local], [*base, *kept_operational]):
+        if width == len(candidate):
+            return candidate
+    raise ValueError(f"IFS feature names layout does not match {width} input channels")
+
+
 def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None, *,
-                     issue_days_before=1, evolution=None, ifs_core=None, observed_wind=None) -> FeaturePanel:
+                     issue_days_before=1, evolution=None, ifs_core=None, observed_wind=None,
+                     fleet_power=None) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
@@ -145,29 +245,45 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
         groups=tuple(name for name in D1_CURVE_GROUPS if groups[name]),
         power_lag=(issue_days_before + 1) * STEPS_PER_DAY,
     )
+    names = _curve_feature_names(groups)
     if extra := groups.get("extra_weather"):
         hourly_extra = weather[:, [columns[name] for name in extra]]
         base = np.column_stack((base, np.repeat(hourly_extra, STEPS_PER_HOUR, axis=0)))
+        names.extend(f"extra_weather_{name}" for name in extra)
     if evolution is not None:
         base = np.column_stack((base, evolution))
+        names.extend(_cycle_evolution_feature_names())
     if ifs_core is not None:
         base = np.column_stack((base, ifs_core))
+        names.extend(_ensemble_input_feature_names(config, ifs_core.shape[1]))
     if groups.get("daily_weather_context"):
         context = daily_weather_context(*(weather[:, columns[name]] for name in (*GFS_WIND_VARIABLES,
                                                                                     *GFS_D1_EXTRA_FIELDS)))
         base = np.column_stack((base, context))
+        names.extend(("daily_u80", "daily_v80", "daily_gust", "daily_speed_minus_80m", "daily_gust_minus_speed",
+                      *(f"daily_wind_tendency_{lag}_{kind}" for lag in (1, 3, 6)
+                        for kind in ("past", "future", "turn")),
+                      "daily_wind_mean", "daily_wind_max", "daily_wind_std",
+                      "daily_wind_q25", "daily_wind_q50", "daily_wind_q75"))
     if groups.get("scada_lowdim_state"):
         if online is None:
             raise ValueError("SCADA low-dimensional state requires generating_h observations")
         state = scada_state_features(power, online, weather[:, columns[GFS_WIND_VARIABLES[0]]],
                                      issue_days_before=issue_days_before)
         base = np.column_stack((base, state))
+        names.extend(("scada_6h_mean", "scada_6h_median", "scada_6h_online_share",
+                      "scada_24h_mean", "scada_24h_median", "scada_24h_online_share", "scada_residual_ema"))
     if pbl:
         speed, direction = (weather[:, columns[name]] for name in GFS_WIND_VARIABLES)
         radians = np.deg2rad(direction)
         extra = boundary_layer_shear_gust(speed, -speed * np.sin(radians), -speed * np.cos(radians),
                                           *(weather[:, columns[name]] for name in GFS_D1_EXTRA_FIELDS))
         base = np.column_stack((base, np.repeat(extra, STEPS_PER_HOUR, axis=0)))
+        names.extend(("boundary_layer_speed80", "boundary_layer_shear_speed100_minus_speed80",
+                      "boundary_layer_veer_cosine", "boundary_layer_gust",
+                      "boundary_layer_gust_minus_speed100"))
+    if names and len(names) != base.shape[1]:
+        raise ValueError(f"Feature name layout mismatch: {len(names)} names for {base.shape[1]} columns")
 
     allow_nan = config["features"]["missing_policy"] == "allow_feature_nan"
     eligible = feature_rows(base, allow_nan=allow_nan)
@@ -183,7 +299,7 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
         history, covered = daily_power_history(power, days, time.fromisoformat(settings["last_at"]),
                                                 issue_days_before=issue_days_before)
         eligible &= np.repeat(covered & feature_rows(history, allow_nan=allow_nan), STEPS_PER_DAY)
-    return FeaturePanel(base, history, days, eligible, power, observed_wind)
+    return FeaturePanel(base, history, days, eligible, power, observed_wind, fleet_power, tuple(names))
 
 
 def _issued_weather_rows(weather, fields, pbl):
@@ -205,7 +321,9 @@ def _cleaning_multiplier(settings, panel, period, capacity):
     return suspect_operation_weights(wind, panel.power[positions], capacity, cleaning)
 
 
-def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None, *, profile=None, multiplier=None):
+def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | None, *, profile=None, multiplier=None,
+               sample_weight=None, validation_sample_weight=None, temporal_weight=None,
+               validation_temporal_weight=None, feature_names=None):
     if not len(train[1]) or (inner is not None and not len(inner[1])):
         raise ValueError("The selected training or inner validation window has no eligible labels")
     params = settings["params"]
@@ -217,6 +335,8 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
     cleaning = settings.get("training_cleaning")
     if multiplier is None and cleaning:
         multiplier = suspect_operation_weights(train[0][:, 0], train[1], capacity_kw, cleaning)
+    if profile is not None and sample_weight is not None:
+        raise ValueError("Explicit sample weights cannot be combined with weight search profiles")
     if settings["type"] == "lightgbm":
         early = settings.get("early_stopping")
         weights = {}
@@ -224,22 +344,47 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
             params = params | {key: profile[key] for key in ("objective", "reg_lambda", "n_estimators")}
             weights.update(weight_exponent=profile["exponent"], weight_floor=profile["floor"])
             early = None
+        if settings.get("monotone_wind_speed_constraints", False):
+            if feature_names is None:
+                raise ValueError("Monotone wind speed constraints require named LightGBM features")
+            if len(feature_names) != train[0].shape[1]:
+                raise ValueError("Monotone constraint feature names must align with the training design")
+            constraints, constrained = monotone_wind_speed_constraints(feature_names)
+            if not constrained:
+                raise ValueError("Monotone wind speed constraints found no primary scalar wind speed feature")
+            params = params | {"monotone_constraints": constraints}
         model = LightGBMFleetModel(params, capacity_kw=capacity_kw, weighted=weighted, prediction_bounds=bounds,
                                   early_stopping_rounds=early["rounds"] if early else None, **weights)
         model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
-        return model.fit(*train, validation=inner, training_multiplier=multiplier)
+        extra = {}
+        if sample_weight is not None:
+            extra["sample_weight"] = sample_weight
+        if validation_sample_weight is not None:
+            extra["validation_sample_weight"] = validation_sample_weight
+        if temporal_weight is not None:
+            extra["temporal_weight"] = temporal_weight
+        if validation_temporal_weight is not None:
+            extra["validation_temporal_weight"] = validation_temporal_weight
+        return model.fit(*train, validation=inner, training_multiplier=multiplier, **extra)
     if settings["type"] in {"catboost", "hist_gradient_boosting"}:
+        if validation_sample_weight is not None or validation_temporal_weight is not None:
+            raise ValueError("Validation sample weights are only supported by LightGBM")
         model = WeightedTreeModel(settings["type"], params, capacity_kw=capacity_kw, weighted=weighted,
                                   prediction_bounds=bounds)
         model.downweighted_points_ = int(np.count_nonzero(multiplier < 1)) if multiplier is not None else 0
-        return model.fit(*train, training_multiplier=multiplier)
+        extra = {}
+        if sample_weight is not None:
+            extra["sample_weight"] = sample_weight
+        if temporal_weight is not None:
+            extra["temporal_weight"] = temporal_weight
+        return model.fit(*train, training_multiplier=multiplier, **extra)
     if settings["type"] == "weighted_curve":
         model = WeightedCurveModel(params, exponent=2 if weighted else 0, prediction_bounds=bounds)
         return model.fit(*train, capacity_kw=capacity_kw)
     return PhysicsCurveModel(params, prediction_bounds=bounds).fit(*train)
 
 
-def _fit_turbine_window(settings, panel, window, profile):
+def _fit_turbine_window(settings, panel, window, profile, *, origin=None):
     training = window.training
     if settings.get("weight_search"):
         past = slice(training.start, window.inner_validation.stop)
@@ -257,10 +402,52 @@ def _fit_turbine_window(settings, panel, window, profile):
     inner = panel.labeled(window.inner_validation, None) if window.inner_validation and profile is None else None
     capacity = training_capacity_kw(panel.power[training])
     multiplier = _cleaning_multiplier(settings, panel, training, capacity)
-    return _fit_model(settings, capacity, train, inner, profile=profile, multiplier=multiplier), len(train[1]), profile
+    sample_weight = validation_sample_weight = None
+    temporal_weight = validation_temporal_weight = None
+    if settings.get("weight_scope", "turbine") == "fleet":
+        if settings.get("weight_search"):
+            raise ValueError("Fleet weight scope cannot be combined with weight search")
+        if panel.fleet_power is None:
+            raise ValueError("Fleet weight scope requires the aligned ten-turbine sum panel")
+        fleet_capacity = training_capacity_kw(panel.fleet_power[training])
+        train_positions = panel.label_positions(training)
+        sample_weight = fleet_shared_denominator_weights(
+            panel.power[train_positions], panel.fleet_power[train_positions], capacity, fleet_capacity,
+        )
+        if inner is not None:
+            inner_positions = panel.label_positions(window.inner_validation)
+            validation_sample_weight = fleet_shared_denominator_weights(
+                panel.power[inner_positions], panel.fleet_power[inner_positions], capacity, fleet_capacity,
+            )
+    if temporal := settings.get("temporal_sample_weighting"):
+        if origin is None:
+            raise ValueError("Temporal sample weighting requires the registered training origin date")
+        if settings["type"] not in {"lightgbm", "catboost", "hist_gradient_boosting"}:
+            raise ValueError("Temporal sample weighting for tree models requires a tree estimator")
+        cutoff = (training.stop - 1) // STEPS_PER_DAY
+        train_positions = panel.label_positions(training)
+        temporal_weight = temporal_sample_weight(
+            train_positions // STEPS_PER_DAY, cutoff, origin, temporal,
+        )
+        if inner is not None:
+            inner_positions = panel.label_positions(window.inner_validation)
+            validation_temporal_weight = temporal_sample_weight(
+                inner_positions // STEPS_PER_DAY, cutoff, origin, temporal,
+            )
+    extra = {}
+    if temporal_weight is not None:
+        extra["temporal_weight"] = temporal_weight
+    if validation_temporal_weight is not None:
+        extra["validation_temporal_weight"] = validation_temporal_weight
+    if settings.get("monotone_wind_speed_constraints", False):
+        extra["feature_names"] = panel.matrix_feature_names()
+    return _fit_model(settings, capacity, train, inner, profile=profile, multiplier=multiplier,
+                      sample_weight=sample_weight,
+                      validation_sample_weight=validation_sample_weight,
+                      **extra), len(train[1]), profile
 
 
-def _fit_day_sequence(settings, panel, window, output):
+def _fit_day_sequence(settings, panel, window, output, *, origin=None):
     def positions(period, eligible):
         day_starts = np.arange(period.start, period.stop, STEPS_PER_DAY)
         indices = day_starts[:, None] + np.arange(STEPS_PER_DAY)
@@ -286,6 +473,12 @@ def _fit_day_sequence(settings, panel, window, output):
         multiplier = suspect_operation_weights(x[:, :, 0], y, capacity, cleaning)
     else:
         multiplier = np.ones_like(y)
+    if temporal := settings.get("temporal_sample_weighting"):
+        if origin is None:
+            raise ValueError("Temporal sample weighting requires the registered training origin date")
+        cutoff = (window.training.stop - 1) // STEPS_PER_DAY
+        day_indices = train[:, 0] // STEPS_PER_DAY
+        multiplier = multiplier * temporal_sample_weight(day_indices, cutoff, origin, temporal)[:, None]
     bounds = settings.get("prediction_bounds_kw")
     bounds = (bounds.get("min"), bounds.get("max")) if bounds else None
     if settings.get("clip_to_training_capacity"):
@@ -335,7 +528,10 @@ def _predict_pooled(settings, panels, power, window, forecasts, *, normalize: bo
             for panel, scale in zip(panels, scales, strict=True)])
         if len(multiplier) != len(train[1]):
             raise ValueError("Pooled availability weights do not align with pooled training rows")
-    model = _fit_model(model_settings, capacity, train, inner, multiplier=multiplier)
+    extra = {}
+    if model_settings.get("monotone_wind_speed_constraints", False):
+        extra["feature_names"] = panels[0].matrix_feature_names(len(panels))
+    model = _fit_model(model_settings, capacity, train, inner, multiplier=multiplier, **extra)
     for panel, turbine_id, output, scale in zip(panels, identity, forecasts.T, scales, strict=True):
         bounds = (fixed_bounds.get("min"), fixed_bounds.get("max")) if normalize and fixed_bounds else None
         _predict_panel(model, panel, window.prediction, turbine_id, output, scale_kw=scale, bounds_kw=bounds)
@@ -352,7 +548,8 @@ def _transformer_folds(window, gap_days, fraction, registered_days):
     return slice(first, fit_stop), slice(inner_start, last)
 
 
-def _transformer_training(period, available, power, speed, cleaning, observed_wind=None):
+def _transformer_training(period, available, power, speed, cleaning, observed_wind=None, *,
+                          temporal=None, origin=None):
     days = period.start + np.flatnonzero(available[period])
     past = power[period]
     if not len(days):
@@ -369,6 +566,13 @@ def _transformer_training(period, available, power, speed, cleaning, observed_wi
         fleet_weights = suspect_operation_weights(speed[days], observed.sum(axis=1), fleet_capacity, cleaning)
     else:
         turbine_weights, fleet_weights = np.ones_like(observed), np.ones_like(observed[:, 0])
+    if temporal:
+        if origin is None:
+            raise ValueError("Temporal sample weighting requires the registered training origin date")
+        cutoff = int(period.stop - 1)
+        day_weights = temporal_sample_weight(days, cutoff, origin, temporal)
+        turbine_weights = turbine_weights * day_weights[:, None, None]
+        fleet_weights = fleet_weights * day_weights[:, None]
     return TransformerTraining(days, capacity, fleet_capacity, turbine_weights, fleet_weights)
 
 
@@ -471,6 +675,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
     registered_days = (windows.train_end_exclusive - windows.train_start).days
     available = weather_days & actual_days
     cleaning = settings.get("training_cleaning")
+    temporal = settings.get("temporal_sample_weighting")
 
     def iso(index):
         return (windows.train_start + timedelta(days=index)).isoformat()
@@ -481,14 +686,16 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
         profile_key = (fit.start, fit.stop, inner.start, inner.stop)
         early_stop = stop_profiles.get(profile_key)
         selection = _transformer_training(fit, available, raw_power, speed, cleaning,
-                                          observed_days) if early_stop is None else None
+                                          observed_days, temporal=temporal,
+                                          origin=windows.train_start) if early_stop is None else None
         inner_days = inner.start + np.flatnonzero(available[inner])
         predict_slice = slice(window.prediction.start // STEPS_PER_DAY, window.prediction.stop // STEPS_PER_DAY)
         predict_days = predict_slice.start + np.flatnonzero(weather_days[predict_slice])
         if not len(inner_days):
             raise ValueError("No eligible weather and labels in the Transformer training or early-stopping fold")
         refit_slice = slice(window.training.start // STEPS_PER_DAY, window.training.stop // STEPS_PER_DAY)
-        refit = _transformer_training(refit_slice, available, raw_power, speed, cleaning, observed_days)
+        refit = _transformer_training(refit_slice, available, raw_power, speed, cleaning, observed_days,
+                                      temporal=temporal, origin=windows.train_start)
         model = DayTransformerModel(transformer_params)
         predict_kwargs = {"selection": selection, "inner": inner_days, "early_stop": early_stop,
                           "memory": memory}
@@ -690,15 +897,28 @@ def fit_day_ahead(
         hourly = ifs_weather[:, 6:30]
         ifs_core = np.repeat(hourly.reshape(-1, hourly.shape[-1]), STEPS_PER_HOUR, axis=0)
     observed_by_turbine = observed_wind.T if observed_wind is not None else [None] * len(turbines)
+    # Missing-skipping row sum: any absent turbine makes the fleet sum unavailable for that slot.
+    complete_fleet_power = power.sum(axis=1)
     panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before,
-                              evolution=evolution, ifs_core=ifs_core, observed_wind=observed)
+                              evolution=evolution, ifs_core=ifs_core, observed_wind=observed,
+                              fleet_power=complete_fleet_power)
               for values, flags, observed in zip(power.T, online_by_turbine, observed_by_turbine, strict=True)]
     fleet = fleet_panel = None
     if settings.get("fleet_head") == "direct":
         fleet = np.full(len(power), np.nan)
         fleet_panel = _day_ahead_panel(power.sum(axis=1), weather, document,
                                        None if online is None else online.mean(axis=1), issue_days_before=issue_days_before,
-                                       observed_wind=None if observed_wind is None else observed_wind.mean(axis=1))
+                                       observed_wind=None if observed_wind is None else observed_wind.mean(axis=1),
+                                       fleet_power=complete_fleet_power)
+    origin = config.windows.train_start
+    window_kwargs = {"origin": origin} if settings.get("temporal_sample_weighting") else {}
+    monotone_features = None
+    if settings["type"] == "lightgbm" and settings.get("monotone_wind_speed_constraints", False):
+        name_width = len(panels)
+        _, monotone_features = monotone_wind_speed_constraints(
+            panels[0].matrix_feature_names(name_width if settings["scope"] in {"pooled", "pooled_normalized"} else 0)
+        )
+        print("monotone_wind_speed_constraints +1: " + ", ".join(monotone_features), flush=True)
     for window in schedule:
         sizes = {}
         downweighted = {}
@@ -716,10 +936,11 @@ def fit_day_ahead(
                 try:
                     if settings["type"] in {"day_torch", "day_ridge"}:
                         sizes[turbine], downweighted[turbine], sequence_runtime = _fit_day_sequence(
-                            settings, panel, window, output,
+                            settings, panel, window, output, **window_kwargs,
                         )
                         continue
-                    model, size, profile = _fit_turbine_window(settings, panel, window, profiles.get(turbine))
+                    model, size, profile = _fit_turbine_window(settings, panel, window, profiles.get(turbine),
+                                                                **window_kwargs)
                     _predict_panel(model, panel, window.prediction, None, output)
                     sizes[turbine] = size
                     if profile is not None:
@@ -730,7 +951,7 @@ def fit_day_ahead(
                     raise ValueError(f"{turbine}: {exc}") from exc
         if fleet_panel is not None:
             model, sizes["fleet_direct"], profile = _fit_turbine_window(settings, fleet_panel, window,
-                                                                        profiles.get("fleet_direct"))
+                                                                        profiles.get("fleet_direct"), **window_kwargs)
             _predict_panel(model, fleet_panel, window.prediction, None, fleet)
             if profile is not None:
                 profiles["fleet_direct"] = profile
@@ -748,6 +969,8 @@ def fit_day_ahead(
             fit_records[-1]["sequence_runtime"] = sequence_runtime
         if settings.get("training_cleaning"):
             fit_records[-1]["downweighted_training_points"] = downweighted
+        if monotone_features is not None:
+            fit_records[-1]["monotone_wind_speed_constraints"] = list(monotone_features)
     if settings.get("fleet_head") == "reconcile":
         fleet, calibration = _reconcile_fleet(config, power, weather, forecasts, online)
         fit_records[0]["fleet_calibration"] = calibration
@@ -887,6 +1110,23 @@ def _split_operational_12z_bypass(config, ifs_weather):
     return main, np.concatenate(bypass_parts, axis=-1)
 
 
+def _member_fleet_series(result: DayAheadForecast) -> np.ndarray:
+    return result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
+
+
+def _weighted_member_blend(predictions: np.ndarray, step_weights: np.ndarray) -> np.ndarray:
+    """Blend member predictions with per-step weights, keeping incumbent coverage."""
+    weights = step_weights.reshape(
+        (len(step_weights),) + (1,) * (predictions.ndim - 2) + (predictions.shape[-1],),
+    )
+    available = np.isfinite(predictions)
+    effective = np.where(available, weights, 0.)
+    total = effective.sum(axis=-1)
+    combined = (np.where(available, predictions, 0.) * effective).sum(axis=-1)
+    incumbent = predictions[..., 0]
+    return np.divide(combined, total, out=incumbent.copy(), where=np.isfinite(incumbent) & (total > 0))
+
+
 def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather,
                   ifs_weather, *, observed_wind=None):
     settings = config.document["model"]["ensemble"]
@@ -907,42 +1147,49 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         else:
             member_weather.append(ifs_weather)
             member_bypass.append(None)
-    frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
-              if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
-    if frozen is not None:
-        weights = np.asarray(frozen)
-        calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
+    online_settings = settings.get("online_aggregation")
+    if online_settings is not None:
+        active = list(range(len(members)))
+        calibration = None
     else:
-        holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"],
-                                       issue_days_before=issue_days_before)
-        first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
-        oof_period = slice(first, stop)
-        oof_estimates, metadata = [], []
-        for index, member in enumerate(members):
-            folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
-                                          issue_days_before=issue_days_before)
-            bypass_kwargs = ({"bypass_weather": member_bypass[index]}
-                             if member_bypass[index] is not None else {})
-            result = fit_day_ahead(member, power, weather, folds, online=online, sequence_weather=sequence_weather,
-                                   issue_days_before=issue_days_before, spatial_weather=spatial_weather,
-                                   ifs_weather=member_weather[index], observed_wind=observed_wind, **bypass_kwargs)
-            aggregate = result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
-            oof_estimates.append(aggregate[oof_period])
-            metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
-        labels = power.sum(axis=1)
-        min_member_weight = float(settings.get("min_member_weight", 0.0))
-        weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
-                                                training_capacity_kw(labels[:stop]),
-                                                min_member_weight=min_member_weight)
-        origin = config.windows.train_start
-        calibration = {
-            "weights": weights.tolist(), "weight_source": "training_oof_fit_fleet_blend",
-            "min_member_weight": min_member_weight,
-            "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
-            "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
-            "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
-        }
-    active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
+        frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
+                  if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
+        if frozen is not None:
+            weights = np.asarray(frozen)
+            calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
+        else:
+            holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"],
+                                           issue_days_before=issue_days_before)
+            first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
+            oof_period = slice(first, stop)
+            oof_estimates, metadata = [], []
+            for index, member in enumerate(members):
+                folds = training_oof_schedule(member, settings["block_days"], settings["folds"],
+                                              issue_days_before=issue_days_before)
+                bypass_kwargs = ({"bypass_weather": member_bypass[index]}
+                                 if member_bypass[index] is not None else {})
+                result = fit_day_ahead(member, power, weather, folds, online=online,
+                                       sequence_weather=sequence_weather,
+                                       issue_days_before=issue_days_before, spatial_weather=spatial_weather,
+                                       ifs_weather=member_weather[index], observed_wind=observed_wind,
+                                       **bypass_kwargs)
+                aggregate = _member_fleet_series(result)
+                oof_estimates.append(aggregate[oof_period])
+                metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
+            labels = power.sum(axis=1)
+            min_member_weight = float(settings.get("min_member_weight", 0.0))
+            weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
+                                                    training_capacity_kw(labels[:stop]),
+                                                    min_member_weight=min_member_weight)
+            origin = config.windows.train_start
+            calibration = {
+                "weights": weights.tolist(), "weight_source": "training_oof_fit_fleet_blend",
+                "min_member_weight": min_member_weight,
+                "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
+                "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
+                "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
+            }
+        active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(
                     members[index], power, weather, schedule, online=online,
                     issue_days_before=issue_days_before, sequence_weather=sequence_weather,
@@ -951,12 +1198,47 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                     **({"bypass_weather": member_bypass[index]}
                        if member_bypass[index] is not None else {}))
                 for index in active}
-    blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
-    fleet = None
-    if any(result.fleet_kw is not None for result in forecast.values()):
-        estimates = [result.turbines_kw.sum(axis=1) if result.fleet_kw is None else result.fleet_kw
-                     for result in forecast.values()]
-        fleet = blend_with_incumbent(estimates, weights[active])
+    if online_settings is not None:
+        from windpower.fleet.online_ensemble import online_expert_blend
+
+        first, stop = schedule[0].prediction.start, schedule[-1].prediction.stop
+        if first >= stop or (stop - first) % STEPS_PER_DAY:
+            raise ValueError("Online aggregation requires complete aligned target days")
+        days = (stop - first) // STEPS_PER_DAY
+        labels = power.sum(axis=1)
+        train_stop = (config.windows.train_end_exclusive - config.windows.train_start).days * STEPS_PER_DAY
+        capacity = training_capacity_kw(labels[:train_stop])
+        member_estimates = np.column_stack([
+            _member_fleet_series(forecast[index])[first:stop] for index in active
+        ])
+        aggregation = online_expert_blend(
+            labels[first:stop].reshape(days, STEPS_PER_DAY),
+            member_estimates.reshape(days, STEPS_PER_DAY, len(active)),
+            capacity, mode=online_settings["mode"],
+            parameters={key: value for key, value in online_settings.items() if key != "mode"},
+            issue_days_before=issue_days_before,
+        )
+        step_weights = np.repeat(aggregation.weights_by_day, STEPS_PER_DAY, axis=0)
+        turbine_members = np.stack(
+            [forecast[index].turbines_kw[first:stop] for index in active], axis=-1,
+        )
+        blended = np.full_like(power, np.nan)
+        blended[first:stop] = _weighted_member_blend(turbine_members, step_weights)
+        fleet = None
+        if any(result.fleet_kw is not None for result in forecast.values()):
+            fleet = np.full(len(power), np.nan)
+            fleet[first:stop] = aggregation.blended
+        calibration = {
+            "weights": aggregation.weights_by_day[-1].tolist(),
+            "weight_source": online_settings["mode"],
+            "online_aggregation": aggregation.audit,
+        }
+    else:
+        blended = blend_with_incumbent([forecast[index].turbines_kw for index in active], weights[active])
+        fleet = None
+        if any(result.fleet_kw is not None for result in forecast.values()):
+            estimates = [_member_fleet_series(result) for result in forecast.values()]
+            fleet = blend_with_incumbent(estimates, weights[active])
     fits = forecast[0].fits
     fits[0]["ensemble_calibration"] = calibration | {"member_final_fits": {
         str(index): fit.fits for index, fit in forecast.items() if index != 0

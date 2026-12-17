@@ -15,6 +15,7 @@ from windpower.data.scada_grid import STEP_MINUTES
 from windpower.fleet.curtailment import TURBINE_NOMINAL_KW
 from windpower.fleet.data import D1_CUTOFF, GFS_D1_EXTRA_FIELDS, GFS_VARIABLES, GFS_WIND_VARIABLES
 from windpower.fleet.features import D1_CURVE_GROUPS
+from windpower.fleet.temporal_weighting import validate_temporal_weighting
 
 LOCAL_WIND_OOF_BLOCK_DAYS = 30
 LOCAL_WIND_OOF_FOLDS = 4
@@ -71,6 +72,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         raise ValueError("Expected chronological, non-overlapping train, validation and test dates")
     if (windows.validation_start - windows.train_end_exclusive).days < windows.gap_days:
         raise ValueError("The registered training gap must precede the validation window")
+    debias_mode = document["data"].get("causal_debias_mode", "window_mean")
+    if debias_mode not in ("window_mean", "dab"):
+        raise ValueError("causal_debias_mode must be 'window_mean' or 'dab'")
+    if debias_mode == "dab" and not any(document["data"].get(f"{source}_causal_debias", False)
+                                        for source in ("ifs_oper_12z", "aifs_single_12z", "aifs_single_18z")):
+        raise ValueError("causal_debias_mode='dab' requires an enabled causal 12Z debias source")
 
     task = document["task"]
     if sources := document.get("product", {}).get("equal_weight_sources"):
@@ -156,6 +163,18 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if (isinstance(weight, bool) or not isinstance(weight, (int, float))
                 or not math.isfinite(weight) or not 0.0 <= weight <= 0.5):
             raise ValueError("Ensemble min_member_weight must be within [0.0, 0.5]")
+    if online := ensemble.get("online_aggregation"):
+        from windpower.fleet.online_ensemble import resolve_online_parameters
+
+        if task not in ("day_ahead", "medium_term"):
+            raise ValueError("Online ensemble aggregation is registered only for D+1 and medium-term ensembles")
+        if online.get("mode") not in ("online_boa", "online_hedge"):
+            raise ValueError("Online ensemble mode must be 'online_boa' or 'online_hedge'")
+        if "block_days" in ensemble or "folds" in ensemble:
+            raise ValueError("Online ensemble aggregation cannot be combined with static OOF folds")
+        if "frozen_weights" in ensemble or "frozen_weights_by_lead" in ensemble:
+            raise ValueError("Online ensemble aggregation cannot be combined with frozen weights")
+        resolve_online_parameters(online)
     for estimator in (document["model"], *document["model"].get("ensemble", {}).get("members", ())):
         if estimator.get("drop_operational_12z", False) and (
             task != "day_ahead" or not operational or "ifs_ens" not in document["data"]
@@ -194,14 +213,14 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             for source in ("aifs_single_12z", "aifs_single_18z")
         )
         aifs_blend = ifs.get("local_wind_aifs_blend", False)
-        if not (isinstance(aifs_blend, bool) or aifs_blend == "laf"):
-            raise ValueError("Local wind AIFS blending must be a boolean or 'laf'")
+        if not (isinstance(aifs_blend, bool) or aifs_blend in ("laf", "laf_wale")):
+            raise ValueError("Local wind AIFS blending must be a boolean, 'laf' or 'laf_wale'")
         if aifs_blend and (
             task != "day_ahead" or not ifs.get("local_wind_correction", False) or not aifs_blend_ready
         ):
             raise ValueError(
                 "Local wind AIFS blending requires D+1 local wind correction, debiased AIFS and its snapshot")
-        if aifs_blend == "laf" and not all(
+        if aifs_blend in ("laf", "laf_wale") and not all(
             document["data"].get(f"{source}_snapshot")
             and document["data"].get(f"{source}_causal_debias", False)
             for source in ("aifs_single_12z", "aifs_single_18z")
@@ -239,7 +258,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                         and "frozen_weights" not in ensemble and "frozen_weights_by_lead" not in ensemble)
         frozen_ensemble = ("frozen_weights" in ensemble
                            or (task == "medium_term" and "frozen_weights_by_lead" in ensemble)
-                           or oof_ensemble)
+                           or oof_ensemble
+                           or "online_aggregation" in ensemble)
         if "local_wind_blend" in ifs and (
             not ifs.get("local_wind_correction") or not frozen_ensemble
             or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
@@ -285,6 +305,10 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
 def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
     model = document["model"]
     settings = document.get("product", {})
+    if model.get("weight_scope", "turbine") != "turbine":
+        raise ValueError("Fleet weight scope is registered only for day-ahead and medium-term tree models")
+    if model.get("temporal_sample_weighting") or model.get("monotone_wind_speed_constraints", False):
+        raise ValueError("Temporal weighting and monotone constraints are registered for day-ahead/medium models")
     if windows.gap_days < 1 or not settings or settings["lags"][0] != 1:
         raise ValueError("Ultra-short forecasts need a full day of training gap and a last-completed-slot input")
     if document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from"):
@@ -410,6 +434,27 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Tree cycle evolution requires LightGBM and dual 12Z/18Z context")
     tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}
     sequence_types = {"day_torch", "day_ridge"}
+    if model.get("monotone_wind_speed_constraints", False) and model_type != "lightgbm":
+        raise ValueError("Monotone wind speed constraints require a LightGBM model")
+    if temporal := model.get("temporal_sample_weighting"):
+        validate_temporal_weighting(temporal)
+        if model_type not in tree_types | sequence_types | {"day_transformer"}:
+            raise ValueError("Temporal sample weighting requires a LightGBM, tree, sequence or Transformer model")
+        if model_type in tree_types | sequence_types and model["scope"] != "per_turbine":
+            raise ValueError("Temporal sample weighting requires per-turbine tree/sequence fitting")
+    weight_scope = model.get("weight_scope", "turbine")
+    if weight_scope not in ("turbine", "fleet"):
+        raise ValueError("weight_scope must be 'turbine' or 'fleet'")
+    if weight_scope == "fleet":
+        if (model_type not in tree_types or model["scope"] != "per_turbine"
+                or model["weight_mode"] != "guangxi_inverse_denominator_squared"
+                or model.get("weight_search") or model.get("fleet_head")
+                or document["task"] not in ("day_ahead", "medium_term")):
+            raise ValueError(
+                "Fleet weight scope requires weighted per-turbine tree models without weight search, "
+                "fleet heads or lead-safe constraints")
+        if len(document["data"]["turbines"]) < 1:
+            raise ValueError("Fleet weight scope requires at least one registered turbine")
     if model.get("fleet_head") == "reconcile" and not (model.get("reconcile") and GFS_WIND_VARIABLES[0] in variables):
         raise ValueError("Fleet reconciliation requires OOF settings and the configured GFS wind speed")
     if model["scope"] == "pooled_normalized" and model_type not in tree_types:

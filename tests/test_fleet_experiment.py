@@ -691,3 +691,26 @@ def test_ensemble_min_member_weight_is_audited(synthetic_experiment, tmp_path):
     assert calibration["min_member_weight"] == 0.25
     assert sum(calibration["weights"]) == pytest.approx(1.0)
     assert all(0.25 - 1e-9 <= weight <= 0.75 + 1e-9 for weight in calibration["weights"])
+
+
+def test_online_ensemble_is_audited_in_manifest_and_metrics(synthetic_experiment, tmp_path):
+    config, path, _ = synthetic_experiment
+    alternate = config["model"] | {"type": "day_ridge", "params": {"alpha": 100.}}
+    config["model"]["ensemble"] = {
+        "members": [alternate],
+        "online_aggregation": {"mode": "online_boa"},
+    }
+    output = tmp_path / "online_ensemble"
+    _invoke_run(config, path, output)
+    manifest = json.loads((output / "manifest.json").read_text())
+    calibration = manifest["fits"][0]["ensemble_calibration"]
+    assert calibration["weight_source"] == "online_boa"
+    audit = calibration["online_aggregation"]
+    assert audit["mode"] == "online_boa" and audit["target_days"] == 3
+    assert audit["first_weights"] == [0.5, 0.5]
+    assert audit["updates_applied"] == 1
+    assert sum(audit["last_weights"]) == pytest.approx(1.0)
+    assert all(weight >= 0.2 - 1e-12 for weight in audit["last_weights"])
+    metrics = json.loads((output / "metrics.json").read_text())
+    assert metrics["validation"]["online_ensemble_weights"]["mode"] == "online_boa"
+    assert manifest["scored_splits"] == ["validation"] and manifest["test_unlocked"] is False

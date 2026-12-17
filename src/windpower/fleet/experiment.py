@@ -120,7 +120,8 @@ AIFS_CAUSAL_DEBIAS_MIN_VARIANCE = 0.25
 AIFS_CAUSAL_DEBIAS_SLOPE_BOUNDS = (0.5, 1.5)
 
 
-def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"):
+def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar",
+                        causal_debias_mode="window_mean"):
     """Debias operational 12Z wind speed with fleet nacelle errors strictly before the issue cutoff.
 
     Each target day only sees historical hourly pairs from the trailing 28 days
@@ -128,9 +129,14 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"
     ``scalar`` keeps the historical additive correction. ``affine`` fits an OLS
     line on the same causal window with a low-variance fallback to scalar and a
     physical slope guardrail whose matched intercept preserves the window mean.
+    ``window_mean`` keeps the original equal-weight 28-day rectangular window.
+    ``dab`` uses a causal exponentially forgetting daily-mean residual state
+    with the same 14-day cold-start threshold.
     """
     if mode not in ("scalar", "affine"):
         raise ValueError("Causal 12Z debias mode must be 'scalar' or 'affine'")
+    if causal_debias_mode not in ("window_mean", "dab"):
+        raise ValueError("causal_debias_mode must be 'window_mean' or 'dab'")
     days = (stop - start).days
     if (oper.ndim != 3 or oper.shape != (days, len(GFS_CONTEXT_HOURS), 3)
             or observed_wind.ndim != 2 or len(observed_wind) != days * STEPS_PER_DAY):
@@ -145,43 +151,81 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"
     intercepts = np.full(days, np.nan)
     valid_days = np.zeros(days, dtype=int)
     valid_hours = np.zeros(days, dtype=int)
-    for day in range(days):
-        # Complete hours strictly before local D-1 08:45 (08:00 is the last full hour).
-        cutoff = (day - 1) * 24 + D1_CUTOFF.hour
-        if cutoff <= 0:
-            continue
-        left = max(0, cutoff - AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS * 24)
-        window = np.arange(left, cutoff)
-        finite = np.isfinite(residual[window])
-        if not finite.any():
-            continue
-        days_seen = np.unique(window[finite] // 24).size
-        valid_days[day] = int(days_seen)
-        valid_hours[day] = int(finite.sum())
-        if days_seen < AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS:
-            continue
-        if mode == "scalar":
-            bias = float(residual[window][finite].mean())
+    if causal_debias_mode == "dab":
+        # Daily means of clipped hourly residuals, restricted to the causal cutoff of each target day.
+        clipped = np.where(np.isfinite(residual), np.clip(residual, -3.0, 3.0), np.nan).reshape(days, 24)
+        forgetting = 1.0 / 28.0
+        minimum = AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS
+        for day in range(days):
+            cutoff = (day - 1) * 24 + D1_CUTOFF.hour
+            day_means = []
+            seen_hours = 0
+            if cutoff > 0:
+                for previous in range(max(0, day - 1)):
+                    values = clipped[previous]
+                    finite = np.isfinite(values)
+                    if finite.any():
+                        day_means.append(float(values[finite].mean()))
+                        seen_hours += int(finite.sum())
+                if day >= 1:
+                    hours = min(24, max(0, cutoff - (day - 1) * 24))
+                    if hours > 0:
+                        values = clipped[day - 1, :hours]
+                        finite = np.isfinite(values)
+                        if finite.any():
+                            day_means.append(float(values[finite].mean()))
+                            seen_hours += int(finite.sum())
+            valid_days[day] = len(day_means)
+            valid_hours[day] = seen_hours
+            if len(day_means) < minimum:
+                bias = 0.0
+            elif len(day_means) == minimum:
+                bias = float(np.mean(day_means[:minimum]))
+            else:
+                bias = float(np.mean(day_means[:minimum]))
+                for daily_mean in day_means[minimum:]:
+                    bias = (1.0 - forgetting) * bias + forgetting * daily_mean
             biases[day] = bias
             slopes[day] = 1.0
             intercepts[day] = bias
-            continue
-        valid = window[finite]
-        x = flat_aifs[valid]
-        y = flat_observed[valid]
-        mean_x = float(x.mean())
-        mean_y = float(y.mean())
-        biases[day] = mean_y - mean_x
-        variance = float(np.mean((x - mean_x) ** 2))
-        if variance < AIFS_CAUSAL_DEBIAS_MIN_VARIANCE:
-            slope = 1.0
-            intercept = float(np.mean(y - x))
-        else:
-            covariance = float(np.mean((x - mean_x) * (y - mean_y)))
-            slope = float(np.clip(covariance / variance, *AIFS_CAUSAL_DEBIAS_SLOPE_BOUNDS))
-            intercept = mean_y - slope * mean_x
-        slopes[day] = slope
-        intercepts[day] = intercept
+    else:
+        for day in range(days):
+            # Complete hours strictly before local D-1 08:45 (08:00 is the last full hour).
+            cutoff = (day - 1) * 24 + D1_CUTOFF.hour
+            if cutoff <= 0:
+                continue
+            left = max(0, cutoff - AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS * 24)
+            window = np.arange(left, cutoff)
+            finite = np.isfinite(residual[window])
+            if not finite.any():
+                continue
+            days_seen = np.unique(window[finite] // 24).size
+            valid_days[day] = int(days_seen)
+            valid_hours[day] = int(finite.sum())
+            if days_seen < AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS:
+                continue
+            if mode == "scalar":
+                bias = float(residual[window][finite].mean())
+                biases[day] = bias
+                slopes[day] = 1.0
+                intercepts[day] = bias
+                continue
+            valid = window[finite]
+            x = flat_aifs[valid]
+            y = flat_observed[valid]
+            mean_x = float(x.mean())
+            mean_y = float(y.mean())
+            biases[day] = mean_y - mean_x
+            variance = float(np.mean((x - mean_x) ** 2))
+            if variance < AIFS_CAUSAL_DEBIAS_MIN_VARIANCE:
+                slope = 1.0
+                intercept = float(np.mean(y - x))
+            else:
+                covariance = float(np.mean((x - mean_x) * (y - mean_y)))
+                slope = float(np.clip(covariance / variance, *AIFS_CAUSAL_DEBIAS_SLOPE_BOUNDS))
+                intercept = mean_y - slope * mean_x
+            slopes[day] = slope
+            intercepts[day] = intercept
     corrected = oper.copy()
     for day in range(days):
         if not np.isfinite(intercepts[day]):
@@ -225,6 +269,7 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"
     applied_intercepts = intercepts[np.isfinite(intercepts)]
     audit = {
         "mode": mode,
+        "causal_debias_mode": causal_debias_mode,
         "lookback_days": AIFS_CAUSAL_DEBIAS_LOOKBACK_DAYS,
         "minimum_valid_days": AIFS_CAUSAL_DEBIAS_MIN_VALID_DAYS,
         "start": start.isoformat(), "stop_exclusive": stop.isoformat(),
@@ -250,6 +295,64 @@ def _causal_debias_oper(oper, observed_wind, start, stop, windows, mode="scalar"
 _causal_debias_aifs = _causal_debias_oper
 
 
+WALE_LAF_LOOKBACK_DAYS = 28
+WALE_LAF_MIN_VALID_DAYS = 14
+WALE_LAF_ALPHA = 0.5
+WALE_LAF_ENS_WEIGHT = 0.5
+WALE_LAF_SUBSOURCE_BOUNDS = (0.15, 0.35)
+
+
+def _wale_laf_daily_weights(aifs_12z, aifs_18z, observed_hourly, *, issue_days_before=1):
+    """Causal inverse-MSE weights for AIFS 12Z/18Z inside the LAF target blend.
+
+    The ENS anchor stays fixed at 0.5. The two AIFS sources share the remaining
+    0.5 via a shrunk, floor/ceiling-guarded minimum-variance solution fitted only
+    on common complete hourly residuals before each target day's issue cutoff.
+    """
+    if (aifs_12z.ndim != 3 or aifs_18z.ndim != 3 or aifs_12z.shape[1:] != aifs_18z.shape[1:]
+            or aifs_12z.shape[-1] < 3 or observed_hourly.shape != (len(aifs_12z), 24)):
+        raise ValueError("WALE LAF weighting requires aligned AIFS 12Z/18Z contexts and fleet hourly wind")
+    days = len(observed_hourly)
+    residual12 = observed_hourly - aifs_12z[:, 6:30, 2]
+    residual18 = observed_hourly - aifs_18z[:, 6:30, 2]
+    weights = np.full((days, 2), 0.25, dtype=float)
+    valid_days = np.zeros(days, dtype=int)
+    regularizer = np.eye(2) * 1e-4
+    equal = np.array([0.5, 0.5], dtype=float)
+    for day in range(days):
+        cutoff = (day - issue_days_before) * 24 + D1_CUTOFF.hour
+        if cutoff <= 0:
+            continue
+        left = max(0, cutoff - WALE_LAF_LOOKBACK_DAYS * 24)
+        indices = np.arange(left, cutoff)
+        day_index, hour_index = np.divmod(indices, 24)
+        e12 = residual12[day_index, hour_index]
+        e18 = residual18[day_index, hour_index]
+        valid = np.isfinite(e12) & np.isfinite(e18)
+        count_days = int(np.unique(day_index[valid]).size)
+        valid_days[day] = count_days
+        if count_days < WALE_LAF_MIN_VALID_DAYS or int(valid.sum()) < 2:
+            continue
+        errors = np.column_stack((e12[valid], e18[valid]))
+        covariance = (errors.T @ errors) / len(errors) + regularizer
+        inverse = np.linalg.inv(covariance)
+        ones = np.ones(2, dtype=float)
+        denominator = float(ones @ inverse @ ones)
+        if not np.isfinite(denominator) or denominator <= 0:
+            continue
+        optimal = inverse @ ones / denominator
+        optimal = np.clip(optimal, 0.0, 1.0)
+        if optimal.sum() <= 0:
+            optimal = equal.copy()
+        else:
+            optimal = optimal / optimal.sum()
+        shrunk = WALE_LAF_ALPHA * equal + (1.0 - WALE_LAF_ALPHA) * optimal
+        aifs_weights = WALE_LAF_ENS_WEIGHT * shrunk
+        aifs_weights = np.clip(aifs_weights, *WALE_LAF_SUBSOURCE_BOUNDS)
+        weights[day] = aifs_weights
+    return weights, valid_days
+
+
 def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lead, site_windows, weather_hash,
                            *, aifs_wind=None, aifs_wind_12z=None, aifs_wind_18z=None):
     """Attach causal analogue or site-wind corrections issued ``lead`` days before target days."""
@@ -263,13 +366,15 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
     audit = {}
     blend_mode = data["ifs_ens"].get("local_wind_aifs_blend", False)
     if blend_mode:
-        if blend_mode == "laf":
+        if blend_mode in ("laf", "laf_wale"):
             sources = [source for source in (aifs_wind_12z, aifs_wind_18z) if source is not None]
             if not sources:
                 raise ValueError("Local wind AIFS LAF blending requires debiased AIFS wind")
             for source in sources:
                 if source.shape != (len(ensemble_weather), len(GFS_CONTEXT_HOURS), 3):
                     raise ValueError("Local wind AIFS blending requires aligned daily AIFS wind")
+            if blend_mode == "laf_wale" and (aifs_wind_12z is None or aifs_wind_18z is None):
+                raise ValueError("Local wind AIFS WALE blending requires both debiased AIFS 12Z and 18Z wind")
             local_input = local_input.copy()
             target = local_input[:, 6:30, :3].copy()
             aifs12 = aifs_wind_12z[:, 6:30, :3] if aifs_wind_12z is not None else None
@@ -282,14 +387,33 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
             only12 = finite12 & ~finite18
             only18 = finite18 & ~finite12
             blended = target.copy()
-            if both.any():
-                blended[both] = (0.5 * target[both] + 0.25 * aifs12[both] + 0.25 * aifs18[both])
+            if blend_mode == "laf":
+                if both.any():
+                    blended[both] = (0.5 * target[both] + 0.25 * aifs12[both] + 0.25 * aifs18[both])
+                audit["local_wind_aifs_blend"] = "laf"
+            else:
+                observed_hourly = fleet_hourly_wind(wind[..., 0])
+                daily_weights, valid_days = _wale_laf_daily_weights(
+                    aifs_wind_12z, aifs_wind_18z, observed_hourly, issue_days_before=lead,
+                )
+                if both.any():
+                    blend_both = (0.5 * target + daily_weights[:, 0][:, None, None] * aifs12
+                                  + daily_weights[:, 1][:, None, None] * aifs18)
+                    blended[both] = blend_both[both]
+                audit["local_wind_aifs_blend"] = "laf_wale"
+                audit["local_wind_aifs_wale"] = {
+                    "alpha": WALE_LAF_ALPHA, "ens_weight": WALE_LAF_ENS_WEIGHT,
+                    "subsource_bounds": list(WALE_LAF_SUBSOURCE_BOUNDS),
+                    "lookback_days": WALE_LAF_LOOKBACK_DAYS,
+                    "minimum_valid_days": WALE_LAF_MIN_VALID_DAYS,
+                    "daily_weights": [[float(w12), float(w18)] for w12, w18 in daily_weights],
+                    "daily_valid_days": valid_days.tolist(),
+                }
             if only12.any():
                 blended[only12] = 0.5 * target[only12] + 0.5 * aifs12[only12]
             if only18.any():
                 blended[only18] = 0.5 * target[only18] + 0.5 * aifs18[only18]
             local_input[:, 6:30, :3] = blended
-            audit["local_wind_aifs_blend"] = "laf"
         else:
             if aifs_wind is None:
                 raise ValueError("Local wind AIFS blending requires debiased AIFS wind")
@@ -381,8 +505,12 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
                 raise ValueError(f"Causal {source} 12Z debias requires aligned observed nacelle wind")
             mode = (data.get("aifs_single_12z_causal_debias_mode", "scalar")
                     if source == "aifs_single_12z" else "scalar")
-            oper, debias_audit = _causal_debias_oper(oper, observed_wind, start.date(), stop.date(),
-                                                     data["windows"], mode=mode)
+            debias_kwargs = {"mode": mode}
+            if "causal_debias_mode" in data:
+                debias_kwargs["causal_debias_mode"] = data["causal_debias_mode"]
+            oper, debias_audit = _causal_debias_oper(
+                oper, observed_wind, start.date(), stop.date(), data["windows"], **debias_kwargs,
+            )
             audit[f"{source}_causal_debias"] = debias_audit
         if source == "aifs_single_12z":
             aifs_12z = oper
@@ -403,13 +531,13 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
         aifs_wind = aifs_12z
     if data.get("ifs_ens", {}).get("local_wind_correction", False):
         blend_aifs = data["ifs_ens"].get("local_wind_aifs_blend", False)
-        if blend_aifs and aifs_wind is None and blend_aifs != "laf":
+        if blend_aifs and aifs_wind is None and blend_aifs not in ("laf", "laf_wale"):
             raise ValueError("Local wind AIFS blending requires debiased AIFS wind")
         ensemble_weather, weather_hash, local_audit = _local_wind_correction(
             data, grid, ensemble_weather, power, start, stop, 1, site_windows, weather_hash,
             aifs_wind=aifs_wind if blend_aifs else None,
-            aifs_wind_12z=aifs_12z if blend_aifs == "laf" else None,
-            aifs_wind_18z=aifs_18z if blend_aifs == "laf" else None)
+            aifs_wind_12z=aifs_12z if blend_aifs in ("laf", "laf_wale") else None,
+            aifs_wind_18z=aifs_18z if blend_aifs in ("laf", "laf_wale") else None)
         audit.update(local_audit)
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit, observed_wind
 
@@ -819,6 +947,11 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
             fleet_estimate = forecast.fleet_kw[period] if forecast.fleet_kw is not None else None
             score, daily = score_experiment_split(actual, predicted, turbines, first, split, capacities,
                                                  config["evaluation"], cycle, fleet_forecast=fleet_estimate, task=task, lead=lead)
+            if online_calibration := next(
+                (record["ensemble_calibration"] for record in forecast.fits
+                 if "online_aggregation" in record.get("ensemble_calibration", {})), None,
+            ):
+                score["online_ensemble_weights"] = online_calibration["online_aggregation"]
             days.extend(daily if task == "day_ahead" else [row | {"lead": lead} for row in daily])
             grid = prediction_grid(turbines, first, stop, task=task, lead=lead)
             prediction_frames.append(_series_frame(grid, split, actual.T.ravel(), predicted.T.ravel(), lead, task))

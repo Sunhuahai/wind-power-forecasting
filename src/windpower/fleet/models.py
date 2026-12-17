@@ -59,6 +59,69 @@ def inverse_denominator_weights(
     return weights / weights.mean()
 
 
+def fleet_shared_denominator_weights(
+    power: np.ndarray, fleet_power: np.ndarray, capacity_kw: float, fleet_capacity_kw: float,
+    exponent: float = 2, floor: float = CAPACITY_FLOOR_FRACTION,
+) -> np.ndarray:
+    """Share the fleet-sum Guangxi denominator across turbines, falling back per row.
+
+    Rows where every turbine is present use ``max(S_t / C_f, floor) ** -exponent``;
+    rows where the fleet sum is unavailable keep the turbine's own denominator
+    weight. The returned vector is mean-normalized to match the turbine scope.
+    """
+    power = np.asarray(power, dtype=float)
+    fleet_power = np.asarray(fleet_power, dtype=float)
+    if power.shape != fleet_power.shape:
+        raise ValueError("Fleet power must align with turbine power")
+    if not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("A positive turbine training capacity is required")
+    if not np.isfinite(fleet_capacity_kw) or fleet_capacity_kw <= 0:
+        raise ValueError("A positive fleet training capacity is required")
+    if power.size == 0:
+        raise ValueError("Fleet weights require at least one training row")
+    complete = np.isfinite(fleet_power) & np.isfinite(power)
+    own = np.maximum(power / capacity_kw, floor) ** (-exponent)
+    fleet = np.maximum(fleet_power / fleet_capacity_kw, floor) ** (-exponent)
+    weights = np.where(complete, fleet, own)
+    if not np.isfinite(weights).all() or weights.mean() <= 0:
+        raise ValueError("Fleet weights require finite nonnegative training power")
+    return weights / weights.mean()
+
+
+PRIMARY_SCALAR_WIND_SPEED_FEATURES = frozenset({
+    "gfs_wind_speed",
+    "ifs_ens_wind_speed",
+    "gefs_ens_wind_speed",
+    "ifs_oper_12z_wind_speed",
+    "aifs_single_12z_wind_speed",
+    "aifs_single_18z_wind_speed",
+    "local_ifs_wind_speed",
+})
+
+
+def is_primary_scalar_wind_speed(name: str) -> bool:
+    """Match only exact main scalar wind-speed channels, never u/v, spread or differences."""
+    if name in PRIMARY_SCALAR_WIND_SPEED_FEATURES:
+        return True
+    return name.startswith("local_ifs_turbine_") and name.endswith("_wind_speed")
+
+
+def monotone_wind_speed_constraints(feature_names) -> tuple[list[int], list[str]]:
+    """Build LightGBM monotone constraints (+1 only for primary scalar wind speed columns)."""
+    names = list(feature_names)
+    if len(names) != len(set(names)):
+        raise ValueError("Monotone constraints require unique feature names")
+    constraints = []
+    selected = []
+    for name in names:
+        if is_primary_scalar_wind_speed(name):
+            constraints.append(1)
+            selected.append(name)
+        else:
+            constraints.append(0)
+    return constraints, selected
+
+
 def suspect_operation_weights(wind, power, capacity_kw: float, settings: dict) -> np.ndarray:
     """Downweight suspected curtailed/outage examples in the caller's training data.
 
@@ -197,6 +260,10 @@ class LightGBMFleetModel(BaseFleetModel):
         validation: tuple[np.ndarray, np.ndarray] | None = None,
         training_multiplier: np.ndarray | None = None,
         validation_metric=None,
+        sample_weight: np.ndarray | None = None,
+        validation_sample_weight: np.ndarray | None = None,
+        temporal_weight: np.ndarray | None = None,
+        validation_temporal_weight: np.ndarray | None = None,
     ) -> LightGBMFleetModel:
         """Use a caller-supplied later inner fold when early stopping is enabled."""
         options = {}
@@ -208,12 +275,40 @@ class LightGBMFleetModel(BaseFleetModel):
                 "eval_X": validation_x, "eval_y": validation_y,
                 "callbacks": [early_stopping(self.early_stopping_rounds, verbose=False)],
             }
-            if self.weighted:
-                options["eval_sample_weight"] = [self._weights(validation_y)]
+            if self.weighted or validation_temporal_weight is not None:
+                if validation_sample_weight is not None:
+                    eval_weights = np.asarray(validation_sample_weight, dtype=float)
+                elif self.weighted:
+                    eval_weights = self._weights(validation_y)
+                else:
+                    eval_weights = np.ones_like(validation_y, dtype=float)
+                if validation_temporal_weight is not None:
+                    temporal = np.asarray(validation_temporal_weight, dtype=float)
+                    if (temporal.shape != validation_y.shape or not np.isfinite(temporal).all()
+                            or temporal.mean() <= 0):
+                        raise ValueError("Validation temporal weights must match validation labels and be positive")
+                    eval_weights = eval_weights * temporal
+                if (eval_weights.shape != validation_y.shape or not np.isfinite(eval_weights).all()
+                        or eval_weights.mean() <= 0):
+                    raise ValueError("Validation sample weights must match validation labels")
+                options["eval_sample_weight"] = [eval_weights / eval_weights.mean()]
             if validation_metric is not None:
                 options["eval_metric"] = validation_metric
         model = LGBMRegressor(**self.settings)
-        weights = self._weights(power) if self.weighted else None
+        if sample_weight is not None:
+            if not self.weighted:
+                raise ValueError("Explicit sample weights require a weighted model")
+            weights = np.asarray(sample_weight, dtype=float)
+            if weights.shape != power.shape or not np.isfinite(weights).all() or weights.mean() <= 0:
+                raise ValueError("Training sample weights must match labels and be finite and positive")
+        else:
+            weights = self._weights(power) if self.weighted else None
+        if temporal_weight is not None:
+            temporal = np.asarray(temporal_weight, dtype=float)
+            if temporal.shape != power.shape or not np.isfinite(temporal).all() or temporal.mean() <= 0:
+                raise ValueError("Temporal sample weights must match labels and be finite and positive")
+            weights = temporal if weights is None else weights * temporal
+            weights = weights / weights.mean()
         if training_multiplier is not None:
             weights = training_multiplier if weights is None else weights * training_multiplier
             weights = weights / weights.mean()
@@ -268,8 +363,21 @@ class WeightedTreeModel(BaseFleetModel):
         else:
             self.estimator = HistGradientBoostingRegressor(**(settings | {"early_stopping": False}))
 
-    def fit(self, features, power, *, training_multiplier=None):
-        weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+    def fit(self, features, power, *, training_multiplier=None, sample_weight=None, temporal_weight=None):
+        if sample_weight is not None:
+            if not self.weighted:
+                raise ValueError("Explicit sample weights require a weighted model")
+            weights = np.asarray(sample_weight, dtype=float)
+            if weights.shape != power.shape or not np.isfinite(weights).all() or weights.mean() <= 0:
+                raise ValueError("Training sample weights must match labels and be finite and positive")
+        else:
+            weights = inverse_denominator_weights(power, self.capacity_kw) if self.weighted else None
+        if temporal_weight is not None:
+            temporal = np.asarray(temporal_weight, dtype=float)
+            if temporal.shape != power.shape or not np.isfinite(temporal).all() or temporal.mean() <= 0:
+                raise ValueError("Temporal sample weights must match labels and be finite and positive")
+            weights = temporal if weights is None else weights * temporal
+            weights = weights / weights.mean()
         if training_multiplier is not None:
             weights = training_multiplier if weights is None else weights * training_multiplier
             weights = weights / weights.mean()

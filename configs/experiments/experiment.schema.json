@@ -551,6 +551,9 @@
                 },
                 {
                   "const": "laf"
+                },
+                {
+                  "const": "laf_wale"
                 }
               ],
               "default": false
@@ -671,6 +674,13 @@
         "ifs_oper_12z_spatial_mean": {
           "type": "boolean",
           "default": false
+        },
+        "causal_debias_mode": {
+          "enum": [
+            "window_mean",
+            "dab"
+          ],
+          "default": "window_mean"
         }
       }
     },
@@ -949,6 +959,11 @@
                 "frozen_weights_by_lead",
                 "weight_source"
               ]
+            },
+            {
+              "required": [
+                "online_aggregation"
+              ]
             }
           ],
           "properties": {
@@ -959,6 +974,40 @@
             "folds": {
               "type": "integer",
               "minimum": 2
+            },
+            "online_aggregation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "online_boa",
+                    "online_hedge"
+                  ]
+                },
+                "eta": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "decay": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                },
+                "eps": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "min_member_weight": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.5
+                }
+              }
             },
             "frozen_weights": {
               "type": "array",
@@ -1043,6 +1092,13 @@
             "guangxi_inverse_denominator_squared",
             "uniform"
           ]
+        },
+        "weight_scope": {
+          "enum": [
+            "turbine",
+            "fleet"
+          ],
+          "default": "turbine"
         },
         "early_stopping": {
           "type": "object",
@@ -1220,6 +1276,52 @@
             }
           ],
           "default": false
+        },
+        "monotone_wind_speed_constraints": {
+          "type": "boolean",
+          "default": false
+        },
+        "temporal_sample_weighting": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "tau_fast_days",
+                "tau_slow_days",
+                "season_sigma_days",
+                "season_beta",
+                "floor_mix"
+              ],
+              "properties": {
+                "tau_fast_days": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "tau_slow_days": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "season_sigma_days": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "season_beta": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "floor_mix": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              }
+            }
+          ],
+          "default": null
         }
       },
       "allOf": [
