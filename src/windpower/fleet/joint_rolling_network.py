@@ -126,8 +126,9 @@ def future_wind_loss(predicted, labels):
 
 
 def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, *,
-                    individual_l1_weight=.15, fleet_l1_weight=0., health_weights=None, fleet_health_weights=None):
-    """Optimize daily fleet GX RMSE with optional health-weighted power anchors."""
+                    individual_l1_weight=.15, fleet_l1_weight=0., health_weights=None, fleet_health_weights=None,
+                    temporal_weights=None):
+    """Optimize daily fleet GX RMSE with optional health and temporal power weights."""
     import torch
     from torch.nn import functional as F
 
@@ -143,24 +144,31 @@ def rolling_gx_loss(predicted, labels, target_days, capacities, fleet_capacity, 
     bins = (groups * squared.shape[-1] + columns).flatten()
     total = torch.zeros((int(groups.max()) + 1) * len(columns), device=squared.device)
     counts = torch.zeros_like(total)
-    total.scatter_add_(0, bins, torch.where(fleet_known, squared, 0.).flatten())
+    fleet_squared = squared if temporal_weights is None else squared * temporal_weights
+    total.scatter_add_(0, bins, torch.where(fleet_known, fleet_squared, 0.).flatten())
     counts.scatter_add_(0, bins, fleet_known.float().flatten())
     rmse = (total / counts.clamp_min(1.) + 1e-8).sqrt()
     fleet = torch.where(counts > 0, rmse, 0.).sum() / (counts > 0).sum().clamp_min(1)
     individual = F.smooth_l1_loss(predicted / capacities[:, None], actual / capacities[:, None],
                                   reduction="none", beta=.1)
-    if health_weights is None:
+    if health_weights is None and temporal_weights is None:
         loss = fleet + individual_l1_weight * torch.where(known, individual, 0.).sum() / known.sum().clamp_min(1)
     else:
-        weight = torch.where(known, health_weights, 0.)
+        weight = health_weights if health_weights is not None else torch.ones_like(individual)
+        if temporal_weights is not None:
+            weight = weight * temporal_weights[:, None, :]
+        weight = torch.where(known, weight, 0.)
         loss = fleet + individual_l1_weight * (individual * weight).sum() / (weight.sum() + 1e-8)
     if fleet_l1_weight:
         fleet_l1 = F.smooth_l1_loss(fleet_prediction / fleet_capacity, fleet_actual / fleet_capacity,
                                    reduction="none", beta=.1)
-        if fleet_health_weights is None:
+        if fleet_health_weights is None and temporal_weights is None:
             loss = loss + fleet_l1_weight * torch.where(fleet_known, fleet_l1, 0.).sum() / fleet_known.sum().clamp_min(1)
         else:
-            weight = torch.where(fleet_known, fleet_health_weights, 0.)
+            weight = fleet_health_weights if fleet_health_weights is not None else torch.ones_like(fleet_l1)
+            if temporal_weights is not None:
+                weight = weight * temporal_weights
+            weight = torch.where(fleet_known, weight, 0.)
             loss = loss + fleet_l1_weight * (fleet_l1 * weight).sum() / (weight.sum() + 1e-8)
     return loss
 
@@ -180,6 +188,7 @@ def train_joint_rolling(arrays, settings):
     loss_weights = {"individual_l1_weight": settings.get("individual_l1_weight", .15),
                     "fleet_l1_weight": settings.get("fleet_l1_weight", 0.)}
     use_health = settings.get("curtailment_gating_enabled", False) and "train_health" in tensors
+    train_temporal_weight = tensors.get("train_temporal_weight")
     wind_weight = settings.get("wind_aux_weight", 0.)
     physics = None
     if settings.get("physics_power_synthesis", False):
@@ -231,6 +240,8 @@ def train_joint_rolling(arrays, settings):
                         estimate, future_wind = estimate
                     health = {"health_weights": tensors["train_health"][indices],
                               "fleet_health_weights": tensors["train_fleet_health"][indices]} if use_health else {}
+                    if train_temporal_weight is not None:
+                        health = health | {"temporal_weights": train_temporal_weight[indices]}
                     loss = rolling_gx_loss(estimate, tensors["labels"][indices], tensors["target_days"][indices],
                                            capacity, fleet_capacity, **loss_weights, **health)
                     if wind_weight:

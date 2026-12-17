@@ -9,6 +9,7 @@ import numpy as np
 TEMPORAL_WEIGHT_KEYS = (
     "tau_fast_days", "tau_slow_days", "season_sigma_days", "season_beta", "floor_mix",
 )
+OPTIONAL_TEMPORAL_WEIGHT_KEYS = ("fast_weight",)
 
 
 def validate_temporal_weighting(settings: dict) -> dict:
@@ -16,12 +17,16 @@ def validate_temporal_weighting(settings: dict) -> dict:
     if not isinstance(settings, dict):
         raise ValueError("temporal_sample_weighting must be an object")
     missing = [key for key in TEMPORAL_WEIGHT_KEYS if key not in settings]
-    extra = [key for key in settings if key not in TEMPORAL_WEIGHT_KEYS]
+    registered = TEMPORAL_WEIGHT_KEYS + OPTIONAL_TEMPORAL_WEIGHT_KEYS
+    extra = [key for key in settings if key not in registered]
     if missing or extra:
-        raise ValueError("temporal_sample_weighting requires exactly tau_fast_days, tau_slow_days, "
-                         "season_sigma_days, season_beta and floor_mix")
+        raise ValueError("temporal_sample_weighting requires tau_fast_days, tau_slow_days, "
+                         "season_sigma_days, season_beta and floor_mix, with optional fast_weight")
     values = {}
-    for key in TEMPORAL_WEIGHT_KEYS:
+    for key in registered:
+        if key not in settings:
+            values[key] = 1.0
+            continue
         value = settings[key]
         if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
             raise ValueError(f"temporal_sample_weighting.{key} must be a finite number")
@@ -33,6 +38,8 @@ def validate_temporal_weighting(settings: dict) -> dict:
         raise ValueError("Temporal weighting time scales must be positive")
     if values["season_beta"] < 0:
         raise ValueError("Temporal weighting season_beta must be nonnegative")
+    if values["fast_weight"] < 0:
+        raise ValueError("Temporal weighting fast_weight must be nonnegative")
     if not 0.0 <= values["floor_mix"] <= 1.0:
         raise ValueError("Temporal weighting floor_mix must be within [0.0, 1.0]")
     return values
@@ -61,7 +68,7 @@ def temporal_sample_weight(day_indices, cutoff_day: int, origin: date, settings:
     difference = np.abs(doy - cutoff_doy)
     cyclic_distance = np.minimum(difference, 365.25 - difference)
     kernel = np.exp(-(cyclic_distance ** 2) / (2.0 * parameters["season_sigma_days"] ** 2))
-    raw = (np.exp(-age / parameters["tau_fast_days"])
+    raw = (parameters["fast_weight"] * np.exp(-age / parameters["tau_fast_days"])
            + parameters["season_beta"] * kernel * np.exp(-age / parameters["tau_slow_days"]))
     if not np.isfinite(raw).all() or raw.mean() <= 0:
         raise ValueError("Temporal sample weights require finite positive raw weights")

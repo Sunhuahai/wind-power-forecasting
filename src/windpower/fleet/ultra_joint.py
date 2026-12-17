@@ -12,6 +12,7 @@ from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, training_oof_schedule
 from windpower.fleet.joint_rolling_network import train_joint_rolling
 from windpower.fleet.models import _masked_standardizer, _run_sequence_worker, fit_fleet_blend
+from windpower.fleet.temporal_weighting import temporal_sample_weight
 
 
 PHYSICAL_LAGS = {"nacelle": np.array([1, 2, 3, 6]), "pitch_mean": np.array([1, 2, 3]),
@@ -174,6 +175,11 @@ def _joint_window(config, power, weather, window, horizons, *, training_nacelle=
         "issue_days": train // STEPS_PER_DAY,
         "target_days": target_days,
     }
+    if temporal := model.get("temporal_sample_weighting"):
+        cutoff = (window.training.stop - 1) // STEPS_PER_DAY
+        arrays["train_temporal_weight"] = temporal_sample_weight(
+            target_days, cutoff, config.windows.train_start, temporal,
+        ).astype(np.float32)
     health = None
     if training_nacelle is not None:
         targets = train[:, None] + horizons

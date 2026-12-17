@@ -307,8 +307,12 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
     settings = document.get("product", {})
     if model.get("weight_scope", "turbine") != "turbine":
         raise ValueError("Fleet weight scope is registered only for day-ahead and medium-term tree models")
-    if model.get("temporal_sample_weighting") or model.get("monotone_wind_speed_constraints", False):
-        raise ValueError("Temporal weighting and monotone constraints are registered for day-ahead/medium models")
+    if temporal := model.get("temporal_sample_weighting"):
+        if model["type"] != "rolling_joint_gx":
+            raise ValueError("Ultra-short temporal sample weighting requires rolling_joint_gx")
+        validate_temporal_weighting(temporal)
+    if model.get("monotone_wind_speed_constraints", False):
+        raise ValueError("Monotone constraints are registered for day-ahead/medium models")
     if windows.gap_days < 1 or not settings or settings["lags"][0] != 1:
         raise ValueError("Ultra-short forecasts need a full day of training gap and a last-completed-slot input")
     if document["evaluation"]["compare_15m"] or document["evaluation"].get("replay_from"):

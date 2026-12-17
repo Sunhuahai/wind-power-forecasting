@@ -1313,6 +1313,11 @@
                   "type": "number",
                   "minimum": 0
                 },
+                "fast_weight": {
+                  "type": "number",
+                  "minimum": 0,
+                  "default": 1.0
+                },
                 "floor_mix": {
                   "type": "number",
                   "minimum": 0,
