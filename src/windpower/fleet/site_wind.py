@@ -109,21 +109,100 @@ def _turbine_analogue(ifs, hourly, issue_days_before=1):
     return out
 
 
-def _deviation_predictions(features, deviation_target, folds, params, clean_params, *, turbine_features=None):
+SECTOR_COUNT = 12
+SECTOR_WIDTH_DEG = 30.0
+SECTOR_SMOOTHING = (0.2, 0.6, 0.2)
+SECTOR_SHRINK_SAMPLES = 50.0
+
+
+def _wind_from_direction(ifs):
+    """Meteorological direction (degrees) the issued wind comes from."""
+    u, v = ifs[..., 0], ifs[..., 1]
+    usable = np.isfinite(u) & np.isfinite(v) & ((u != 0.) | (v != 0.))
+    with np.errstate(invalid="ignore"):
+        direction = np.degrees(np.arctan2(-u, -v)) % 360.
+    return np.where(usable, direction, np.nan)
+
+
+def _sector_terrain_lookup(ifs, hourly):
+    """Fit a per-turbine 12-sector terrain wind-speed ratio lookup on one training fold.
+
+    ``hourly`` is only the fold's observed nacelle wind, demeaned as a ratio to
+    the complete ten-turbine mean. Sectors are circularly smoothed with
+    ``[0.2, 0.6, 0.2]`` and empirically Bayes shrunk to 1.0 by sector count.
+    """
+    if (ifs.ndim != 3 or hourly.ndim != 3 or ifs.shape[0] != hourly.shape[0]
+            or ifs.shape[1] != 36 or hourly.shape[1] != 24 or ifs.shape[2] < 2):
+        raise ValueError("Sector terrain lookup requires aligned issued direction and hourly nacelle data")
+    turbines = hourly.shape[2]
+    fleet_mean = hourly.mean(axis=2, keepdims=True)
+    ratio = np.divide(hourly, fleet_mean, out=np.full_like(hourly, np.nan),
+                      where=np.isfinite(hourly) & np.isfinite(fleet_mean) & (fleet_mean > 0.))
+    direction = _wind_from_direction(ifs[:, 6:30])
+    valid = np.isfinite(direction)
+    sector = np.zeros(direction.shape, dtype=int)
+    sector[valid] = np.floor((direction[valid] % 360.) / SECTOR_WIDTH_DEG).astype(int) % SECTOR_COUNT
+    sums = np.zeros((turbines, SECTOR_COUNT), dtype=float)
+    counts = np.zeros((turbines, SECTOR_COUNT), dtype=float)
+    for turbine in range(turbines):
+        usable = valid & np.isfinite(ratio[..., turbine])
+        labels = sector[usable]
+        np.add.at(sums[turbine], labels, ratio[..., turbine][usable])
+        np.add.at(counts[turbine], labels, 1.)
+    means = np.divide(sums, counts, out=np.ones_like(sums), where=counts > 0.)
+    left, center, right = SECTOR_SMOOTHING
+    smoothed = (left * np.roll(means, 1, axis=-1) + center * means
+                + right * np.roll(means, -1, axis=-1))
+    weight = counts / (counts + SECTOR_SHRINK_SAMPLES)
+    lookup = 1. + weight * (smoothed - 1.)
+    return lookup, counts
+
+
+def _sector_terrain_features(ifs, base_wind, lookup):
+    """Project a fitted fold lookup onto issued directions as speedup and wind prior."""
+    days = len(ifs)
+    turbines = lookup.shape[0]
+    direction = _wind_from_direction(ifs)
+    valid = np.isfinite(direction)
+    sector = np.zeros(direction.shape, dtype=int)
+    sector[valid] = np.floor((direction[valid] % 360.) / SECTOR_WIDTH_DEG).astype(int) % SECTOR_COUNT
+    speedup = np.full((days, 36, turbines), np.nan)
+    for turbine in range(turbines):
+        speedup[..., turbine] = np.where(valid, lookup[turbine, sector], np.nan)
+    base = base_wind[..., 0] if base_wind.ndim == 3 else base_wind
+    if base.shape != (days, 36):
+        raise ValueError("Sector terrain base wind must align to the daily 36-hour context")
+    prior = speedup * base[..., None]
+    return speedup, prior
+
+
+def _deviation_predictions(features, deviation_target, folds, params, clean_params, *, turbine_features=None,
+                           ifs=None, hourly=None, base_wind=None):
     """Per-turbine wind deviations per fold, demeaned across turbines (NaN outside prediction folds)."""
     days = features.shape[0]
     turbines = deviation_target.shape[2]
     predicted_all = np.full((days, 36, turbines), np.nan)
     ridge_deviation = params.get("deviation_model", "lightgbm") == "ridge"
+    terrain = bool(params.get("sector_terrain_speedup", False))
+    if terrain and (ifs is None or hourly is None or base_wind is None):
+        raise ValueError("Sector terrain speedup requires issued direction, nacelle wind and base wind")
     for left, stop, first, right in folds:
         predicted = np.full((right - first, 36, turbines), np.nan)
+        extra = turbine_features
+        if extra is not None and extra.ndim == 3:
+            extra = extra[..., None]
+        if terrain:
+            lookup, _ = _sector_terrain_lookup(ifs[left:stop], hourly[left:stop])
+            speedup, prior = _sector_terrain_features(ifs, base_wind, lookup)
+            fold_terrain = np.stack((speedup, prior), axis=-1)
+            extra = fold_terrain if extra is None else np.concatenate((extra, fold_terrain), axis=-1)
         for turbine in range(turbines):
             labels = deviation_target[left:stop, :, turbine]
             observed = np.isfinite(labels)
             if not observed.any():
                 raise ValueError("No complete per-turbine wind hours for site wind training")
-            base = (features if turbine_features is None
-                    else np.concatenate((features, turbine_features[..., turbine, None]), axis=-1))
+            base = (features if extra is None
+                    else np.concatenate((features, extra[..., turbine, :]), axis=-1))
             x = base[first:right]
             if ridge_deviation:
                 model = make_pipeline(
@@ -167,6 +246,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
     flow_channels = bool(params.get("flow_channels", False))
     if deviation and settings["type"] not in ("lightgbm", "flow"):
         raise ValueError("Per-turbine wind deviations require the LightGBM or flow site wind model")
+    if params.get("sector_terrain_speedup", False) and not deviation:
+        raise ValueError("Sector terrain speedup requires per-turbine wind deviations")
     if flow_channels and settings["type"] != "lightgbm":
         raise ValueError("Flow quantile channels require the LightGBM site wind model")
     turbines = nacelle.shape[1]
@@ -230,7 +311,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
                                 "min_child_samples": 60, "random_state": params["random_state"],
                                 "n_jobs": 1, "verbosity": -1} | params.get("deviation_lgbm", {})
             predicted = _deviation_predictions(deviation_features, deviation_target, folds, params, deviation_params,
-                                               turbine_features=turbine_analogue)
+                                               turbine_features=turbine_analogue, ifs=ifs, hourly=hourly,
+                                               base_wind=analogue[..., 0] if deviation_only else speed)
             for _, _, first, right in folds:
                 base = speed[first:right] + residual[first:right]
                 corrected = np.maximum(0., base[..., None]
@@ -244,7 +326,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
                         if key not in ("per_turbine_deviation", "deviation_only", "low_power_risk",
                                        "deviation_model", "deviation_ridge_alpha", "deviation_seeds",
                                        "deviation_direction", "deviation_trend", "deviation_analogue",
-                                       "deviation_low_wind", "flow_channels", "flow", "deviation_lgbm")}
+                                       "deviation_low_wind", "sector_terrain_speedup",
+                                       "flow_channels", "flow", "deviation_lgbm")}
         risk_targets = None
         if risk:
             if power is None:
@@ -254,7 +337,8 @@ def fit_site_wind(ifs, analogue, nacelle, windows, settings, *, wind_grid=None, 
                 record["risk_capacity_kw"] = capacity
         residual = np.full_like(speed, np.nan)
         predicted_all = (_deviation_predictions(deviation_features, deviation_target, folds, params, clean_params,
-                                                turbine_features=turbine_analogue)
+                                                turbine_features=turbine_analogue, ifs=ifs, hourly=hourly,
+                                                base_wind=analogue[..., 0] if deviation_only else speed)
                          if deviation else None)
         flow_quantiles = None
         if flow_channels:

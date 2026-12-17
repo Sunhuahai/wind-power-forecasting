@@ -235,7 +235,7 @@ def _ensemble_input_feature_names(config: dict, width: int | None = None) -> lis
 
 def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None, *,
                      issue_days_before=1, evolution=None, ifs_core=None, observed_wind=None,
-                     fleet_power=None) -> FeaturePanel:
+                     fleet_power=None, upwind_lag_features=None) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
@@ -282,6 +282,14 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
         names.extend(("boundary_layer_speed80", "boundary_layer_shear_speed100_minus_speed80",
                       "boundary_layer_veer_cosine", "boundary_layer_gust",
                       "boundary_layer_gust_minus_speed100"))
+    if upwind_lag_features is not None:
+        days = len(power) // STEPS_PER_DAY
+        if (upwind_lag_features.ndim != 3 or upwind_lag_features.shape != (days, 36, 2)
+                or len(weather) != days * 24):
+            raise ValueError("GFS upwind lag features must align to the daily 36-hour context")
+        expanded = np.repeat(upwind_lag_features[:, 6:30, :], STEPS_PER_HOUR, axis=1).reshape(-1, 2)
+        base = np.column_stack((base, expanded))
+        names.extend(("gfs_upwind_lag1h_diff", "gfs_upwind_lag2h_diff"))
     if names and len(names) != base.shape[1]:
         raise ValueError(f"Feature name layout mismatch: {len(names)} names for {base.shape[1]} columns")
 
@@ -799,14 +807,19 @@ def fit_local_wind_share(reference, corrected, actual, capacity_kw, period):
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
     *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None, ifs_weather=None,
-    observed_wind=None, bypass_weather=None,
+    observed_wind=None, bypass_weather=None, upwind_lag_features=None,
 ) -> DayAheadForecast:
     document = config.document
     turbines = document["data"]["turbines"]
     settings = document["model"]
+    upwind_kwargs = {"upwind_lag_features": upwind_lag_features} if upwind_lag_features is not None else {}
     if settings.get("ensemble"):
-        result = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
-                               spatial_weather, ifs_weather, observed_wind=observed_wind)
+        result = (_fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                                spatial_weather, ifs_weather, observed_wind=observed_wind)
+                  if upwind_lag_features is None else
+                  _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                                spatial_weather, ifs_weather, observed_wind=observed_wind,
+                                upwind_lag_features=upwind_lag_features))
         ifs = document["data"].get("ifs_ens", {})
         mode = ifs.get("local_wind_blend")
         if not mode or ifs_weather is None:
@@ -828,8 +841,12 @@ def fit_day_ahead(
             drop_channels += operational
         reference_weather = (ifs_weather[..., :ifs_weather.shape[-1] - drop_channels]
                              if drop_channels else ifs_weather)
-        reference = _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
-                                  spatial_weather, reference_weather, observed_wind=observed_wind)
+        reference = (_fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                                   spatial_weather, reference_weather, observed_wind=observed_wind)
+                     if upwind_lag_features is None else
+                     _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather,
+                                   spatial_weather, reference_weather, observed_wind=observed_wind,
+                                   upwind_lag_features=upwind_lag_features))
         if reference.fleet_kw is not None or result.fleet_kw is not None:
             raise ValueError("Local wind blending requires turbine-sum forecasts")
         capacity = training_capacity_kw(power[schedule[0].training].sum(axis=1))
@@ -842,12 +859,20 @@ def fit_day_ahead(
         if mode == "oof":
             oof_schedule = training_oof_schedule(config, LOCAL_WIND_OOF_BLOCK_DAYS, LOCAL_WIND_OOF_FOLDS,
                                                  issue_days_before=issue_days_before)
-            reference_oof = _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
-                                          sequence_weather, spatial_weather, reference_weather,
-                                          observed_wind=observed_wind)
-            corrected_oof = _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
-                                          sequence_weather, spatial_weather, ifs_weather,
-                                          observed_wind=observed_wind)
+            reference_oof = (_fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                           sequence_weather, spatial_weather, reference_weather,
+                                           observed_wind=observed_wind)
+                             if upwind_lag_features is None else
+                             _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                           sequence_weather, spatial_weather, reference_weather,
+                                           observed_wind=observed_wind, **upwind_kwargs))
+            corrected_oof = (_fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                           sequence_weather, spatial_weather, ifs_weather,
+                                           observed_wind=observed_wind)
+                             if upwind_lag_features is None else
+                             _fit_ensemble(config, power, weather, oof_schedule, online, issue_days_before,
+                                           sequence_weather, spatial_weather, ifs_weather,
+                                           observed_wind=observed_wind, **upwind_kwargs))
             oof_period = slice(oof_schedule[0].prediction.start, oof_schedule[-1].prediction.stop)
             oof_share, oof_fit = fit_local_wind_share(
                 reference_oof.turbines_kw, corrected_oof.turbines_kw, power, capacity, oof_period,
@@ -906,7 +931,7 @@ def fit_day_ahead(
     complete_fleet_power = power.sum(axis=1)
     panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before,
                               evolution=evolution, ifs_core=ifs_core, observed_wind=observed,
-                              fleet_power=complete_fleet_power)
+                              fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features)
               for values, flags, observed in zip(power.T, online_by_turbine, observed_by_turbine, strict=True)]
     fleet = fleet_panel = None
     if settings.get("fleet_head") == "direct":
@@ -914,7 +939,7 @@ def fit_day_ahead(
         fleet_panel = _day_ahead_panel(power.sum(axis=1), weather, document,
                                        None if online is None else online.mean(axis=1), issue_days_before=issue_days_before,
                                        observed_wind=None if observed_wind is None else observed_wind.mean(axis=1),
-                                       fleet_power=complete_fleet_power)
+                                       fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features)
     origin = config.windows.train_start
     window_kwargs = {"origin": origin} if settings.get("temporal_sample_weighting") else {}
     monotone_features = None
@@ -1143,8 +1168,9 @@ def _without_weather_slicing(config: ExperimentConfig) -> ExperimentConfig:
 
 
 def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather,
-                  ifs_weather, *, observed_wind=None):
+                  ifs_weather, *, observed_wind=None, upwind_lag_features=None):
     settings = config.document["model"]["ensemble"]
+    upwind_kwargs = {"upwind_lag_features": upwind_lag_features} if upwind_lag_features is not None else {}
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
@@ -1168,12 +1194,18 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         active = list(range(len(members)))
         calibration = None
     else:
-        frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
-                  if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
-        if frozen is not None:
-            weights = np.asarray(frozen)
-            calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
+        fixed = settings.get("fixed_weights")
+        if fixed is not None:
+            weights = np.asarray(fixed, dtype=float)
+            calibration = {"weights": weights.tolist(),
+                           "weight_source": settings.get("weight_source", "fixed_weights")}
         else:
+            frozen = (settings["frozen_weights_by_lead"][str(issue_days_before)]
+                      if "frozen_weights_by_lead" in settings else settings.get("frozen_weights"))
+            if frozen is not None:
+                weights = np.asarray(frozen)
+                calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
+        if fixed is None and frozen is None:
             holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"],
                                            issue_days_before=issue_days_before)
             first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
@@ -1188,7 +1220,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                                        sequence_weather=sequence_weather,
                                        issue_days_before=issue_days_before, spatial_weather=spatial_weather,
                                        ifs_weather=member_weather[index], observed_wind=observed_wind,
-                                       **bypass_kwargs)
+                                       **bypass_kwargs, **upwind_kwargs)
                 aggregate = _member_fleet_series(result)
                 oof_estimates.append(aggregate[oof_period])
                 metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
@@ -1212,7 +1244,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                     spatial_weather=spatial_weather, ifs_weather=member_weather[index],
                     observed_wind=observed_wind,
                     **({"bypass_weather": member_bypass[index]}
-                       if member_bypass[index] is not None else {}))
+                       if member_bypass[index] is not None else {}), **upwind_kwargs)
                 for index in active}
     if online_settings is not None:
         from windpower.fleet.online_ensemble import online_expert_blend

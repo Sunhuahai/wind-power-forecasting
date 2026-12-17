@@ -100,6 +100,12 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
     for weights in frozen_vectors:
         if len(weights) != 1 + len(ensemble["members"]) or not math.isclose(sum(weights), 1.):
             raise ValueError("Frozen weights must sum to one and match the ensemble members")
+    if (fixed := ensemble.get("fixed_weights")) is not None:
+        if (not isinstance(fixed, list) or len(fixed) != 1 + len(ensemble["members"])
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value < 0. for value in fixed)
+                or not math.isclose(sum(fixed), 1.)):
+            raise ValueError("Fixed weights must be non-negative, sum to one and match the ensemble members")
     gfs = document["data"].get("gfs", {})
     if gfs.get("rolling_spatial", False) and (task != "ultra_short" or gfs["source"] != "postgres_gfs_rolling"):
         raise ValueError("Rolling GFS 3×3 is only supported for ultra-short rolling weather")
@@ -172,7 +178,8 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
             raise ValueError("Online ensemble mode must be 'online_boa' or 'online_hedge'")
         if "block_days" in ensemble or "folds" in ensemble:
             raise ValueError("Online ensemble aggregation cannot be combined with static OOF folds")
-        if "frozen_weights" in ensemble or "frozen_weights_by_lead" in ensemble:
+        if ("frozen_weights" in ensemble or "frozen_weights_by_lead" in ensemble
+                or ensemble.get("fixed_weights") is not None):
             raise ValueError("Online ensemble aggregation cannot be combined with frozen weights")
         resolve_online_parameters(online)
     for estimator in (document["model"], *document["model"].get("ensemble", {}).get("members", ())):
@@ -254,10 +261,16 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         if ifs.get("site_wind_model", {}).get("params", {}).get("flow_channels") \
                 and ifs.get("site_wind_model", {}).get("type") != "lightgbm":
             raise ValueError("Flow quantile channels require the LightGBM site wind model")
+        site_params = ifs.get("site_wind_model", {}).get("params", {})
+        if site_params.get("sector_terrain_speedup", False) and not (
+                site_params.get("per_turbine_deviation", False) or site_params.get("deviation_only", False)):
+            raise ValueError("Sector terrain speedup requires per-turbine wind deviations")
         oof_ensemble = ("block_days" in ensemble and "folds" in ensemble
-                        and "frozen_weights" not in ensemble and "frozen_weights_by_lead" not in ensemble)
+                        and "frozen_weights" not in ensemble and "frozen_weights_by_lead" not in ensemble
+                        and ensemble.get("fixed_weights") is None)
         frozen_ensemble = ("frozen_weights" in ensemble
                            or (task == "medium_term" and "frozen_weights_by_lead" in ensemble)
+                           or ensemble.get("fixed_weights") is not None
                            or oof_ensemble
                            or "online_aggregation" in ensemble)
         if "local_wind_blend" in ifs and (
@@ -407,6 +420,9 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         last_at = time.fromisoformat(history["last_at"])
         if last_at.minute % STEP_MINUTES or last_at > D1_CUTOFF:
             raise ValueError("SCADA history must end on the ten-minute grid by D-1 08:45")
+    if groups.get("gfs_upwind_lag_features", False) and (
+            document["task"] != "day_ahead" or document["data"]["gfs"].get("cycle_utc") != 18):
+        raise ValueError("GFS upwind lag features require D+1 18Z GFS")
 
     model = document["model"]
     model_type = model["type"]

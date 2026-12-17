@@ -32,7 +32,7 @@ from windpower.fleet.features import cross_source_wind, fleet_hourly_wind, local
 from windpower.fleet.gefs_ens_archive import load_gefs_context
 from windpower.fleet.gfs_density import load_density_context
 from windpower.fleet.gfs_laf import load_laf_context
-from windpower.fleet.gfs_spatial import load_spatial_context
+from windpower.fleet.gfs_spatial import load_spatial_context, load_upwind_lag_context
 from windpower.fleet.ifs_ens_archive import context_coverage, load_ifs_context, load_ifs_graph_context, load_ifs_spatial_context
 from windpower.fleet.ifs_oper_archive import load_oper_context
 from windpower.fleet.rolling_residual_ema import apply_residual_ema, fit_residual_damping
@@ -448,7 +448,7 @@ def _local_wind_correction(data, grid, ensemble_weather, power, start, stop, lea
 
 
 def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=False, site_windows=(),
-                    use_observed_wind=False):
+                    use_observed_wind=False, gfs_upwind_lag=False):
     power, grid, online = _load_power(data, start, stop, use_online)
     observed_wind = None
     if (use_observed_wind or data.get("aifs_single_12z_causal_debias", False)
@@ -470,6 +470,13 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
     spatial, weather_hash = _transformer_context(gfs, grid, start.date(), stop.date(), 1, weather_hash)
     ensemble_weather, weather_hash, audit = _ensemble_context(data, grid, start.date(), stop.date(), 1, weather_hash,
                                                                gfs_context=context)
+    upwind_features = None
+    if gfs_upwind_lag:
+        upwind_features, upwind_hash = load_upwind_lag_context(
+            gfs["snapshot"], grid, start.date(), stop.date(), 1)
+        weather_hash = hashlib.sha256((weather_hash + upwind_hash).encode()).hexdigest()
+        known = np.isfinite(upwind_features).all(axis=-1)[:, 6:30]
+        audit["gfs_upwind_lag_coverage"] = _target_coverage(known)
     aifs_12z = None
     aifs_18z = None
     for source, model in (("ifs_oper_12z", "ifs"), ("aifs_single_12z", "aifs-single"),
@@ -539,6 +546,8 @@ def _load_day_ahead(data: dict, start, stop, *, use_online=False, use_context=Fa
             aifs_wind_12z=aifs_12z if blend_aifs in ("laf", "laf_wale") else None,
             aifs_wind_18z=aifs_18z if blend_aifs in ("laf", "laf_wale") else None)
         audit.update(local_audit)
+    if upwind_features is not None:
+        audit["_gfs_upwind_lag_features"] = upwind_features
     return power, weather, weather_hash, online, context, spatial, ensemble_weather, audit, observed_wind
 
 
@@ -828,13 +837,18 @@ def _product_forecasts(cfg, read_end, directory):
          observed_wind) = _load_day_ahead(
             data, left, right, use_online=use_online, use_context=use_context,
             site_windows=site_wind_schedule(cfg, schedule), use_observed_wind=use_observed_wind,
+            gfs_upwind_lag=config["features"]["groups"].get("gfs_upwind_lag_features", False),
         )
+        upwind_features = audit.pop("_gfs_upwind_lag_features", None) if audit else None
         _shape_guard(power, weather, cfg, read_days)
         if source := config["evaluation"].get("replay_from"):
             forecast, replay = _replay_forecast(cfg, directory / source, power, _numeric_digest(power), weather_hash)
         else:
-            forecast = fit_day_ahead(cfg, power, weather, schedule, online=online, observed_wind=observed_wind,
-                                     sequence_weather=context, spatial_weather=spatial, ifs_weather=ensemble_weather)
+            fit_kwargs = {"online": online, "observed_wind": observed_wind,
+                          "sequence_weather": context, "spatial_weather": spatial, "ifs_weather": ensemble_weather}
+            if upwind_features is not None:
+                fit_kwargs["upwind_lag_features"] = upwind_features
+            forecast = fit_day_ahead(cfg, power, weather, schedule, **fit_kwargs)
         if audit:
             forecast.fits[0].update(audit)
         forecasts = {0: forecast}

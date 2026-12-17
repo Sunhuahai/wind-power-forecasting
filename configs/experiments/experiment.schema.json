@@ -357,6 +357,10 @@
                       "type": "boolean",
                       "default": false
                     },
+                    "sector_terrain_speedup": {
+                      "type": "boolean",
+                      "default": false
+                    },
                     "flow": {
                       "type": "object",
                       "additionalProperties": false,
@@ -462,7 +466,8 @@
                         "deviation_trend",
                         "deviation_analogue",
                         "deviation_low_wind",
-                        "deviation_lgbm"
+                        "deviation_lgbm",
+                        "sector_terrain_speedup"
                       ]
                     }
                   }
@@ -497,6 +502,7 @@
                         "deviation_trend",
                         "deviation_analogue",
                         "deviation_low_wind",
+                        "sector_terrain_speedup",
                         "flow_channels",
                         "flow"
                       ]
@@ -861,6 +867,10 @@
               "type": "boolean",
               "default": false
             },
+            "gfs_upwind_lag_features": {
+              "type": "boolean",
+              "default": false
+            },
             "scada_lowdim_state": {
               "type": "boolean"
             },
@@ -942,7 +952,7 @@
           "required": [
             "members"
           ],
-          "oneOf": [
+          "anyOf": [
             {
               "required": [
                 "block_days",
@@ -965,6 +975,16 @@
               "required": [
                 "online_aggregation"
               ]
+            },
+            {
+              "required": [
+                "fixed_weights"
+              ],
+              "properties": {
+                "fixed_weights": {
+                  "type": "array"
+                }
+              }
             }
           ],
           "properties": {
@@ -1012,6 +1032,18 @@
             },
             "frozen_weights": {
               "type": "array",
+              "minItems": 2,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "fixed_weights": {
+              "type": [
+                "array",
+                "null"
+              ],
               "minItems": 2,
               "items": {
                 "type": "number",
