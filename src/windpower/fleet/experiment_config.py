@@ -344,6 +344,11 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
                 or "persistence_through_minutes" in settings
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
             raise ValueError("Joint rolling GX requires as-of GFS and one registered lead blend")
+        if settings["lead_blend"].get("uncertainty_alpha_gate", False) and (
+                model["type"] != "rolling_joint_gx" or "frozen_alpha" not in settings["lead_blend"]
+                or "ifs_ens_rolling_snapshot" not in document["data"]):
+            raise ValueError(
+                "Uncertainty alpha gate requires joint rolling frozen_alpha and pinned rolling IFS snapshot")
         if (model["params"].get("curtailment_gating_enabled", False)
                 and not set(document["data"]["turbines"]) <= TURBINE_NOMINAL_KW.keys()):
             raise ValueError("Curtailment gating requires registered turbine model capacities")
@@ -351,6 +356,9 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
             raise ValueError("Joint fleet attention requires hidden_size divisible by four")
         if model["params"].get("trend_channels", False) and not {1, 3, 6} <= set(settings["lags"]):
             raise ValueError("Trend channels require lags 1, 3 and 6")
+        if model["params"].get("scada_ramp_trend_features", False) and (
+                model["type"] != "rolling_joint_gx" or max(settings["lags"]) < 7):
+            raise ValueError("SCADA ramp trend features require joint rolling lags covering seven steps")
         if model["params"].get("ifs_quantiles", False) and "ifs_ens_rolling_snapshot" not in document["data"]:
             raise ValueError("IFS quantiles require a pinned rolling IFS snapshot")
         if model["params"].get("gefs_rolling", False) and "gefs_ens_rolling_snapshot" not in document["data"]:
@@ -463,6 +471,16 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Joint fleet fitting is registered for Day Transformer and Day Tide")
     if model_type in {"persistence", "rolling_transformer"}:
         raise ValueError(f"{model_type} is registered only for ultra_short")
+    if model.get("weather_regime_features", False):
+        ifs = document["data"].get("ifs_ens", {})
+        if (document["task"] != "medium_term" or model_type != "lightgbm"
+                or model["scope"] != "per_turbine"
+                or not ifs.get("spatial_context", False)
+                or 4 not in ifs.get("context_leads", ())):
+            raise ValueError(
+                "Weather regime features require medium-term per-turbine LightGBM and D+4 IFS spatial context")
+        if GFS_WIND_VARIABLES[0] not in variables:
+            raise ValueError("Weather regime features require the issued GFS wind speed variable")
     if model.get("cycle_evolution") and (model_type != "lightgbm" or not document["data"]["gfs"].get("dual_cycle")):
         raise ValueError("Tree cycle evolution requires LightGBM and dual 12Z/18Z context")
     tree_types = {"lightgbm", "catboost", "hist_gradient_boosting"}

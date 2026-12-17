@@ -794,6 +794,10 @@
             "weight_source": {
               "type": "string",
               "minLength": 1
+            },
+            "uncertainty_alpha_gate": {
+              "type": "boolean",
+              "default": false
             }
           }
         }
@@ -1145,6 +1149,10 @@
           "default": 0.2
         },
         "high_power_release_calibration": {
+          "type": "boolean",
+          "default": false
+        },
+        "weather_regime_features": {
           "type": "boolean",
           "default": false
         },
@@ -1728,6 +1736,10 @@
           "default": false
         },
         "trend_channels": {
+          "type": "boolean",
+          "default": false
+        },
+        "scada_ramp_trend_features": {
           "type": "boolean",
           "default": false
         },

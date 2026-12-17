@@ -633,6 +633,13 @@ def _load_ultra_inputs(cfg, grid, left, right):
                 quantiles=params.get("ifs_quantiles", False),
             )
             physical["ifs_reference"] = reference
+            if cfg.document.get("product", {}).get("lead_blend", {}).get("uncertainty_alpha_gate", False):
+                issue_spread = extra[..., 3]
+                finite = np.isfinite(issue_spread)
+                counts = finite.sum(axis=-1)
+                options["ifs_spread"] = np.divide(
+                    np.where(finite, issue_spread, 0.).sum(axis=-1), counts,
+                    out=np.full(len(issue_spread), np.nan), where=counts > 0)
             weather = np.concatenate((weather, extra), axis=-1)
             weather_hash = hashlib.sha256((weather_hash + source_hash).encode()).hexdigest()
             known = np.isfinite(extra[..., :4]).all(axis=-1)

@@ -28,6 +28,9 @@ from windpower.fleet.models import (
 
 from windpower.fleet.scada_memory import scada_memory
 from windpower.fleet.temporal_weighting import temporal_sample_weight
+from windpower.fleet.weather_regime import (
+    daily_regime_descriptors, fit_regime_clusters, regime_probabilities,
+)
 
 
 @dataclass(frozen=True)
@@ -237,7 +240,8 @@ def _ensemble_input_feature_names(config: dict, width: int | None = None) -> lis
 
 def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, online=None, *,
                      issue_days_before=1, evolution=None, ifs_core=None, observed_wind=None,
-                     fleet_power=None, upwind_lag_features=None, status_abnormal=None) -> FeaturePanel:
+                     fleet_power=None, upwind_lag_features=None, status_abnormal=None,
+                     weather_regime=None) -> FeaturePanel:
     fields = config["data"]["gfs"]["variables"]
     columns = {name: index for index, name in enumerate(fields)}
     groups = config["features"]["groups"]
@@ -258,6 +262,12 @@ def _day_ahead_panel(power: np.ndarray, weather: np.ndarray, config: dict, onlin
     if ifs_core is not None:
         base = np.column_stack((base, ifs_core))
         names.extend(_ensemble_input_feature_names(config, ifs_core.shape[1]))
+    if weather_regime is not None:
+        regime = np.asarray(weather_regime, dtype=float)
+        if regime.ndim != 2 or regime.shape != (len(power), 3):
+            raise ValueError("Weather regime features must align with target rows and three clusters")
+        base = np.column_stack((base, regime))
+        names.extend(("weather_regime_0", "weather_regime_1", "weather_regime_2"))
     if groups.get("daily_weather_context"):
         context = daily_weather_context(*(weather[:, columns[name]] for name in (*GFS_WIND_VARIABLES,
                                                                                     *GFS_D1_EXTRA_FIELDS)))
@@ -1066,29 +1076,57 @@ def fit_day_ahead(
     observed_by_turbine = observed_wind.T if observed_wind is not None else [None] * len(turbines)
     # Missing-skipping row sum: any absent turbine makes the fleet sum unavailable for that slot.
     complete_fleet_power = power.sum(axis=1)
-    panels = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before,
-                               evolution=evolution, ifs_core=ifs_core, observed_wind=observed,
-                               fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features,
-                               status_abnormal=status)
-              for values, flags, observed, status in zip(
-                  power.T, online_by_turbine, observed_by_turbine, status_by_turbine, strict=True)]
-    fleet = fleet_panel = None
+    regime_enabled = bool(settings.get("weather_regime_features", False))
+    regime_descriptors = None
+    if regime_enabled and ifs_weather is None:
+        # Medium-term non-D+4 leads have no registered IFS context; keep them unchanged.
+        regime_enabled = False
+    if regime_enabled:
+        regime_descriptors = daily_regime_descriptors(
+            ifs_weather, weather, document["data"]["gfs"]["variables"])
+
+    def build_panels(regime: np.ndarray | None = None):
+        built = [_day_ahead_panel(values, weather, document, flags, issue_days_before=issue_days_before,
+                                  evolution=evolution, ifs_core=ifs_core, observed_wind=observed,
+                                  fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features,
+                                  status_abnormal=status, weather_regime=regime)
+                 for values, flags, observed, status in zip(
+                     power.T, online_by_turbine, observed_by_turbine, status_by_turbine, strict=True)]
+        direct = None
+        if settings.get("fleet_head") == "direct":
+            direct = _day_ahead_panel(
+                power.sum(axis=1), weather, document,
+                None if online is None else online.mean(axis=1), issue_days_before=issue_days_before,
+                observed_wind=None if observed_wind is None else observed_wind.mean(axis=1),
+                fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features,
+                weather_regime=regime)
+        return built, direct
+
+    panels, fleet_panel = (None, None) if regime_enabled else build_panels()
+    fleet = None
     if settings.get("fleet_head") == "direct":
         fleet = np.full(len(power), np.nan)
-        fleet_panel = _day_ahead_panel(power.sum(axis=1), weather, document,
-                                       None if online is None else online.mean(axis=1), issue_days_before=issue_days_before,
-                                       observed_wind=None if observed_wind is None else observed_wind.mean(axis=1),
-                                       fleet_power=complete_fleet_power, upwind_lag_features=upwind_lag_features)
     origin = config.windows.train_start
     window_kwargs = {"origin": origin} if settings.get("temporal_sample_weighting") else {}
     monotone_features = None
-    if settings["type"] == "lightgbm" and settings.get("monotone_wind_speed_constraints", False):
-        name_width = len(panels)
-        _, monotone_features = monotone_wind_speed_constraints(
-            panels[0].matrix_feature_names(name_width if settings["scope"] in {"pooled", "pooled_normalized"} else 0)
-        )
-        print("monotone_wind_speed_constraints +1: " + ", ".join(monotone_features), flush=True)
     for window in schedule:
+        current_regime = None
+        if regime_enabled:
+            day_positions = np.arange(len(regime_descriptors)) * STEPS_PER_DAY
+            training_mask = ((day_positions >= window.training.start)
+                             & (day_positions + STEPS_PER_DAY <= window.training.stop))
+            state = fit_regime_clusters(regime_descriptors, training_mask)
+            probabilities = regime_probabilities(regime_descriptors, state)
+            panels, fleet_panel = build_panels(np.repeat(probabilities, STEPS_PER_DAY, axis=0))
+            current_regime = {key: value for key, value in state.items() if not key.startswith("_")}
+        if (monotone_features is None and settings["type"] == "lightgbm"
+                and settings.get("monotone_wind_speed_constraints", False)):
+            name_width = len(panels)
+            _, monotone_features = monotone_wind_speed_constraints(
+                panels[0].matrix_feature_names(
+                    name_width if settings["scope"] in {"pooled", "pooled_normalized"} else 0)
+            )
+            print("monotone_wind_speed_constraints +1: " + ", ".join(monotone_features), flush=True)
         sizes = {}
         downweighted = {}
         status_downweighted = {}
@@ -1151,6 +1189,8 @@ def fit_day_ahead(
             fit_records[-1]["scada_status_downweighted_points"] = status_downweighted
         if hurdle_records:
             fit_records[-1]["hurdle_gx_stage"] = hurdle_records
+        if current_regime is not None:
+            fit_records[-1]["weather_regime"] = current_regime
         if monotone_features is not None:
             fit_records[-1]["monotone_wind_speed_constraints"] = list(monotone_features)
     if settings.get("fleet_head") == "reconcile":
