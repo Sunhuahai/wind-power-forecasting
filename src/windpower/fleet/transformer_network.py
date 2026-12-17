@@ -76,6 +76,16 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
                 self.query_norm = nn.LayerNorm(width)
                 self.cross = nn.MultiheadAttention(width, settings["nhead"], dropout=settings["dropout"],
                                                    batch_first=True)
+            if settings.get("exogenous_cross_attention", False):
+                # TimeXer-style dual-stream cross attention: per-turbine history queries
+                # target-day weather states, gated by a zero-initialized scalar so the
+                # starting point is numerically identical to the champion trunk.
+                self.exogenous_query_norm = nn.LayerNorm(width)
+                self.exogenous_key_norm = nn.LayerNorm(width)
+                self.exogenous_cross = nn.MultiheadAttention(width, settings["nhead"], dropout=settings["dropout"],
+                                                             batch_first=True)
+                self.exogenous_norm = nn.LayerNorm(width)
+                self.exogenous_gate = nn.Parameter(torch.zeros(1))
 
         def forward(self, weather, padding, history, capacity, memory=None, memory_padding=None,
                     bypass=None, bypass_mask=None):
@@ -100,7 +110,8 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
                 context, _ = self.cross(self.query_norm(tokens), values, values, key_padding_mask=keys,
                                         need_weights=False)
                 tokens = tokens + torch.where(unavailable[:, None, None], 0., context)
-            target_hours = self.norm(tokens[:, 6:30])[:, :, None, :]
+            target_weather = self.norm(tokens[:, 6:30])
+            target_hours = target_weather[:, :, None, :]
             if bypass_width:
                 if bypass is None or bypass_mask is None:
                     raise ValueError("Pointwise bypass inputs require bypass and bypass_mask")
@@ -110,7 +121,32 @@ def build_transformer(weather_width, turbines, settings, *, memory_width=0, bypa
                 valid_hour = valid.any(dim=-1, keepdim=True)
                 residual = torch.where(valid_hour, residual, torch.zeros_like(residual))
                 target_hours = target_hours + residual[:, :, None, :]
-            joint = target_hours + self.turbine.weight + self.history(history)
+            history_embedding = self.history(history)
+            if hasattr(self, "exogenous_cross"):
+                batch_size = history_embedding.shape[0]
+                turbine_count = history_embedding.shape[2]
+                focused = batch_size * turbine_count
+                weather_keys = self.exogenous_key_norm(
+                    target_weather.unsqueeze(1).expand(batch_size, turbine_count, 24, width)
+                    .reshape(focused, 24, width))
+                history_queries = self.exogenous_query_norm(
+                    history_embedding.permute(0, 2, 1, 3).reshape(focused, 24, width))
+                target_padding = padding[:, 6:30]
+                target_padding = torch.cat((
+                    target_padding[:, :1] & ~target_padding.all(dim=1, keepdim=True),
+                    target_padding[:, 1:],
+                ), dim=1)
+                key_padding_mask = (target_padding.unsqueeze(1)
+                                    .expand(batch_size, turbine_count, 24)
+                                    .reshape(focused, 24))
+                exogenous_context, _ = self.exogenous_cross(
+                    history_queries, weather_keys, weather_keys,
+                    key_padding_mask=key_padding_mask, need_weights=False)
+                exogenous_context = self.exogenous_norm(exogenous_context)
+                exogenous_context = (exogenous_context.reshape(batch_size, turbine_count, 24, width)
+                                     .permute(0, 2, 1, 3))
+                target_hours = target_hours + self.exogenous_gate * exogenous_context
+            joint = target_hours + self.turbine.weight + history_embedding
             if self.turbine_channels:
                 target_weather = weather[:, 6:30]
                 turbines = torch.tensor(self.turbine_channels, dtype=torch.long, device=weather.device)

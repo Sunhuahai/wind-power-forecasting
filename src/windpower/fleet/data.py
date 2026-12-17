@@ -25,6 +25,7 @@ SCADA_PROTOCOL = Path("configs/fleet_scada_validation.json")
 ROW_FIELDS = ("统计时间", "设备名称", "平均网侧有功功率(kW)")
 STATE_FIELDS = ("平均风速(m/s)", "风机故障时间(h)", "风机维护时间(h)", "风机发电时间(h)")
 SCADA_COLUMNS = tuple(FIELD_MAP[field] for field in (ROW_FIELDS[2], *STATE_FIELDS))
+SCADA_STATUS_FIELDS = ("fault_h", "maintenance_h", "generating_h", "nacelle_wind_speed_ms")
 SCADA_MECHANICAL_COLUMNS = ("pitch1_deg", "pitch2_deg", "pitch3_deg", "rotor_rpm")
 SITE_TZ = ZoneInfo("Asia/Shanghai")
 HOUR = timedelta(hours=1)
@@ -244,6 +245,33 @@ def read_scada_matrix(cfg, start, end, fields, *, scada_cutoff=None, all_partiti
             )
             _fill_scada_grid(observations, rows, turbines, start)
     return observations, grid
+
+
+def scada_status_abnormal_mask(observations, *, wind_threshold: float = 5.0):
+    """Flag explicit fault, maintenance or high-wind idle SCADA samples.
+
+    The returned boolean grid is aligned to ``(time, turbine)``. Missing status
+    columns or values are treated as normal so synthetic panels without the
+    registered status fields remain safe. This mask is only for training weights.
+    """
+    values = np.asarray(observations, dtype=float)
+    if values.ndim != 3:
+        raise ValueError("SCADA status observations must be a time-by-turbine-by-field grid")
+    mask = np.zeros(values.shape[:2], dtype=bool)
+    if values.shape[-1] >= 2:
+        fault, maintenance = values[..., 0], values[..., 1]
+        mask |= np.isfinite(fault) & (fault > 0.)
+        mask |= np.isfinite(maintenance) & (maintenance > 0.)
+    if values.shape[-1] >= 3:
+        generating = values[..., 2]
+        idle = np.isfinite(generating) & (generating == 0.)
+        if values.shape[-1] >= 4:
+            wind = values[..., 3]
+            idle &= np.isfinite(wind) & (wind >= wind_threshold)
+        else:
+            idle[:] = False
+        mask |= idle
+    return mask
 
 
 def read_scada(cfg, start, end):

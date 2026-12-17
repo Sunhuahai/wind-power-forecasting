@@ -16,8 +16,9 @@ import polars as pl
 
 from windpower.data.scada_grid import STEP, STEP_MINUTES, STEPS_PER_DAY
 from windpower.fleet.data import (
-    D1_CUTOFF, GFS_CONTEXT_HOURS, SCADA_MECHANICAL_COLUMNS, SITE_TZ, confirmed_coordinates, load_gfs,
-    load_gfs_day_context, load_medium_gfs, read_scada_matrix, training_capacity_kw,
+    D1_CUTOFF, GFS_CONTEXT_HOURS, SCADA_MECHANICAL_COLUMNS, SCADA_STATUS_FIELDS, SITE_TZ, confirmed_coordinates,
+    load_gfs, load_gfs_day_context, load_medium_gfs, read_scada_matrix, scada_status_abnormal_mask,
+    training_capacity_kw,
 )
 from windpower.fleet.evaluation import GX_RULE
 from windpower.fleet.experiment_config import parse_experiment_config
@@ -841,6 +842,48 @@ def _product_forecasts(cfg, read_end, directory):
         )
         upwind_features = audit.pop("_gfs_upwind_lag_features", None) if audit else None
         _shape_guard(power, weather, cfg, read_days)
+        status_panel = None
+        status_audit = None
+        status_estimators = (model, *model.get("ensemble", {}).get("members", ()))
+        if any(estimator.get("scada_status_downweight") is not None for estimator in status_estimators):
+            max_training_stop = max(window.training.stop for window in schedule)
+            if max_training_stop <= 0:
+                raise ValueError("SCADA status downweight requires non-empty training windows")
+            status_end = left + timedelta(minutes=STEP_MINUTES * max_training_stop)
+            scada = data["scada"]
+            observations, _ = read_scada_matrix(
+                scada | {"turbines": data["turbines"]}, left, status_end, SCADA_STATUS_FIELDS,
+                all_partitions=scada["partition"] is None,
+            )
+            mask = scada_status_abnormal_mask(observations)
+            if mask.ndim != 2 or mask.shape[1] != len(data["turbines"]):
+                raise ValueError("SCADA status mask must align with registered turbines")
+            status_panel = np.zeros((read_days * STEPS_PER_DAY, len(data["turbines"])), dtype=bool)
+            if len(mask) > len(status_panel):
+                raise ValueError("SCADA status observations exceed the registered time grid")
+            status_panel[:len(mask)] = mask
+            registered_stop = min((cfg.windows.train_end_exclusive - start).days * STEPS_PER_DAY, len(mask))
+            status_factor = next(
+                estimator["scada_status_downweight"] for estimator in status_estimators
+                if estimator.get("scada_status_downweight") is not None)
+            status_audit = {
+                "loaded_start": left.isoformat(),
+                "loaded_end_exclusive": status_end.isoformat(),
+                "factor": float(status_factor),
+                "abnormal_points": int(mask.sum()),
+                "total_points": int(mask.size),
+                "abnormal_share": float(mask.mean()) if mask.size else 0.,
+                "registered_training_abnormal_points": int(mask[:registered_stop].sum()),
+                "registered_training_total_points": int(mask[:registered_stop].size),
+                "registered_training_abnormal_share": (
+                    float(mask[:registered_stop].mean()) if registered_stop else 0.),
+                "by_turbine": {
+                    name: {"abnormal_points": int(mask[:, index].sum()),
+                           "total_points": int(len(mask)),
+                           "abnormal_share": float(mask[:, index].mean()) if len(mask) else 0.}
+                    for index, name in enumerate(data["turbines"])
+                },
+            }
         if source := config["evaluation"].get("replay_from"):
             forecast, replay = _replay_forecast(cfg, directory / source, power, _numeric_digest(power), weather_hash)
         else:
@@ -848,9 +891,13 @@ def _product_forecasts(cfg, read_end, directory):
                           "sequence_weather": context, "spatial_weather": spatial, "ifs_weather": ensemble_weather}
             if upwind_features is not None:
                 fit_kwargs["upwind_lag_features"] = upwind_features
+            if status_panel is not None:
+                fit_kwargs["status_abnormal"] = status_panel
             forecast = fit_day_ahead(cfg, power, weather, schedule, **fit_kwargs)
         if audit:
             forecast.fits[0].update(audit)
+        if status_audit is not None:
+            forecast.fits[0]["scada_status_downweight"] = status_audit
         forecasts = {0: forecast}
     else:
         power, grid, online = _load_power(data, left, right, use_online)

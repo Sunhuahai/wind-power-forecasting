@@ -11,7 +11,7 @@ from subprocess import CalledProcessError, run
 from tempfile import TemporaryDirectory
 
 import numpy as np
-from lightgbm import LGBMRegressor, early_stopping
+from lightgbm import LGBMClassifier, LGBMRegressor, early_stopping
 from scipy.optimize import minimize
 from scipy.special import ndtr
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -240,14 +240,31 @@ class PhysicsCurveModel(BaseFleetModel):
 
 
 class LightGBMFleetModel(BaseFleetModel):
-    """Denominator-weighted LightGBM with native missing feature handling."""
+    """Denominator-weighted LightGBM with native missing feature handling.
+
+    When ``hurdle_active_threshold_ratio`` is enabled, an auxiliary binary
+    classifier learns the active probability above the threshold and the GX
+    regressor is fitted only on active rows. The final prediction is the product
+    ``P(active | x) * clip(mu_positive(x), 0, capacity)``. Degenerate training
+    folds fall back to the original single-stage regressor.
+    """
+
+    HURDLE_MIN_CLASS_SAMPLES = 10
 
     def __init__(
         self, settings: dict, *, capacity_kw: float, prediction_threads: int = 1,
         early_stopping_rounds: int | None = None, prediction_bounds=None,
         weighted: bool = True, weight_exponent: float = 2, weight_floor: float = CAPACITY_FLOOR_FRACTION,
+        hurdle_active_threshold_ratio: float | None = None,
     ):
         super().__init__(prediction_bounds=prediction_bounds)
+        if hurdle_active_threshold_ratio is not None:
+            if (isinstance(hurdle_active_threshold_ratio, bool)
+                    or not isinstance(hurdle_active_threshold_ratio, (int, float, np.integer, np.floating))
+                    or not np.isfinite(hurdle_active_threshold_ratio)
+                    or not 0. < float(hurdle_active_threshold_ratio) < 1.):
+                raise ValueError("hurdle_active_threshold_ratio must be null or within (0, 1)")
+            hurdle_active_threshold_ratio = float(hurdle_active_threshold_ratio)
         self.settings = settings
         self.capacity_kw = capacity_kw
         self.prediction_threads = prediction_threads
@@ -255,6 +272,27 @@ class LightGBMFleetModel(BaseFleetModel):
         self.weighted = weighted
         self.weight_exponent = weight_exponent
         self.weight_floor = weight_floor
+        self.hurdle_active_threshold_ratio = hurdle_active_threshold_ratio
+
+    def _resolve_weights(self, power, sample_weight, temporal_weight, training_multiplier):
+        if sample_weight is not None:
+            if not self.weighted:
+                raise ValueError("Explicit sample weights require a weighted model")
+            weights = np.asarray(sample_weight, dtype=float)
+            if weights.shape != power.shape or not np.isfinite(weights).all() or weights.mean() <= 0:
+                raise ValueError("Training sample weights must match labels and be finite and positive")
+        else:
+            weights = self._weights(power) if self.weighted else None
+        if temporal_weight is not None:
+            temporal = np.asarray(temporal_weight, dtype=float)
+            if temporal.shape != power.shape or not np.isfinite(temporal).all() or temporal.mean() <= 0:
+                raise ValueError("Temporal sample weights must match labels and be finite and positive")
+            weights = temporal if weights is None else weights * temporal
+            weights = weights / weights.mean()
+        if training_multiplier is not None:
+            weights = training_multiplier if weights is None else weights * training_multiplier
+            weights = weights / weights.mean()
+        return weights
 
     def fit(
         self, features: np.ndarray, power: np.ndarray, *,
@@ -295,24 +333,54 @@ class LightGBMFleetModel(BaseFleetModel):
                 options["eval_sample_weight"] = [eval_weights / eval_weights.mean()]
             if validation_metric is not None:
                 options["eval_metric"] = validation_metric
+        weights = self._resolve_weights(power, sample_weight, temporal_weight, training_multiplier)
+        self.classifier_booster_ = None
+        self.hurdle_used_ = False
+        self.hurdle_positive_share_ = None
+        threshold = self.hurdle_active_threshold_ratio
+        active = None
+        if threshold is not None:
+            active = np.asarray(power, dtype=float) >= threshold * self.capacity_kw
+            positives = int(np.count_nonzero(active))
+            negatives = int(len(active) - positives)
+            self.hurdle_positive_share_ = float(positives / len(active)) if len(active) else 0.
+            self.hurdle_used_ = bool(
+                positives >= self.HURDLE_MIN_CLASS_SAMPLES and negatives >= self.HURDLE_MIN_CLASS_SAMPLES)
+        if self.hurdle_used_:
+            classifier_settings = dict(self.settings) | {"objective": "binary", "metric": "None"}
+            classifier = LGBMClassifier(**classifier_settings)
+            classifier_options = dict(options)
+            if "eval_y" in classifier_options:
+                classifier_options["eval_y"] = (
+                    np.asarray(classifier_options["eval_y"], dtype=float) >= threshold * self.capacity_kw).astype(int)
+            if "eval_X" in classifier_options:
+                classifier_options["eval_metric"] = "binary_logloss"
+            classifier.fit(features, active.astype(int), sample_weight=weights, **classifier_options)
+            self.classifier_booster_ = classifier.booster_
+            positive_power = np.asarray(power, dtype=float)[active]
+            positive_weights = None if weights is None else np.asarray(weights, dtype=float)[active]
+            if positive_weights is not None:
+                positive_weights = positive_weights / positive_weights.mean()
+            regressor_options = {}
+            if options:
+                validation_x, validation_y = validation
+                validation_active = np.asarray(validation_y, dtype=float) >= threshold * self.capacity_kw
+                if validation_active.sum() >= 2:
+                    regressor_options = {
+                        "eval_X": validation_x[validation_active],
+                        "eval_y": np.asarray(validation_y, dtype=float)[validation_active],
+                        "callbacks": list(options["callbacks"]),
+                    }
+                    if "eval_sample_weight" in options:
+                        eval_weight = np.asarray(options["eval_sample_weight"][0], dtype=float)[validation_active]
+                        regressor_options["eval_sample_weight"] = [eval_weight / eval_weight.mean()]
+                    if "eval_metric" in options:
+                        regressor_options["eval_metric"] = validation_metric
+            model = LGBMRegressor(**self.settings)
+            model.fit(features[active], positive_power, sample_weight=positive_weights, **regressor_options)
+            self.booster_ = model.booster_
+            return self
         model = LGBMRegressor(**self.settings)
-        if sample_weight is not None:
-            if not self.weighted:
-                raise ValueError("Explicit sample weights require a weighted model")
-            weights = np.asarray(sample_weight, dtype=float)
-            if weights.shape != power.shape or not np.isfinite(weights).all() or weights.mean() <= 0:
-                raise ValueError("Training sample weights must match labels and be finite and positive")
-        else:
-            weights = self._weights(power) if self.weighted else None
-        if temporal_weight is not None:
-            temporal = np.asarray(temporal_weight, dtype=float)
-            if temporal.shape != power.shape or not np.isfinite(temporal).all() or temporal.mean() <= 0:
-                raise ValueError("Temporal sample weights must match labels and be finite and positive")
-            weights = temporal if weights is None else weights * temporal
-            weights = weights / weights.mean()
-        if training_multiplier is not None:
-            weights = training_multiplier if weights is None else weights * training_multiplier
-            weights = weights / weights.mean()
         model.fit(features, power, sample_weight=weights, **options)
         self.booster_ = model.booster_
         return self
@@ -321,6 +389,11 @@ class LightGBMFleetModel(BaseFleetModel):
         return inverse_denominator_weights(power, self.capacity_kw, self.weight_exponent, self.weight_floor)
 
     def predict(self, features: np.ndarray) -> np.ndarray:
+        if self.hurdle_active_threshold_ratio is not None and self.classifier_booster_ is not None:
+            probability = self.classifier_booster_.predict(features, num_threads=self.prediction_threads)
+            positive_mean = self.booster_.predict(features, num_threads=self.prediction_threads)
+            prediction = probability * np.clip(positive_mean, 0., self.capacity_kw)
+            return self._postprocess(prediction)
         return self._postprocess(self.booster_.predict(features, num_threads=self.prediction_threads))
 
 
@@ -485,6 +558,8 @@ class TransformerTraining:
     fleet_capacity: float
     turbine_weight: np.ndarray
     fleet_weight: np.ndarray
+    scada_status_downweighted_points: int = 0
+    scada_status_training_points: int = 0
 
 
 class DayTransformerModel:

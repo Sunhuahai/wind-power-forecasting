@@ -451,6 +451,8 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
                 raise ValueError("Turbine wind FiLM requires per-turbine local IFS wind correction")
         if transformer and params.get("multi_scale_conv", False) and params["num_layers"] < 2:
             raise ValueError("Multi-scale convolution requires at least two Transformer layers")
+        if params.get("exogenous_cross_attention", False) and not transformer:
+            raise ValueError("Exogenous cross attention is registered only for Day Transformer")
         if transformer and (params["d_model"] % params["nhead"]
                             or model.get("fleet_head") or model.get("prediction_bounds_kw") or model.get("ensemble")):
             raise ValueError("Day Transformer requires divisible attention heads and a single capacity-bounded fleet output")
@@ -467,6 +469,21 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     sequence_types = {"day_torch", "day_ridge"}
     if model.get("monotone_wind_speed_constraints", False) and model_type != "lightgbm":
         raise ValueError("Monotone wind speed constraints require a LightGBM model")
+    if (threshold := model.get("hurdle_active_threshold_ratio")) is not None:
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold) or not 0. < float(threshold) < 1.):
+            raise ValueError("hurdle_active_threshold_ratio must be null or within (0, 1)")
+        if model_type != "lightgbm" or model["scope"] != "per_turbine" or model.get("fleet_head"):
+            raise ValueError("Hurdle GX two-stage fitting requires per-turbine LightGBM without a fleet head")
+    if (downweight := model.get("scada_status_downweight")) is not None:
+        if (isinstance(downweight, bool) or not isinstance(downweight, (int, float))
+                or not math.isfinite(downweight) or not 0. < float(downweight) <= 1.):
+            raise ValueError("scada_status_downweight must be null or within (0, 1]")
+        if (model_type not in tree_types | {"day_transformer", "day_tide"}
+                or model.get("fleet_head") or model.get("weight_mode") != "guangxi_inverse_denominator_squared"):
+            raise ValueError("SCADA status downweight requires a weighted tree or Transformer estimator without a fleet head")
+        if model_type in tree_types and model["scope"] != "per_turbine":
+            raise ValueError("SCADA status downweight for trees requires per-turbine fitting")
     if temporal := model.get("temporal_sample_weighting"):
         validate_temporal_weighting(temporal)
         if model_type not in tree_types | sequence_types | {"day_transformer", "day_tide"}:

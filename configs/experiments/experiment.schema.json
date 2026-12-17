@@ -1360,6 +1360,32 @@
             }
           ],
           "default": null
+        },
+        "hurdle_active_threshold_ratio": {
+          "oneOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scada_status_downweight": {
+          "oneOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "allOf": [
@@ -1956,6 +1982,10 @@
           "default": false
         },
         "multi_scale_conv": {
+          "type": "boolean",
+          "default": false
+        },
+        "exogenous_cross_attention": {
           "type": "boolean",
           "default": false
         }
