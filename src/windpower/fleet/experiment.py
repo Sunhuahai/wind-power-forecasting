@@ -818,7 +818,7 @@ def _product_forecasts(cfg, read_end, directory):
     use_online = config["features"]["groups"].get("scada_lowdim_state", False) or any(
         estimator["type"] == "day_transformer" and "memory_hours" in estimator["params"] for estimator in estimators
     )
-    use_context = any(estimator["type"] == "day_transformer" or estimator.get("cycle_evolution")
+    use_context = any(estimator["type"] in {"day_transformer", "day_tide"} or estimator.get("cycle_evolution")
                       for estimator in estimators)
     use_observed_wind = any(
         (estimator.get("training_cleaning") or {}).get("mode") == "availability_curve" for estimator in estimators)
@@ -997,7 +997,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         manifest["fleet_prediction_source"] = fleet_source
     if config["model"]["type"] == "catboost" or config["model"]["params"].get("backend") == "catboost":
         manifest["environment"]["catboost"] = version("catboost")
-    if config["model"]["type"] in {"day_torch", "day_transformer"}:
+    if config["model"]["type"] in {"day_torch", "day_transformer", "day_tide"}:
         manifest["environment"]["sequence"] = next(iter(forecasts.values())).fits[0]["sequence_runtime"]
     if replay_manifest is not None:
         with (out_dir.parent / replay_from / "predictions.parquet").open("rb") as predictions_file:

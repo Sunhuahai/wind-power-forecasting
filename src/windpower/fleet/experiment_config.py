@@ -122,7 +122,7 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         estimators = (document["model"], *ensemble.get("members", ()))
         if (task == "ultra_short" or (task == "day_ahead" and leads != [1])
                 or document["data"]["gfs"]["cycle_utc"] != 18
-                or not any(model["type"] == "day_transformer" for model in estimators)):
+                or not any(model["type"] in {"day_transformer", "day_tide"} for model in estimators)):
             raise ValueError("Extra context requires a day transformer, 18Z, and a registered business lead")
     operational = {"ifs_oper_12z_snapshot", "aifs_single_12z_snapshot",
                    "aifs_single_18z_snapshot"} & document["data"].keys()
@@ -261,8 +261,9 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
                            or oof_ensemble
                            or "online_aggregation" in ensemble)
         if "local_wind_blend" in ifs and (
-            not ifs.get("local_wind_correction") or not frozen_ensemble
-            or any("fleet_head" in member for member in (document["model"], *ensemble["members"]))
+            not ifs.get("local_wind_correction")
+            or not (frozen_ensemble or (document["model"]["type"] == "day_tide" and "ensemble" not in document["model"]))
+            or any("fleet_head" in member for member in (document["model"], *ensemble.get("members", ())))
         ):
             raise ValueError("Local wind blending requires local correction and training-fixed turbine ensembles")
         if ifs.get("local_wind_blend") == "oof":
@@ -276,8 +277,13 @@ def parse_experiment_config(raw: bytes) -> ExperimentConfig:
         ):
             raise ValueError("Dropping operational 12Z from the reference requires local wind blending and 12Z")
         expected_lead = {"day_ahead": [1], "medium_term": [4]}.get(task)
-        if (ifs["context_leads"] != expected_lead or document["model"]["type"] != "lightgbm"
-                or not any(member["type"] == "day_transformer" for member in ensemble.get("members", ()))
+        single_tide = document["model"]["type"] == "day_tide" and "ensemble" not in document["model"]
+        fusion_ready = single_tide or (
+            document["model"]["type"] == "lightgbm"
+            and any(member["type"] in {"day_transformer", "day_tide"}
+                    for member in ensemble.get("members", ()))
+        )
+        if (ifs["context_leads"] != expected_lead or not fusion_ready
                 or document["features"]["missing_policy"] != "allow_feature_nan"):
             raise ValueError("IFS ENS requires missing-aware LightGBM/Transformer fusion for D+1 or medium D+4")
         if ifs.get("cross_source_physics", False) and (gfs.get("cycle_utc") != 18
@@ -405,33 +411,38 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
     model = document["model"]
     model_type = model["type"]
     transformer = model_type == "day_transformer"
-    if transformer:
+    tide = model_type == "day_tide"
+    if transformer or tide:
         params = model["params"]
+        label = "Day Transformer" if transformer else "Day Tide"
         levels = params.get("quantiles", ())
         if any(right <= left for left, right in zip(levels, levels[1:])):
-            raise ValueError("Transformer quantiles must be strictly increasing")
-        if "memory_hours" in params and (type(params["memory_hours"]) is not int
-                                         or not 48 <= params["memory_hours"] <= 72):
+            raise ValueError(f"{label} quantiles must be strictly increasing")
+        if transformer and "memory_hours" in params and (
+                type(params["memory_hours"]) is not int or not 48 <= params["memory_hours"] <= 72):
             raise ValueError("Transformer memory needs 48–72 whole hours before the SCADA cutoff")
         if (document["data"]["gfs"]["cycle_utc"] != 18
                 or features["missing_policy"] != "allow_feature_nan"
                 or not all(groups[name] for name in ("wind_speed", "power_lag_48h", "time_of_day"))
                 or model["weight_mode"] != "guangxi_inverse_denominator_squared"):
-            raise ValueError("Day Transformer requires 18Z, wind and history groups, missing-feature masks and GX loss")
-        if params.get("turbine_wind_film", False):
+            raise ValueError(f"{label} requires 18Z, wind and history groups, missing-feature masks and GX loss")
+        if transformer and params.get("turbine_wind_film", False):
             ifs = document["data"].get("ifs_ens", {})
             site_params = ifs.get("site_wind_model", {}).get("params", {})
             if not (ifs.get("local_wind_correction", False)
                     and (site_params.get("per_turbine_deviation", False)
                          or site_params.get("deviation_only", False))):
                 raise ValueError("Turbine wind FiLM requires per-turbine local IFS wind correction")
-        if params.get("multi_scale_conv", False) and params["num_layers"] < 2:
+        if transformer and params.get("multi_scale_conv", False) and params["num_layers"] < 2:
             raise ValueError("Multi-scale convolution requires at least two Transformer layers")
-        if (params["d_model"] % params["nhead"] or model.get("fleet_head") or model.get("prediction_bounds_kw")
-                or model.get("ensemble")):
+        if transformer and (params["d_model"] % params["nhead"]
+                            or model.get("fleet_head") or model.get("prediction_bounds_kw") or model.get("ensemble")):
             raise ValueError("Day Transformer requires divisible attention heads and a single capacity-bounded fleet output")
+        if tide and (model["scope"] != "joint_fleet" or model.get("fleet_head")
+                     or model.get("prediction_bounds_kw") or model.get("ensemble")):
+            raise ValueError("Day Tide requires joint_fleet scope and a single capacity-bounded fleet output")
     elif model["scope"] == "joint_fleet":
-        raise ValueError("Joint fleet fitting is registered for Day Transformer")
+        raise ValueError("Joint fleet fitting is registered for Day Transformer and Day Tide")
     if model_type in {"persistence", "rolling_transformer"}:
         raise ValueError(f"{model_type} is registered only for ultra_short")
     if model.get("cycle_evolution") and (model_type != "lightgbm" or not document["data"]["gfs"].get("dual_cycle")):
@@ -442,7 +453,7 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Monotone wind speed constraints require a LightGBM model")
     if temporal := model.get("temporal_sample_weighting"):
         validate_temporal_weighting(temporal)
-        if model_type not in tree_types | sequence_types | {"day_transformer"}:
+        if model_type not in tree_types | sequence_types | {"day_transformer", "day_tide"}:
             raise ValueError("Temporal sample weighting requires a LightGBM, tree, sequence or Transformer model")
         if model_type in tree_types | sequence_types and model["scope"] != "per_turbine":
             raise ValueError("Temporal sample weighting requires per-turbine tree/sequence fitting")
@@ -465,7 +476,7 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
         raise ValueError("Normalized pooled fitting requires a tree model")
     if model_type in sequence_types and (model["scope"] != "per_turbine" or model.get("fleet_head") == "direct"):
         raise ValueError("Day-sequence fitting expects a separate curve for each turbine")
-    missing_aware = tree_types | sequence_types | {"day_transformer"}
+    missing_aware = tree_types | sequence_types | {"day_transformer", "day_tide"}
     if features["missing_policy"] == "allow_feature_nan" and model_type not in missing_aware:
         raise ValueError("allow_feature_nan requires a missing-aware model")
     if model_type in {"weighted_curve", "physics_curve"} and not groups["wind_speed"]:

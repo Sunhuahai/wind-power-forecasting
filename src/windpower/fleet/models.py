@@ -24,6 +24,7 @@ from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
 from windpower.evaluation.scada_scores import basic_metrics
 from windpower.fleet.features import POWER_LAG, STEPS_PER_HOUR, curve_inputs, feature_rows
 from windpower.fleet.sequence_network import train_network
+from windpower.fleet.tide_network import train_tide
 from windpower.fleet.transformer_network import train_rolling_transformer, train_transformer
 from windpower.models.physics import PhysicsCurve
 
@@ -489,6 +490,8 @@ class TransformerTraining:
 class DayTransformerModel:
     """Fit and predict joint turbine curves within one runtime invocation."""
 
+    network_script = "transformer_network.py"
+
     def __init__(self, settings):
         self.settings = settings
 
@@ -525,14 +528,26 @@ class DayTransformerModel:
             arrays["inner_power"] = power[inner].astype(np.float32)
         settings = self.settings | {"early_stop": early_stop}
         if python := os.environ.get("WINDPOWER_TORCH_PYTHON"):
-            result = _run_sequence_worker(python, "transformer_network.py", settings, arrays)
+            result = _run_sequence_worker(python, self.network_script, settings, arrays)
             return result["predictions"], json.loads(result["runtime"].item())
         try:
-            return train_transformer(arrays, settings)
+            return self._train(arrays, settings)
         except ModuleNotFoundError as exc:
             if exc.name != "torch":
                 raise
             raise ValueError("Set WINDPOWER_TORCH_PYTHON to a compatible Python with PyTorch") from exc
+
+    def _train(self, arrays, settings):
+        return train_transformer(arrays, settings)
+
+
+class DayTideModel(DayTransformerModel):
+    """Attention-free TiDE D+1 encoder-decoder sharing the DayTransformer data contract."""
+
+    network_script = "tide_network.py"
+
+    def _train(self, arrays, settings):
+        return train_tide(arrays, settings)
 
 
 def fit_fleet_blend(actual, predictions, capacity_kw, min_member_weight=0.0):

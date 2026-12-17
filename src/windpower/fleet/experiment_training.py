@@ -20,8 +20,8 @@ from windpower.fleet.features import (
     feature_rows, scada_state_features,
 )
 from windpower.fleet.models import (
-    DaySequenceModel, DayTransformerModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel, WeightedCurveModel,
-    TransformerTraining, WeightedTreeModel,
+    DaySequenceModel, DayTideModel, DayTransformerModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel,
+    WeightedCurveModel, TransformerTraining, WeightedTreeModel,
     blend_with_incumbent, fit_fleet_blend, fleet_shared_denominator_weights, monotone_wind_speed_constraints,
     search_lightgbm, suspect_operation_weights,
 )
@@ -696,7 +696,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
         refit_slice = slice(window.training.start // STEPS_PER_DAY, window.training.stop // STEPS_PER_DAY)
         refit = _transformer_training(refit_slice, available, raw_power, speed, cleaning, observed_days,
                                       temporal=temporal, origin=windows.train_start)
-        model = DayTransformerModel(transformer_params)
+        model = DayTideModel(transformer_params) if settings["type"] == "day_tide" else DayTransformerModel(transformer_params)
         predict_kwargs = {"selection": selection, "inner": inner_days, "early_stop": early_stop,
                           "memory": memory}
         if bypass_target is not None:
@@ -706,6 +706,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
         )
         stop_profiles[profile_key] = runtime["seeds"]
         forecast[predict_days] = estimates
+        parameters_key = "tide_parameters" if settings["type"] == "day_tide" else "transformer_parameters"
         fits.append({
             "train_end_exclusive": iso(refit_slice.stop), "early_stop_fit_end_exclusive": iso(fit.stop),
             "inner_start": iso(inner.start), "inner_end_exclusive": iso(inner.stop),
@@ -715,7 +716,7 @@ def _fit_day_transformer(config, power, weather, sequence_weather, schedule, iss
             "downweighted_training_points": int(np.count_nonzero(refit.turbine_weight < 1)),
             "downweighted_fleet_points": int(np.count_nonzero(refit.fleet_weight < 1)),
             "bypass_channels": int(bypass_target.shape[-1]) if bypass_target is not None else 0,
-            "transformer_parameters": runtime.get("parameters"),
+            parameters_key: runtime.get("parameters"),
             "sequence_runtime": runtime,
         })
     return DayAheadForecast(forecast.transpose(0, 2, 1).reshape(power.shape), None, fits)
@@ -872,8 +873,12 @@ def fit_day_ahead(
             blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
         result.fits[0]["local_wind_blend"] = audit
         return DayAheadForecast(blended, None, result.fits)
-    if settings["type"] == "day_transformer":
+    if settings.get("drop_operational_12z", False) or settings.get("drop_operational_12z_sources"):
+        ifs_weather = _drop_operational_12z_channels(config, ifs_weather)
+    if settings["type"] in {"day_transformer", "day_tide"}:
         if settings.get("pointwise_bypass_12z") and bypass_weather is None and ifs_weather is not None:
+            if settings["type"] != "day_transformer":
+                raise ValueError("Pointwise bypass 12Z is registered only for the Day Transformer")
             ifs_weather, bypass_weather = _split_operational_12z_bypass(config, ifs_weather)
         if ifs_weather is not None:
             spatial_weather = (ifs_weather if spatial_weather is None
@@ -1127,12 +1132,23 @@ def _weighted_member_blend(predictions: np.ndarray, step_weights: np.ndarray) ->
     return np.divide(combined, total, out=incumbent.copy(), where=np.isfinite(incumbent) & (total > 0))
 
 
+def _without_weather_slicing(config: ExperimentConfig) -> ExperimentConfig:
+    """Members already receive sliced weather from ``_fit_ensemble``."""
+    model = config.document["model"]
+    if not (model.get("drop_operational_12z", False) or model.get("drop_operational_12z_sources")):
+        return config
+    stripped = {key: value for key, value in model.items()
+                if key not in {"drop_operational_12z", "drop_operational_12z_sources"}}
+    return replace(config, document=config.document | {"model": stripped})
+
+
 def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, sequence_weather, spatial_weather,
                   ifs_weather, *, observed_wind=None):
     settings = config.document["model"]["ensemble"]
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
+    fit_members = [_without_weather_slicing(member) for member in members]
     member_weather, member_bypass = [], []
     for member in members:
         member_model = member.document["model"]
@@ -1168,7 +1184,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                                               issue_days_before=issue_days_before)
                 bypass_kwargs = ({"bypass_weather": member_bypass[index]}
                                  if member_bypass[index] is not None else {})
-                result = fit_day_ahead(member, power, weather, folds, online=online,
+                result = fit_day_ahead(fit_members[index], power, weather, folds, online=online,
                                        sequence_weather=sequence_weather,
                                        issue_days_before=issue_days_before, spatial_weather=spatial_weather,
                                        ifs_weather=member_weather[index], observed_wind=observed_wind,
@@ -1191,7 +1207,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
             }
         active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(
-                    members[index], power, weather, schedule, online=online,
+                    fit_members[index], power, weather, schedule, online=online,
                     issue_days_before=issue_days_before, sequence_weather=sequence_weather,
                     spatial_weather=spatial_weather, ifs_weather=member_weather[index],
                     observed_wind=observed_wind,

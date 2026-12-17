@@ -912,6 +912,7 @@
             "day_torch",
             "day_ridge",
             "day_transformer",
+            "day_tide",
             "rolling_transformer",
             "rolling_joint_gx",
             "rolling_tree",
@@ -1345,6 +1346,25 @@
               },
               "params": {
                 "$ref": "#/$defs/transformerParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "day_tide"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scope": {
+                "const": "joint_fleet"
+              },
+              "params": {
+                "$ref": "#/$defs/tideParams"
               }
             }
           }
@@ -1906,6 +1926,144 @@
         "multi_scale_conv": {
           "type": "boolean",
           "default": false
+        }
+      }
+    },
+    "tideParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "temporal_width",
+        "hidden_dim",
+        "decoder_hidden",
+        "temporal_hidden",
+        "turbine_dim",
+        "dropout",
+        "device",
+        "epochs",
+        "batch_size",
+        "patience",
+        "seeds",
+        "inner_fraction",
+        "learning_rate",
+        "weight_decay",
+        "max_grad_norm",
+        "beta",
+        "gamma",
+        "smooth_beta"
+      ],
+      "dependentRequired": {
+        "pass_weight": [
+          "pass_slope"
+        ],
+        "pass_slope": [
+          "pass_weight"
+        ]
+      },
+      "properties": {
+        "temporal_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "hidden_dim": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decoder_hidden": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "temporal_hidden": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "turbine_dim": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dropout": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu",
+            "cuda"
+          ]
+        },
+        "epochs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "patience": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seeds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "inner_fraction": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "weight_decay": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_grad_norm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "beta": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gamma": {
+          "type": "number",
+          "minimum": 0
+        },
+        "smooth_beta": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "global_residual": {
+          "type": "boolean",
+          "default": true
+        },
+        "pass_weight": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pass_slope": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "quantiles": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1
+          }
         }
       }
     },
