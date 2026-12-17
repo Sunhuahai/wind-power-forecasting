@@ -490,6 +490,31 @@ def _validate_d1_config(document: dict, windows: DateWindows) -> None:
             raise ValueError("Temporal sample weighting requires a LightGBM, tree, sequence or Transformer model")
         if model_type in tree_types | sequence_types and model["scope"] != "per_turbine":
             raise ValueError("Temporal sample weighting requires per-turbine tree/sequence fitting")
+    weight_power = model.get("weight_power", 2.0)
+    weight_floor_ratio = model.get("weight_floor_ratio", 0.2)
+    if (isinstance(weight_power, bool) or not isinstance(weight_power, (int, float))
+            or not math.isfinite(weight_power) or float(weight_power) <= 0.):
+        raise ValueError("weight_power must be a finite positive number")
+    if (isinstance(weight_floor_ratio, bool) or not isinstance(weight_floor_ratio, (int, float))
+            or not math.isfinite(weight_floor_ratio) or not 0. < float(weight_floor_ratio) <= 1.):
+        raise ValueError("weight_floor_ratio must be within (0, 1]")
+    if not (math.isclose(float(weight_power), 2.0) and math.isclose(float(weight_floor_ratio), 0.2)):
+        if (model_type != "lightgbm" or model["scope"] != "per_turbine"
+                or model.get("weight_mode") != "guangxi_inverse_denominator_squared"
+                or model.get("weight_search") or model.get("weight_scope", "turbine") != "turbine"
+                or model.get("fleet_head")):
+            raise ValueError(
+                "LightGBM weight_power/weight_floor_ratio require per-turbine weighted LightGBM "
+                "without weight search, fleet scope or fleet head")
+    if not isinstance(model.get("high_power_release_calibration", False), bool):
+        raise ValueError("high_power_release_calibration must be a boolean")
+    if model.get("high_power_release_calibration", False):
+        if (document["task"] != "day_ahead" or model_type not in tree_types
+                or model["scope"] != "per_turbine"):
+            raise ValueError(
+                "High-power release calibration requires day-ahead per-turbine tree models")
+        if model.get("ensemble", {}).get("online_aggregation") is not None:
+            raise ValueError("High-power release calibration cannot use online ensemble aggregation")
     weight_scope = model.get("weight_scope", "turbine")
     if weight_scope not in ("turbine", "fleet"):
         raise ValueError("weight_scope must be 'turbine' or 'fleet'")

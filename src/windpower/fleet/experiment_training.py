@@ -22,8 +22,8 @@ from windpower.fleet.features import (
 from windpower.fleet.models import (
     DaySequenceModel, DayTideModel, DayTransformerModel, FleetResidualModel, LightGBMFleetModel, PhysicsCurveModel,
     WeightedCurveModel, TransformerTraining, WeightedTreeModel,
-    blend_with_incumbent, fit_fleet_blend, fleet_shared_denominator_weights, monotone_wind_speed_constraints,
-    search_lightgbm, suspect_operation_weights,
+    blend_with_incumbent, fit_fleet_blend, fit_high_power_release, fleet_shared_denominator_weights,
+    high_power_release_adjust, monotone_wind_speed_constraints, search_lightgbm, suspect_operation_weights,
 )
 
 from windpower.fleet.scada_memory import scada_memory
@@ -42,6 +42,7 @@ class DayAheadForecast:
     turbines_kw: np.ndarray
     fleet_kw: np.ndarray | None
     fits: list[dict]
+    oof_fleet_kw: np.ndarray | None = None
 
 
 def _static_schedule(config: ExperimentConfig, read_end: date, *, additional_gap_days=0) -> tuple[FitWindow, ...]:
@@ -370,6 +371,13 @@ def _fit_model(settings: dict, capacity_kw: float, train: tuple, inner: tuple | 
             params = params | {key: profile[key] for key in ("objective", "reg_lambda", "n_estimators")}
             weights.update(weight_exponent=profile["exponent"], weight_floor=profile["floor"])
             early = None
+        else:
+            exponent = float(settings.get("weight_power", 2.0))
+            floor = float(settings.get("weight_floor_ratio", CAPACITY_FLOOR_FRACTION))
+            if exponent != 2.0:
+                weights["weight_exponent"] = exponent
+            if floor != CAPACITY_FLOOR_FRACTION:
+                weights["weight_floor"] = floor
         if settings.get("monotone_wind_speed_constraints", False):
             if feature_names is None:
                 raise ValueError("Monotone wind speed constraints require named LightGBM features")
@@ -873,6 +881,47 @@ def fit_local_wind_share(reference, corrected, actual, capacity_kw, period):
     }
 
 
+def _registered_training_capacity(power: np.ndarray, config: ExperimentConfig) -> float:
+    days = (config.windows.train_end_exclusive - config.windows.train_start).days
+    return training_capacity_kw(power[:days * STEPS_PER_DAY].sum(axis=1))
+
+
+def _apply_high_power_release(config, power, forecast, oof_fleet_kw, capacity_kw):
+    settings = config.document["model"]
+    if not settings.get("high_power_release_calibration", False):
+        return forecast
+    if oof_fleet_kw is None:
+        raise ValueError("High-power release calibration requires training OOF predictions")
+    beta, fit = fit_high_power_release(power.sum(axis=1), oof_fleet_kw, capacity_kw)
+    turbines = forecast.turbines_kw
+    fleet_sum = turbines.sum(axis=1)
+    adjusted = high_power_release_adjust(fleet_sum, capacity_kw, beta, fit["threshold_ratio"])
+    active = np.isfinite(fleet_sum) & (fleet_sum > fit["threshold_ratio"] * capacity_kw)
+    scale = np.ones_like(fleet_sum)
+    np.divide(adjusted, fleet_sum, out=scale, where=active)
+    calibrated = turbines.copy()
+    calibrated[active] = turbines[active] * scale[active, None]
+    fleet = None if forecast.fleet_kw is None else forecast.fleet_kw * scale
+    fits = [dict(record) for record in forecast.fits]
+    fits[0]["high_power_release_calibration"] = fit | {"fleet_capacity_kw": float(capacity_kw)}
+    return DayAheadForecast(calibrated, fleet, fits, forecast.oof_fleet_kw)
+
+
+def _training_oof_forecast(config, power, weather, *, online, issue_days_before, sequence_weather,
+                           spatial_weather, ifs_weather, observed_wind, bypass_weather,
+                           upwind_lag_features, status_abnormal):
+    stripped = {key: value for key, value in config.document["model"].items()
+                if key != "high_power_release_calibration"}
+    base = replace(config, document=config.document | {"model": stripped})
+    folds = training_oof_schedule(config, 42, 2, issue_days_before=issue_days_before)
+    return fit_day_ahead(
+        base, power, weather, folds, online=online, issue_days_before=issue_days_before,
+        sequence_weather=sequence_weather, spatial_weather=spatial_weather, ifs_weather=ifs_weather,
+        observed_wind=observed_wind, bypass_weather=bypass_weather,
+        upwind_lag_features=upwind_lag_features, status_abnormal=status_abnormal,
+    )
+
+
 def fit_day_ahead(
     config: ExperimentConfig, power: np.ndarray, weather: np.ndarray, schedule: tuple[FitWindow, ...],
     *, online=None, issue_days_before=1, sequence_weather=None, spatial_weather=None, ifs_weather=None,
@@ -894,6 +943,10 @@ def fit_day_ahead(
         ifs = document["data"].get("ifs_ens", {})
         mode = ifs.get("local_wind_blend")
         if not mode or ifs_weather is None:
+            if settings.get("high_power_release_calibration", False):
+                capacity = _registered_training_capacity(power, config)
+                result = _apply_high_power_release(
+                    config, power, result, result.oof_fleet_kw, capacity)
             return result
         # Remove all site outputs for a clean reference when the risk head is enabled.
         site_model = ifs.get("site_wind_model", {})
@@ -971,7 +1024,16 @@ def fit_day_ahead(
         else:
             blended = blend_local_wind(reference.turbines_kw, result.turbines_kw, capacity, mode)
         result.fits[0]["local_wind_blend"] = audit
-        return DayAheadForecast(blended, None, result.fits)
+        forecast = DayAheadForecast(blended, None, result.fits)
+        if settings.get("high_power_release_calibration", False):
+            if reference.oof_fleet_kw is None or result.oof_fleet_kw is None:
+                raise ValueError("High-power release calibration requires training OOF predictions")
+            oof_blended = blend_local_wind(
+                reference.oof_fleet_kw[:, None], result.oof_fleet_kw[:, None], capacity, mode,
+                oof_share=oof_share if mode == "oof" else None)[:, 0]
+            capacity_kw = _registered_training_capacity(power, config)
+            forecast = _apply_high_power_release(config, power, forecast, oof_blended, capacity_kw)
+        return forecast
     if settings.get("drop_operational_12z", False) or settings.get("drop_operational_12z_sources"):
         ifs_weather = _drop_operational_12z_channels(config, ifs_weather)
     if settings["type"] in {"day_transformer", "day_tide"}:
@@ -1094,7 +1156,17 @@ def fit_day_ahead(
     if settings.get("fleet_head") == "reconcile":
         fleet, calibration = _reconcile_fleet(config, power, weather, forecasts, online)
         fit_records[0]["fleet_calibration"] = calibration
-    return DayAheadForecast(forecasts, fleet, fit_records)
+    forecast = DayAheadForecast(forecasts, fleet, fit_records)
+    if settings.get("high_power_release_calibration", False):
+        oof = _training_oof_forecast(
+            config, power, weather, online=online, issue_days_before=issue_days_before,
+            sequence_weather=sequence_weather, spatial_weather=spatial_weather, ifs_weather=ifs_weather,
+            observed_wind=observed_wind, bypass_weather=bypass_weather,
+            upwind_lag_features=upwind_lag_features, status_abnormal=status_abnormal)
+        oof_fleet = oof.fleet_kw if oof.fleet_kw is not None else oof.turbines_kw.sum(axis=1)
+        capacity = _registered_training_capacity(power, config)
+        forecast = _apply_high_power_release(config, power, forecast, oof_fleet, capacity)
+    return forecast
 
 
 def _reconcile_fleet(config, power, weather, forecast, online):
@@ -1265,6 +1337,10 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
     incumbent = {key: value for key, value in config.document["model"].items() if key != "ensemble"}
     members = [replace(config, document=config.document | {"model": model})
                for model in [incumbent, *settings["members"]]]
+    members = [replace(member, document=member.document | {"model": {
+        key: value for key, value in member.document["model"].items()
+        if key != "high_power_release_calibration"}})
+        for member in members]
     fit_members = [_without_weather_slicing(member) for member in members]
     member_weather, member_bypass = [], []
     for member in members:
@@ -1280,12 +1356,17 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
         else:
             member_weather.append(ifs_weather)
             member_bypass.append(None)
+    release_calibration = bool(config.document["model"].get("high_power_release_calibration", False))
     online_settings = settings.get("online_aggregation")
+    oof_fleet_full = None
     if online_settings is not None:
+        if release_calibration:
+            raise ValueError("High-power release calibration needs static ensemble weights and training OOF folds")
         active = list(range(len(members)))
         calibration = None
     else:
         fixed = settings.get("fixed_weights")
+        frozen = None
         if fixed is not None:
             weights = np.asarray(fixed, dtype=float)
             calibration = {"weights": weights.tolist(),
@@ -1296,7 +1377,7 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
             if frozen is not None:
                 weights = np.asarray(frozen)
                 calibration = {"weights": weights.tolist(), "weight_source": settings["weight_source"]}
-        if fixed is None and frozen is None:
+        if fixed is None and frozen is None or release_calibration:
             holdout = training_oof_schedule(members[0], settings["block_days"], settings["folds"],
                                            issue_days_before=issue_days_before)
             first, stop = holdout[0].prediction.start, holdout[-1].prediction.stop
@@ -1316,18 +1397,23 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
                 oof_estimates.append(aggregate[oof_period])
                 metadata.append({"type": member.document["model"]["type"], "fits": result.fits})
             labels = power.sum(axis=1)
-            min_member_weight = float(settings.get("min_member_weight", 0.0))
-            weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
-                                                    training_capacity_kw(labels[:stop]),
-                                                    min_member_weight=min_member_weight)
-            origin = config.windows.train_start
-            calibration = {
-                "weights": weights.tolist(), "weight_source": "training_oof_fit_fleet_blend",
-                "min_member_weight": min_member_weight,
-                "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
-                "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
-                "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
-            }
+            if fixed is None and frozen is None:
+                min_member_weight = float(settings.get("min_member_weight", 0.0))
+                weights, complete_days = fit_fleet_blend(labels[oof_period], np.column_stack(oof_estimates),
+                                                        training_capacity_kw(labels[:stop]),
+                                                        min_member_weight=min_member_weight)
+                origin = config.windows.train_start
+                calibration = {
+                    "weights": weights.tolist(), "weight_source": "training_oof_fit_fleet_blend",
+                    "min_member_weight": min_member_weight,
+                    "common_oof_complete_days": complete_days, "member_oof_fits": metadata,
+                    "oof_start": (origin + timedelta(days=first // STEPS_PER_DAY)).isoformat(),
+                    "oof_end_exclusive": (origin + timedelta(days=stop // STEPS_PER_DAY)).isoformat(),
+                }
+            if release_calibration:
+                oof_blended = blend_with_incumbent(oof_estimates, weights)
+                oof_fleet_full = np.full(len(power), np.nan)
+                oof_fleet_full[oof_period] = oof_blended
         active = [index for index in range(len(members)) if index == 0 or weights[index] > 0]
     forecast = {index: fit_day_ahead(
                     fit_members[index], power, weather, schedule, online=online,
@@ -1382,4 +1468,4 @@ def _fit_ensemble(config, power, weather, schedule, online, issue_days_before, s
     fits[0]["ensemble_calibration"] = calibration | {"member_final_fits": {
         str(index): fit.fits for index, fit in forecast.items() if index != 0
     }}
-    return DayAheadForecast(blended, fleet, fits)
+    return DayAheadForecast(blended, fleet, fits, oof_fleet_full)

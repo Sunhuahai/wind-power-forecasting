@@ -1133,6 +1133,21 @@
           ],
           "default": "turbine"
         },
+        "weight_power": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 2.0
+        },
+        "weight_floor_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.2
+        },
+        "high_power_release_calibration": {
+          "type": "boolean",
+          "default": false
+        },
         "early_stopping": {
           "type": "object",
           "additionalProperties": false,

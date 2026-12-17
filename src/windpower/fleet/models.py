@@ -60,6 +60,77 @@ def inverse_denominator_weights(
     return weights / weights.mean()
 
 
+HIGH_POWER_RELEASE_THRESHOLD_RATIO = 0.35
+HIGH_POWER_RELEASE_BETA_GRID = tuple(round(0.01 * index, 2) for index in range(36))
+
+
+def high_power_release_adjust(
+    prediction: np.ndarray, capacity_kw: float, beta: float,
+    threshold_ratio: float = HIGH_POWER_RELEASE_THRESHOLD_RATIO,
+) -> np.ndarray:
+    """Release predicted high-power output above ``threshold_ratio * capacity``.
+
+    Rows at or below the threshold are returned bit-for-bit unchanged;
+    rows above it add ``beta * (prediction - threshold)`` and clip to capacity.
+    """
+    values = np.asarray(prediction, dtype=float)
+    if not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("High-power release needs a positive capacity")
+    if (isinstance(beta, bool) or not isinstance(beta, (int, float))
+            or not np.isfinite(beta) or beta < 0.):
+        raise ValueError("High-power release beta must be a finite nonnegative number")
+    if (isinstance(threshold_ratio, bool) or not isinstance(threshold_ratio, (int, float))
+            or not np.isfinite(threshold_ratio) or not 0. < float(threshold_ratio) < 1.):
+        raise ValueError("High-power release threshold ratio must be within (0, 1)")
+    threshold = float(threshold_ratio) * float(capacity_kw)
+    adjusted = values.copy()
+    active = np.isfinite(values) & (values > threshold)
+    adjusted[active] = np.clip(
+        values[active] + float(beta) * (values[active] - threshold), 0., float(capacity_kw),
+    )
+    return adjusted
+
+
+def fit_high_power_release(
+    actual: np.ndarray, prediction: np.ndarray, capacity_kw: float, *,
+    threshold_ratio: float = HIGH_POWER_RELEASE_THRESHOLD_RATIO,
+    beta_grid=HIGH_POWER_RELEASE_BETA_GRID,
+) -> tuple[float, dict]:
+    """Choose one scalar beta on complete training OOF days by GX mean accuracy."""
+    if not np.isfinite(capacity_kw) or capacity_kw <= 0:
+        raise ValueError("High-power release needs a positive training capacity")
+    actual = np.asarray(actual, dtype=float).reshape(-1, STEPS_PER_DAY)
+    prediction = np.asarray(prediction, dtype=float).reshape(-1, STEPS_PER_DAY)
+    if actual.shape != prediction.shape:
+        raise ValueError("OOF labels and predictions must share the daily grid")
+    complete = np.isfinite(actual).all(axis=1) & np.isfinite(prediction).all(axis=1)
+    complete_days = int(complete.sum())
+    if not complete_days:
+        raise ValueError("No complete training OOF days for high-power release calibration")
+    labels = actual[complete]
+    values = prediction[complete]
+    denominator = np.maximum(labels, CAPACITY_FLOOR_FRACTION * capacity_kw)
+    grid = sorted({float(beta) for beta in beta_grid})
+    if not grid or any(beta < 0. for beta in grid):
+        raise ValueError("High-power release beta grid must be nonnegative")
+    scores = []
+    for beta in grid:
+        adjusted = high_power_release_adjust(values, capacity_kw, beta, threshold_ratio)
+        mse = np.mean(((adjusted - labels) / denominator) ** 2, axis=1)
+        scores.append(float(np.mean(1. - np.sqrt(mse))))
+    best_index = int(np.argmax(scores))
+    best_beta = float(grid[best_index])
+    return best_beta, {
+        "beta": best_beta,
+        "threshold_ratio": float(threshold_ratio),
+        "beta_bounds": [float(min(grid)), float(max(grid))],
+        "complete_oof_days": complete_days,
+        "oof_mean_daily_accuracy": scores[best_index],
+        "oof_mean_daily_accuracy_beta0": scores[grid.index(0.0)] if 0.0 in grid else None,
+        "objective": "gx_day_ahead_proxy_accuracy",
+    }
+
+
 def fleet_shared_denominator_weights(
     power: np.ndarray, fleet_power: np.ndarray, capacity_kw: float, fleet_capacity_kw: float,
     exponent: float = 2, floor: float = CAPACITY_FLOOR_FRACTION,
