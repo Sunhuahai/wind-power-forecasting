@@ -39,3 +39,25 @@ def test_atlas_batches_check_cutoff_and_do_not_mutate_native_db(tmp_path):
         call("replay", task="../model", lead=1)
     assert len(call("list")) == 2
     assert not (tmp_path / "workspace.sqlite3").exists()
+
+
+def test_desktop_launch_uses_only_bundled_fixed_path(tmp_path, monkeypatch):
+    directory = tmp_path / "atlas"
+    bundle = directory / "desktop"
+    bundle.mkdir(parents=True)
+    name = "wind-atlas.exe" if __import__("os").name == "nt" else "wind-atlas"
+    exe = bundle / name
+    exe.write_bytes(b"stub")
+    (bundle / "models.json").write_text("{}")
+    calls = []
+    monkeypatch.setattr(ext.subprocess, "Popen", lambda args, **kwargs: calls.append((args, kwargs)))
+    assert ext.dispatch(directory, tmp_path / "db", {"action": "launch"}) == {"launched": True}
+    assert calls and calls[0][0] == [str(exe)]
+    assert calls[0][1]["cwd"] == str(bundle)
+    assert not (tmp_path / "db" / "wind-atlas.sqlite3").exists()
+
+
+def test_desktop_launch_reports_missing_bundle(tmp_path):
+    with pytest.raises(ValueError, match="WindAtlas"):
+        ext.dispatch(tmp_path / "atlas", tmp_path, {"action": "launch"})
+    assert not (tmp_path / "wind-atlas.sqlite3").exists()

@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import subprocess
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -30,6 +32,34 @@ def calculate(request, model, references):
     return result
 
 
+def desktop_executable(directory: Path) -> Path:
+    """Locate an explicitly bundled Wind Atlas desktop binary, never a user path."""
+    name = "wind-atlas.exe" if os.name == "nt" else "wind-atlas"
+    for base in (directory / "desktop", directory.parent / "WindAtlas"):
+        exe = base / name
+        if exe.is_file() and (base / "models.json").is_file():
+            if exe.resolve().is_relative_to(base.resolve()):
+                return exe
+    raise ValueError("未找到 Wind Atlas 桌面端；请将桌面包解压到 WindDesk 目录的 WindAtlas 文件夹")
+
+
+def launch_desktop(directory: Path):
+    """Start only the checked companion binary; never accept a path from the browser."""
+    exe = desktop_executable(directory)
+    options = dict(cwd=str(exe.parent), stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    if os.name == "nt":
+        options["creationflags"] = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                    | getattr(subprocess, "DETACHED_PROCESS", 0))
+    else:
+        options["start_new_session"] = True
+    try:
+        subprocess.Popen([str(exe)], **options)
+    except OSError as exc:
+        raise ValueError("无法启动 Wind Atlas 桌面端") from exc
+    return {"launched": True}
+
+
 def dispatch(directory: Path, workspace: Path, params: dict):
     """Return only calculated series. Never serve model weights or raw weather inputs."""
     if not isinstance(params, dict):
@@ -44,6 +74,8 @@ def dispatch(directory: Path, workspace: Path, params: dict):
         if str(lead) not in data:
             raise ValueError("提前量超出范围")
         return data[str(lead)]
+    if action == "launch":
+        return launch_desktop(directory)
     with closing(sqlite3.connect(workspace / "wind-atlas.sqlite3")) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS predictions(
             id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE, target TEXT, created TEXT, body TEXT)""")

@@ -53,7 +53,7 @@ def replace(path, before, after):
     path.write_text(text.replace(before, after), encoding="utf-8")
 
 
-def build(source, dest):
+def build(source, dest, desktop_dir=None):
     if dest.resolve().is_relative_to(source.resolve()):
         raise ValueError("Output must be separate from original")
     shutil.copytree(source, dest, ignore=shutil.ignore_patterns("__pycache__", "WindDesk*", "*.log", "*.sqlite3*"))
@@ -76,6 +76,13 @@ def build(source, dest):
     save("reference.json", dashboard_insights.reference_days(model, cfg))
     for task in dashboard.RUNS:
         save(task+".json", dashboard.replay(Path("runs"), task))
+
+    if desktop_dir is not None:
+        desktop_dir = Path(desktop_dir)
+        if not all((desktop_dir / name).is_file() for name in ("wind-atlas.exe", "models.json")):
+            raise ValueError("Desktop bundle must contain wind-atlas.exe and models.json")
+        shutil.copytree(desktop_dir, root / "desktop",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.log"))
 
     for name in ("atlas.js", "atlas.css"):
         shutil.copyfile(Path("deploy/winddesk") / name, dest / "web" / name)
@@ -115,10 +122,12 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--windows-zip", type=Path, help="When supplied, source is the source ZIP")
+    parser.add_argument("--desktop-dir", type=Path,
+                        help="Optional Windows Wind Atlas bundle (wind-atlas.exe + models.json)")
     args = parser.parse_args()
     if args.windows_zip:
         with tempfile.TemporaryDirectory() as tmp:
             restore(args.source, args.windows_zip, Path(tmp))
-            build(Path(tmp), args.destination)
+            build(Path(tmp), args.destination, args.desktop_dir)
     else:
-        build(args.source, args.destination)
+        build(args.source, args.destination, args.desktop_dir)

@@ -1,0 +1,163 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>风迹 · 功率预测</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#030609;color:#eef5fa;font:14px "SFMono-Regular",Consolas,"Liberation Mono","Microsoft YaHei",monospace;font-variant-numeric:tabular-nums;--edge:1px solid #202832;--ice:#54c6ff;--sub:#93a2b7}
+header,nav,.line,.pick,.key{display:flex;align-items:center;gap:16px}header{height:54px;border-bottom:var(--edge);padding:0 22px;gap:32px}header strong{white-space:nowrap;font-size:16px}strong i{color:var(--ice);font-style:normal}header nav{height:100%}button,input,textarea,select{font:inherit;color:inherit;background:#0a1118;border:1px solid #283543;border-radius:2px;padding:8px 13px}button,select{cursor:pointer}button:hover{border-color:var(--ice);color:white}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--ice);outline-offset:2px}nav button{padding:0 8px;height:100%;border:0;background:none;color:var(--sub);white-space:nowrap}nav .on{color:white;box-shadow:inset 0 -2px white}time,.right{margin-left:auto}time{letter-spacing:1px;color:#c8d5e0}
+small,.k{color:var(--sub);font-size:12px}small{letter-spacing:1.2px}main{display:grid;grid-template-columns:minmax(0,1fr) minmax(296px,24%);min-height:calc(100vh - 88px)}aside{border-left:var(--edge);background:#060a0f}article{padding:21px 24px;border-bottom:var(--edge)}h1,h2,p{margin:0}h1{font-size:20px;letter-spacing:1px}h2{font-size:14px;font-weight:500}p{color:var(--sub);line-height:1.8;font-size:13px;margin-top:10px}#stats{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:var(--edge)}#stats>div{padding:22px;border-right:var(--edge)}#stats>div:last-child{border:none}b{font-size:28px;font-weight:500;display:inline-block;margin:9px 6px 0 0}#chart{display:block;width:100%;height:clamp(262px,37vh,510px);margin:18px 0 6px;touch-action:pan-y}#days{display:grid;grid-template-columns:repeat(7,1fr);margin-top:18px}#days button{display:flex;flex-direction:column;gap:10px;align-items:start;background:none;border:0;border-left:var(--edge);padding:10px}#days .on{background:#0b1925;box-shadow:inset 0 -2px var(--ice);color:var(--ice)}#days svg{width:100%;height:42px}
+.key{gap:8px;font-size:12px;color:var(--sub)}.key:before{content:"";width:22px;border-top:2px solid var(--ice)}.key.alt:before{border-top:2px dashed #97a8bc}#readout{min-height:24px;font-size:13px;line-height:1.7;color:#bfd4e4}#status,#mode{color:var(--ice)}.warn{color:#f1ad50!important}#auto{color:var(--ice)}.point{display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:8px}aside .line{justify-content:space-between;margin-top:16px;gap:7px}aside button{font-size:13px}#bars i{display:block;height:5px;background:repeating-linear-gradient(to right,#dae9f5 0 5px,transparent 5px 8px);margin:8px 0 17px}footer{padding:9px 22px;color:var(--sub);font-size:12px;display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}footer button{margin-left:auto;padding:4px 10px;font-size:12px;white-space:nowrap}.pill{white-space:nowrap}a{color:var(--sub)}#csv{width:100%;padding:6px;margin:14px 0}textarea{width:100%;height:170px;resize:vertical;font-size:12px}#notice,#error{max-width:100%;overflow-wrap:anywhere;min-height:0}#hint{padding:45px 22px;color:var(--sub);line-height:2}button:disabled{opacity:.6;cursor:wait}[hidden]{display:none!important}.fine{font-size:12px;line-height:1.75;color:#7e8fa4;margin-top:8px}.pill{display:inline-block;border:1px solid #283543;border-radius:2px;padding:2px 7px;font-size:11px;color:var(--sub);margin-left:6px;white-space:nowrap}
+@media(max-width:1020px){main{grid-template-columns:1fr}aside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:0}aside article{border-right:var(--edge)}.line{flex-wrap:wrap}#stats>div{padding:12px}b{font-size:22px}header{gap:14px}time{font-size:12px}}
+@media(max-width:670px){aside{display:block}header{padding:0 10px}nav{gap:2px}nav button{padding:0 6px}time,header small{display:none}article{padding:16px}#stats{grid-template-columns:repeat(2,1fr)}#days{grid-template-columns:repeat(4,1fr)}#days button{font-size:12px}.line{gap:10px}.key.right{margin:0}h1{font-size:17px}footer{padding:9px 12px}footer button{margin-left:0}}
+</style>
+<header><strong><i>≋</i> 风迹 <small>WIND ATLAS</small></strong><nav><button data-tab="ultra">超短期</button><button data-tab="day">日前</button><button data-tab="week" class="on">七日中期</button></nav><time id="clock"></time></header>
+<main><section>
+<article class="line"><h1 id="title">七日中期预测</h1><span id="mode"></span><select class="right" id="algorithm" aria-label="预测算法"></select><button id="export">导出 CSV</button></article>
+<div id="hint" role="status">正在读取本机气象快照…</div>
+<div id="detail" hidden>
+<div id="stats"></div>
+<article><div class="line"><h2 id="dayLabel"></h2><small>POWER / MW</small><span class="key right" id="key"></span><span class="key alt" id="alt"></span></div>
+<canvas id="chart" aria-label="预测功率曲线"></canvas><div id="readout"></div></article>
+<article id="weekly"><div class="line"><h2>未来七天</h2><small>DAILY ENERGY / MWh</small></div><div id="days"></div></article>
+</div></section>
+<aside>
+<article id="input" hidden><h2>实测输入　<small>SCADA / 10 MIN</small></h2>
+<p>导入北京时间、十机总功率两列 CSV，取最后 12 个连续十分钟点。文件仅在本机处理。</p>
+<input type="file" id="csv" accept=".csv"><textarea id="values" spellcheck="false" aria-label="十分钟功率">time,power_mw
+</textarea>
+<div class="line"><button id="run">计算未来 4 小时</button><button id="live">跟随实测</button></div>
+<p id="notice" class="warn" role="alert"></p><p>自动读取用户目录 WindAtlas 下的 scada.csv，每 10 秒检查。Windows 目录为 %LOCALAPPDATA%\WindAtlas。超过 30 分钟未更新将暂停滚动。</p></article>
+<article><h2>气象采集　<small>GFS GLOBAL</small></h2>
+<div class="line"><span id="status">连接中</span><button id="sync">立即更新</button></div>
+<div class="line"><span class="k">最近接收 · 北京时间</span><span id="arrival">—</span></div>
+<div class="line"><span class="k">自动下载 · 每 6 小时</span><button id="auto">—</button></div>
+<p id="error" class="warn" role="alert"></p><p>程序运行时检查更新，失败后 15 分钟重试；断网时保留旧快照并标记过期。滚动气象试算不参与固定 18Z 批次考核。</p></article>
+<article id="segments"><h2>分段平均功率　<small>MW</small></h2><div id="bars"></div></article>
+<article><h2>预测口径</h2><p id="scope"></p><p>仅供研究，未计入实时调度限电。数据源 <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> · NOAA GFS。GFS Global 为 8 天滚动研究试算，无 18Z 批次证明，受服务商非商用条款约束；不替代固定 18Z 站点采集流程。</p>
+<p class="fine">模型说明：超短期为最近 12 个十分钟总功率的轻量滞后树；日前/中期为逐提前日的风速梯度树与样条曲线。均为本地研究模型，不是历史回放中的 V7 / V33 融合模型，也不代表正式考核结果。</p></article>
+</aside></main>
+<footer>WIND ATLAS　 /　 本地计算　 ·　 CST / UTC+8　 ·　 研究试算<span class="pill">本地研究试算</span><button id="quit" title="退出本地程序并关闭服务">退出程序</button></footer>
+<script>
+const $=id=>document.getElementById(id)
+const pad=n=>String(n).padStart(2,'0'), sum=a=>a.reduce((s,x)=>s+x,0)
+let tab='week',index=3,model=0,state={},manual=null,series=null,hover=-1,last='',frame=0,loading=false,clockTimer=0,refreshTimer=0
+const ultra=()=>tab==='ultra'
+const names=()=>ultra()?['功率滞后树','持续性基线']:['风速梯度树','风速样条曲线']
+const active=()=>ultra()?manual||state.ultra:state.week?.days[tab==='day'?0:index]
+function clock(){const el=$('clock');if(!el){clearInterval(clockTimer);return}el.textContent=new Date(Date.now()+28800000).toISOString().slice(0,19).replace('T',' ')+' CST'}
+clock();clockTimer=setInterval(clock,1000)
+async function post(path,body=''){
+ let r
+ try{r=await fetch('/'+path,{method:'POST',body,headers:{'Content-Type':'text/plain'}})}catch{throw Error('本地服务断开，请重新启动程序。')}
+ let data
+ try{data=await r.json()}catch{throw Error('本地服务响应无效。')}
+ if(!r.ok)throw Error(data.error||'操作失败')
+ return data
+}
+async function refresh(){
+ if(loading)return
+ loading=true
+ try{
+  const r=await fetch('/state');if(!r.ok)throw Error()
+  const payload=await r.text()
+  const next=JSON.parse(payload)
+  const {now,...rest}=next,signature=JSON.stringify(rest)
+  state=next
+  if(signature!==last){last=signature;$('arrival').textContent=state.week?.received.slice(5,16)||'—'
+   $('auto').textContent=state.enabled?'已启用':'已暂停'
+   $('sync').disabled=state.busy
+   $('error').textContent=state.error
+   $('status').textContent=state.busy?'接收中…':!state.week?'暂无数据':state.expired?'旧快照 · 等待重试':'●  168 / 168 h'
+   $('status').className=state.expired&&!state.busy?'warn':''
+   show()}
+ }catch{last='';if($('error'))$('error').textContent='本地服务断开，请重新启动程序。'}
+ finally{loading=false}
+}
+function setup(){
+ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab))
+ $('algorithm').innerHTML=names().map((v,i)=>'<option value="'+i+'">'+v+'</option>').join('')
+ $('input').hidden=!ultra();$('weekly').hidden=tab!=='week'
+ $('title').textContent={ultra:'超短期滚动预测',day:'日前功率预测',week:'七日中期预测'}[tab]
+ $('scope').textContent=ultra()?'使用最近两小时实测，独立预测未来 24 个十分钟点。持续性基线取最后实测值。':'使用百米风速、风向及时刻，分别按预测提前日训练。每小时一个功率均值，电量按小时求和。'
+ model=0;show()
+}
+function emptyHint(){
+ const u=ultra()
+ if(u)return state.reason||'请导入十分钟实测数据'
+ if(state.error)return '气象下载失败：'+state.error+'。等待自动重试，或对已有快照查看历史日期。'
+ if(state.busy)return '正在获取完整八天气象批次…'
+ return '等待完整气象批次。可点「立即更新」重新获取。'
+}
+function show(){
+ const row=active(),u=ultra()
+ $('hint').hidden=!!row;$('detail').hidden=$('segments').hidden=$('export').disabled=!row
+ $('mode').textContent=u?(manual?'文件试算':'实测跟随'):(state.expired?'旧快照 · 查看日期':(state.busy?'更新中…':'滚动研究试算'))
+ $('mode').className=!u&&state.expired?'warn':''
+ if(!row){series=null;$('hint').textContent=emptyHint();return}
+ const a=row.tree,b=u?Array(24).fill(row.last):row.spline
+ series=model?[b,a]:[a,b]
+ const p=series[0],energy=sum(p)/(u?6:1)
+ $('dayLabel').textContent=u?row.issue.slice(0,16)+' 起报':row.date+'　D+'+(tab==='day'?1:index+1)
+ $('key').textContent=names()[model];$('alt').textContent=names()[1-model]
+ $('stats').innerHTML=[['预测电量',energy,'MWh'],['平均功率',sum(p)/24,'MW'],['峰值功率',Math.max(...p),'MW'],['模型平均分歧',sum(a.map((v,i)=>Math.abs(v-b[i])))/24,'MW']].map(([k,v,t])=>'<div><div class="k">'+k+'</div><b>'+v.toFixed(2)+'</b><small>'+t+'</small></div>').join('')
+ $('bars').innerHTML=Array.from({length:4},(_,i)=>{
+  const avg=sum(p.slice(i*6,i*6+6))/6
+  return '<div class="line"><span class="k">'+(u?'第 '+(i+1)+' 小时':pad(i*6)+' – '+pad(i*6+6))+'</span>'+avg.toFixed(2)+'</div><i style="width:'+100*avg/52.16+'%"></i>'
+ }).join('')
+ if(tab==='week')$('days').innerHTML=state.week.days.map((d,i)=>{
+  const values=model?d.spline:d.tree
+  return '<button data-i="'+i+'" class="'+(i===index?'on':'')+'" aria-label="D+'+(i+1)+' '+d.date+'">D+'+(i+1)+'<small>'+d.date.slice(5)+'</small><svg viewBox="0 0 92 40" preserveAspectRatio="none"><polyline points="'+values.map((v,j)=>j*4+','+(39-v*.73)).join(' ')+'" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>'+sum(values).toFixed(1)+'</button>'
+ }).join('')
+ hover=-1;redraw()
+}
+function label(i){return ultra()?active().times[i].slice(-5):pad(i)+':00'}
+function redraw(){cancelAnimationFrame(frame);frame=requestAnimationFrame(draw)}
+function draw(){
+ if(!series)return
+ const c=$('chart');if(!c)return
+ const g=c.getContext('2d'),r=devicePixelRatio,w=c.clientWidth,h=c.clientHeight
+ if(!w)return
+ if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}
+ g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h)
+ const step=Math.max(1,Math.ceil(Math.max(...series.flat())/5)),x=i=>35+(w-63)*i/23,y=v=>h-30-(h-72)*v/(5*step)
+ g.font='12px monospace';g.textAlign='right'
+ for(let i=0;i<=5;i++){const t=y(i*step);g.fillStyle='#8998aa';g.fillText(i*step,26,t+4);g.fillStyle='#ffffff10';g.fillRect(35,t,w-62,1)}
+ g.textAlign='center';g.fillStyle='#8998aa'
+ for(let i=0;i<24;i+=w<540?6:3)g.fillText(label(i),x(i),h-6)
+ for(const j of [1,0]){
+  g.beginPath();series[j].forEach((v,i)=>g.lineTo(x(i),y(v)))
+  g.setLineDash(j?[5,5]:[]);g.lineWidth=j?1.5:2;g.strokeStyle=j?'#97a8bc':'#54c6ff';g.stroke()
+  if(!j){g.lineTo(x(23),y(0));g.lineTo(x(0),y(0));const f=g.createLinearGradient(0,0,0,h);f.addColorStop(0,'#38bdf831');f.addColorStop(1,'#38bdf800');g.fillStyle=f;g.fill()}
+ }
+ const peak=series[0].indexOf(Math.max(...series[0]))
+ const i=hover<0?peak:hover,xx=x(i),yy=y(series[0][i])
+ g.fillStyle='#54c6ff';g.fillRect(xx-2,yy-2,4,4);g.fillRect(xx,yy-18,1,16)
+ g.fillStyle='white';g.fillText(label(i)+' · '+series[0][i].toFixed(2)+' MW',Math.max(67,Math.min(w-67,xx)),yy-24)
+ $('readout').textContent=label(i)+'　'+series.map((line,j)=>names()[j?1-model:model]+' '+line[i].toFixed(2)+' MW').join('　/　')+(ultra()?'':'　/　风速 '+active().speed[i].toFixed(2)+' m/s')
+}
+$('chart').onpointermove=e=>{hover=Math.max(0,Math.min(23,Math.round((e.offsetX-35)*23/($('chart').clientWidth-63))));redraw()}
+$('chart').onpointerleave=()=>{hover=-1;redraw()}
+new ResizeObserver(redraw).observe($('chart'))
+document.querySelector('nav').onclick=e=>{if(e.target.dataset.tab){tab=e.target.dataset.tab;setup()}}
+$('days').onclick=e=>{const b=e.target.closest('button');if(b){index=Number(b.dataset.i);show()}}
+$('algorithm').onchange=e=>{model=+e.target.value;show()}
+for(const [id,op] of [['auto','toggle'],['sync','sync']])$(id).onclick=async()=>{try{await post(op);await refresh()}catch(e){$('error').textContent=e.message}}
+$('run').onclick=async()=>{try{manual=await post('ultra',$('values').value);$('notice').textContent='';show()}catch(e){manual=null;$('notice').textContent=e.message;show()}}
+$('csv').onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>1048576){$('notice').textContent='文件不得超过 1 MB';return}$('values').value=await f.text();$('run').click()}
+$('live').onclick=()=>{manual=null;$('notice').textContent='';show()}
+$('export').onclick=()=>{
+ const lines=[]
+ if(ultra()){
+  const row=active();if(!row)return
+  lines.push(['北京时间','功率滞后树','持续性基线'])
+  row.tree.forEach((v,i)=>lines.push([row.times[i],v,row.last]))
+ }else{
+  const rows=tab==='week'?state.week.days:[active()]
+  lines.push(['北京时间','风速梯度树','风速样条曲线','百米风速(m/s)'])
+  for(const d of rows)d.tree.forEach((v,i)=>lines.push([d.date+' '+pad(i)+':00',v,d.spline[i],d.speed[i]]))
+ }
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+lines.map(r=>r.join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));a.download='WindAtlas-'+tab+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+}
+$('quit').onclick=async()=>{try{await post('quit');clearInterval(clockTimer);clearInterval(refreshTimer);if(series)cancelAnimationFrame(frame);series=null;document.body.innerHTML='<p style="padding:24px;color:#93a2b7">Wind Atlas 已退出，可关闭此页面。</p>'}catch(e){$('error').textContent=e.message}}
+setup();refresh();refreshTimer=setInterval(()=>{if(!document.hidden)refresh()},5000)
+</script></html>

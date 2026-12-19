@@ -127,7 +127,8 @@
     if(location.protocol==='file:'){pane.textContent='请启动 WindDesk 本地服务。';return}
     pane.innerHTML=`
       <div class="atRow"><strong>风迹算法 <small>／ 十机总功率</small></strong>
-      <select id="atMode" aria-label="工作模式"><option value="run">日前预测</option><option value="replay">三任务验证回放</option></select></div>
+      <select id="atMode" aria-label="工作模式"><option value="run">日前预测</option><option value="replay">三任务验证回放</option></select>
+      <button id="atDesktop" title="打开随附的跨平台 Wind Atlas 本地客户端">启动 Wind Atlas 桌面端</button></div>
       <div class="panel">
       <div id="atRun"><div class="atRow"><label>主算法 <select id="atModel"><option value="LightGBM">风速梯度树</option><option value="Spline">风速样条曲线</option></select></label>
       <button class="active" id="atImport">导入气象并预测</button><input type="file" id="atFile" accept=".json" hidden>
@@ -144,6 +145,10 @@
       if(replaying)task()
       else if(el('History').value)el('History').onchange()
       else el('Demo').click()
+    }
+    el('Desktop').onclick=async()=>{
+      try{await call({action:'launch'});el('Error').textContent='已启动 Wind Atlas 桌面端，浏览器将打开独立本地页面。'}
+      catch(e){el('Error').textContent=e.message}
     }
     el('Task').onchange=task
     el('Lead').onchange=replay
