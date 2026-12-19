@@ -16,6 +16,7 @@ from windpower.fleet.ifs_ens_archive import load_ifs_context
 from windpower.fleet.ifs_oper_archive import load_oper_context
 from windpower.fleet.turbine_ratings import rated_power_kw
 from windpower.fleet.wind_inference import curves
+from windpower.fleet.forecast_advice import recommend
 
 STATE = Path("runs/fleet-dashboard")
 
@@ -34,19 +35,6 @@ def reference_days(model, config):
                             speed=np.linalg.norm(uv, axis=1).tolist(),
                             errors=[float(np.abs(predictions[k]-truth).mean()) for k in ("LightGBM", "Spline")]))
     return records
-
-
-def recommend(records, target, speed):
-    """Use the nearest 30 complete wind profiles, excluding the issue day and later."""
-    prior = [r for r in records if r["day"] < (target-timedelta(days=1)).isoformat()]
-    if len(prior) < 30 or len(speed) != 24 or not np.isfinite(speed).all():
-        return None
-    distances = np.abs(np.array([r["speed"] for r in prior])-speed).mean(axis=1)
-    nearest = np.argsort(distances, kind="stable")[:30]
-    errors = np.array([prior[i]["errors"] for i in nearest])
-    return dict(days=len(nearest), available=len(prior), distance=round(float(distances[nearest].mean()), 2),
-                mae=errors.mean(axis=0).round(3).tolist(),
-                wins=[int((errors[:, i] < errors[:, 1-i]).sum()) for i in range(2)])
 
 
 def recommendation_check(records):

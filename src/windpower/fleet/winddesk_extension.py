@@ -1,0 +1,73 @@
+"""WindDesk local research endpoint. Keep hourly fleet outputs out of native scores."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from contextlib import closing
+from datetime import date, datetime
+from pathlib import Path
+
+from .forecast_advice import recommend
+from .wind_inference import BJ, predict
+
+
+def _json(value):
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def calculate(request, model, references):
+    """Use the same checked 18Z path as the collector, with no invented plant split."""
+    if not isinstance(request, dict) or not isinstance(request.get("hours"), list):
+        raise ValueError("请选择采集程序生成的 request.json")
+    result = predict(dict(request, algorithm="all", minutes=60), model)
+    result["target_day"] = date.fromisoformat(request["target_day"]).isoformat()
+    result["issued_at"] = datetime.fromisoformat(request["issued_at"]).astimezone(BJ).isoformat()
+    result["received_at"] = datetime.fromisoformat(request["received_at"]).astimezone(BJ).isoformat()
+    speed = [math.hypot(row["u100"], row["v100"]) for row in request["hours"]]
+    result["advice"] = recommend(references, date.fromisoformat(result["target_day"]), speed)
+    return result
+
+
+def dispatch(directory: Path, workspace: Path, params: dict):
+    """Return only calculated series. Never serve model weights or raw weather inputs."""
+    if not isinstance(params, dict):
+        raise ValueError("请求格式错误")
+    action = params.get("action")
+    if action == "replay":
+        task = params["task"]
+        lead = params["lead"]
+        if task not in ("day", "medium", "ultra") or type(lead) is not int:
+            raise ValueError("任务或提前量错误")
+        data = json.loads((directory / f"{task}.json").read_bytes())
+        if str(lead) not in data:
+            raise ValueError("提前量超出范围")
+        return data[str(lead)]
+    with closing(sqlite3.connect(workspace / "wind-atlas.sqlite3")) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS predictions(
+            id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE, target TEXT, created TEXT, body TEXT)""")
+        if action == "list":
+            return [dict(id=i, target=t, created=c) for i, t, c in db.execute(
+                "SELECT id,target,created FROM predictions ORDER BY id DESC")]
+        if action == "read":
+            row = db.execute("SELECT body FROM predictions WHERE id=?", (params["id"],)).fetchone()
+            if not row:
+                raise ValueError("未找到该批次")
+            return json.loads(row[0])
+        if action not in ("demo", "run"):
+            raise ValueError("未知操作")
+        request = (json.loads((directory / "request.json").read_bytes())
+                   if action == "demo" else params["request"])
+        bundle = (directory / "model.json").read_bytes()
+        refs = (directory / "reference.json").read_bytes()
+        out = calculate(request, json.loads(bundle), json.loads(refs))
+        out["example"] = action == "demo"
+        out["model_id"] = hashlib.sha256(bundle).hexdigest()
+        out["input_id"] = hashlib.sha256(_json(request).encode()).hexdigest()
+        key = hashlib.sha256(_json(out).encode()).hexdigest()
+        db.execute("""INSERT INTO predictions(fingerprint,target,created,body)
+                      VALUES(?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING""",
+                   (key, out["target_day"], datetime.now(BJ).isoformat(timespec="seconds"), _json(out)))
+        return dict(id=db.execute("SELECT id FROM predictions WHERE fingerprint=?", (key,)).fetchone()[0],
+                    output=out)
