@@ -191,6 +191,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "src/windpower/fleet/champion_runtime.py",
         "src/windpower/fleet/champion_portable.py",
         "src/windpower/fleet/winddesk_extension.py",
+        "src/windpower/fleet/joint_rolling_network.py",
         "src/windpower/fleet/desktop/src/main.rs",
         "src/windpower/fleet/desktop/index.html",
         "scripts/verify_champions.py",
