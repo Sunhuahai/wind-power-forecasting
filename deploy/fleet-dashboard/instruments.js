@@ -1,37 +1,39 @@
 const micro=text=>'<small class="micro">'+text+'</small>'
+function arcGauge(value,limit,unit){
+  const pct=Math.round(100*value/limit)
+  const label='占图表量程 '+limit+' '+unit+' 的 '+pct+'%'
+  const arc='M 13 63 A 34 34 0 1 1 67 63'
+  return '<svg viewBox="0 0 80 80" role="img" aria-label="'+label+'"><title>'+label+'</title>'+
+    '<circle cx="40" cy="42" r="28" stroke="#384251" fill="none" stroke-dasharray="1 5"/>'+
+    '<g fill="none" stroke-width="3"><path d="'+arc+'" stroke="#16181b"/>'+
+    '<path d="'+arc+'" stroke="currentColor" pathLength="100" stroke-dasharray="'+pct+' 100"/></g>'+
+    '<text x="40" y="46" font-size="11" text-anchor="middle">'+pct+'%</text></svg>'
+}
 function confidencePanel(c){
   if(!c||c.probability==null)return '<p>校准样本不足</p>'
-  const pct=(c.probability*100).toFixed(1)+'%'
-  const ticks=Array.from({length:41},(_,i)=>
-    '<path transform="rotate('+(i*6-120)+' 68 68)" d="M68 7v'+(i%5?3:7)+'"/>').join('')
-  const arc='M 24.7 93 A 50 50 0 1 1 111.3 93'
-  return '<div class="confidence"><div class="row"><svg viewBox="0 0 136 109" role="img" aria-label="历史达标率 '+pct+'">'+
-    '<g stroke="#64748B" stroke-width=".7">'+ticks+'</g><g fill="none" stroke-width="2"><path d="'+arc+'" stroke="#20262F"/>'+
-    '<path d="'+arc+'" stroke="#F59E0B" pathLength="100" stroke-dasharray="'+c.probability*100+' 100"/></g>'+
-    '<text x="68" y="74" text-anchor="middle" fill="#F59E0B" font-size="23">'+pct+'</text></svg>'+
-    '<div>历史达标率'+micro('HIT RATE')+'<span>达标 '+c.hits+' / '+c.days+' 天</span></div></div>'+
-    '<p>10 分钟研究代理 · 分组尚不稳定，仅供参考</p></div>'
+  const pct=(c.probability*100).toFixed(1)
+  return '<div class="confidence"><div class="row"><strong>'+pct+'<small>%</small></strong>'+
+    '<span>达标　'+c.hits+' / '+c.days+' 天</span></div><div class="ruler"><div style="width:'+pct+
+    '%"></div></div><p>10 分钟研究代理 · 分组尚不稳定，仅供参考</p></div>'
 }
 
-// Angle is local forecast hour, not wind direction. Bar length encodes speed.
+// The source supplies speed only. The pointer marks the peak hour on a 24 h clock.
 function windClock(values){
-  const top=Math.max(1,...values.filter(Number.isFinite))
-  const bars=values.map((v,h)=>{
-    const length=Number.isFinite(v)?v/top*31:0
-    return '<g transform="rotate('+h*15+' 100 100)"><path stroke="#303B49" d="M100 19v5"/>'+
-      '<path stroke="#38BDF8" stroke-width="3" d="M100 57v-'+length+'"><title>'+hour(h)+' · '+
-      (Number.isFinite(v)?v.toFixed(2)+' m/s':'缺测')+'</title></path></g>'
-  }).join('')
-  const avg=values.every(Number.isFinite)?mean(values).toFixed(2):'—'
-  return '<svg viewBox="0 0 200 200" role="img" aria-label="GFS 逐时风速，日均 '+avg+' 米每秒">'+
-    '<circle cx="100" cy="100" r="78" fill="none" stroke="#202835"/>'+bars+
-    '<g text-anchor="middle" fill="#78899C" font-size="11"><text x="100" y="13">00</text><text x="192" y="104">06</text>'+
-    '<text x="100" y="195">12</text><text x="8" y="104">18</text><text x="100" y="98" font-size="22" fill="white">'+avg+
-    '</text><text x="100" y="115">AVG m/s</text></g></svg>'
+  const peak=values.every(Number.isFinite)?Math.max(...values):-Infinity
+  const h=values.indexOf(peak)
+  const ticks=Array.from({length:96},(_,i)=>'<path transform="rotate('+i*3.75+' 100 100)" d="M100 19v'+(i%4?2:7)+'"/>').join('')
+  const pointer=h<0?'':'<g transform="rotate('+h*15+' 100 100)"><path fill="#38BDF8" opacity=".2" d="M100 100L93 31H107Z"/>'+
+    '<path d="M100 100V31" stroke="#38BDF8" stroke-width="2"/><path fill="#D4EFFF" d="M96 34L100 22L104 34Z"/></g>'
+  return '<svg viewBox="0 0 200 200" role="img" aria-label="风速峰值时刻 '+(h<0?'缺测':hour(h))+'">'+
+    '<g fill="none" stroke="#25303b"><circle cx="100" cy="100" r="83"/><circle cx="100" cy="100" r="30"/>'+
+    '<path d="M100 12V188M12 100H188" stroke-dasharray="2 4"/>'+ticks+'</g>'+pointer+
+    '<circle cx="100" cy="100" r="4" stroke="white" stroke-width="1.6" fill="black"/>'+
+    '<g text-anchor="middle" fill="#78899C" font-size="10"><text x="100" y="13">00</text><text x="192" y="104">06</text>'+
+    '<text x="100" y="195">12</text><text x="8" y="104">18</text></g></svg>'
 }
 
 // Fixed wind thresholds keep the same speed comparable across forecast dates.
-const ramp=['#061223','#134369','#419ACB','#FFFFFF']
+const ramp=['#03070D','#0B2D4C','#185580','#C3EEFF']
 function cellColor(t){
   const i=Math.min(2,Math.floor(t)),f=t-i
   return 'color-mix(in srgb, '+ramp[i]+' '+(100-f*100)+'%, '+ramp[i+1]+')'
@@ -98,13 +100,17 @@ function instruments(){
     return
   }
   const winds=sources.map((s,i)=>({label:names[i],values:Array.from({length:24},(_,h)=>value({...s,step:[3,6,6,1,3,3,6][i]},h))}))
-  $('windDial').innerHTML=windClock(winds[3].values)
+  const speeds=winds[3].values,peakSpeed=speeds.every(Number.isFinite)?Math.max(...speeds):-Infinity
+  $('scope').innerHTML='风速峰值 // 100M'+micro('GFS 18Z / PEAK HOUR')+
+    '<span class="reading">'+(Number.isFinite(peakSpeed)?peakSpeed.toFixed(1)+' <small>m/s</small><em>'+hour(speeds.indexOf(peakSpeed))+' CST</em>':'—')+'</span>'
+  $('windDial').innerHTML=windClock(speeds)
   heatmap(winds,'七源风速对照','m/s','100 米风速 · 中间时次线性插值，缺测留空 · 触摸查看数值')
   if(power){
-    left.innerHTML='<div class="row"><h2>气象采集'+micro('NWP INGEST')+'</h2><span class="status '+(complete<7?'critical':'')+'">'+complete+' / 7</span></div><p>'+n+' / '+total+' 时次 · 检查 '+local(data.checked)+'</p>'
+    left.innerHTML='<div class="row"><h2>气象采集'+micro('NWP INGEST')+'</h2><span class="status '+(complete<7?'critical':'')+'">'+complete+' / 7 '+(complete===7?'NOMINAL':'PENDING')+'</span></div><p>'+n+' / '+total+' 时次 · 检查 '+local(data.checked)+'</p>'
     sources.forEach((s,i)=>{
       left.innerHTML+='<div class="mrow"><span class="feed '+(s.points.length<s.expected?'critical':'')+'">'+names[i]+'</span><small>'+ (s.received?s.received.slice(11,16):'待接收')+'</small><span class="status '+(s.points.length<s.expected?'critical':'')+'">'+s.points.length+'/'+s.expected+'</span></div>'
     })
+    left.innerHTML+='<div class="pipeline">DATA PIPELINE <span class="'+(n===total?'':'warn')+'">'+(n===total?'SYNCED':'PENDING')+' · '+(total-n)+' MISSING</span></div>'
   }else{
     left.innerHTML='<h2>峰值风速</h2><p>目标日逐时峰值 · m/s</p>'
     for(const row of winds){
@@ -118,8 +124,8 @@ function instruments(){
     const vs=f.curves[primary],gap=f.curves.LightGBM.map((v,i)=>Math.abs(v-f.curves.Spline[i]))
     const maxGap=Math.max(...gap)
     const sections=[0,6,12,18].map(h=>mean(vs.slice(h,h+6)))
-    right.innerHTML='<h2>分时段平均功率'+micro('BLOCK PROFILE')+'</h2><p>'+liveNames[primary]+' · MW</p>'
-    sections.forEach((v,i)=>{right.innerHTML+=bar(pad(i*6)+' – '+pad(i*6+6)+' 时',v.toFixed(2),v/Math.max(1,...sections))})
+    right.innerHTML='<h2>分时段平均功率'+micro('BLOCK PROFILE (MW)')+'</h2><p>'+(primary==='Spline'?'SPLINE':'GBDT')+'</p>'
+    sections.forEach((v,i)=>{right.innerHTML+=bar(pad(i*6)+' – '+pad(i*6+6)+' CST',v.toFixed(2)+' <small>MW</small>',v/Math.max(1,...vs))})
     right.innerHTML+='<div class="detail"><h2>双模型分歧'+micro('DIVERGENCE')+'</h2>'+pair('平均',f.disagreement.toFixed(2)+' MW')+
       pair('最大','<small>@ '+hour(gap.indexOf(maxGap))+'</small> <span class="warn">'+maxGap.toFixed(2)+' MW</span>')+'</div>'
   }else{

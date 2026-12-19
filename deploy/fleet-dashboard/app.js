@@ -13,8 +13,10 @@ function updateTime(){
 }
 updateTime()
 setInterval(updateTime,1000)
-function stat(label,value,suffix='',caption=''){
-  return '<div class="stat"><span>'+label+'</span>'+(caption?micro(caption):'')+'<b>'+value+'</b><small>'+suffix+'</small></div>'
+function stat(label,value,suffix='',caption='',limit=0){
+  const gauge=limit?arcGauge(value,limit,suffix):''
+  return '<div class="stat">'+gauge+'<div><span>'+label+'</span>'+(caption?micro(caption):'')+
+    '<b>'+value+'</b><small>'+suffix+'</small></div></div>'
 }
 const cache = {}
 const tasks = {
@@ -34,7 +36,7 @@ function renderForecast(){
   $('badge').textContent=!current?'GFS 18Z · 已过期':f?'GFS 18Z':'GFS 18Z · 待补齐'
   $('badge').className='badge'+(!current?' warn':!f?' critical':'')
   $('desc').textContent='目标日 '+target
-  $('heading').textContent='逐小时功率 · MW'
+  $('heading').textContent='逐小时功率曲线'
   $('sub').textContent='北京时间 00:00 – 23:00 · 选择主模型查看全天统计'
   $('side').textContent='出力概览'
   $('sideNote').textContent='气象输入不足，暂不生成预测'
@@ -46,17 +48,19 @@ function renderForecast(){
   if(!f)return
   for(const button of $('models').children)button.setAttribute('aria-pressed',button.dataset.model===primary)
   const values=f.curves[primary],peak=Math.max(...values),low=Math.min(...values)
-  $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh','ENERGY')+
-    stat('平均功率',mean(values).toFixed(1),'MW','AVG POWER')+stat('最高功率',peak.toFixed(1),'MW','PEAK POWER')
-  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:colors[i],dash:i===1,points:points(f.curves[k])}))
+  // Use the full-day chart scale as the reference, never a plant capacity.
+  const limit=5*Math.ceil(Math.max(1,...Object.keys(liveNames).flatMap((key,i)=>selected.has(i)?f.curves[key]:[]))/5)
+  $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh','ENERGY',limit*24)+
+    stat('平均功率',mean(values).toFixed(1),'MW','AVG POWER',limit)+stat('最高功率',peak.toFixed(1),'MW','PEAK POWER',limit)
+  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:i?'#8298B0':'#D4EFFF',dash:i===1,points:points(f.curves[k])}))
   $('side').textContent='模型可信度'
-  $('sideNote').textContent=liveNames[primary]+' · '+local(f.generated)+' 生成'
+  $('sideNote').textContent=liveNames[primary]+' · GEN '+local(f.generated)
   const items=[['峰值时段',hour(values.indexOf(peak)),peak],['低谷时段',hour(values.indexOf(low)),low]]
 
   const c=f.confidence?.[primary]
   $('list').innerHTML=confidencePanel(c)+items.map(([label,time,v])=>
     pair(label+'　'+time,v.toFixed(2)+' MW')).join('')+
-    '<p class="note">拟合样本 '+f.samples.toLocaleString()+' 小时 · 截至 '+f.trainEnd+'</p>'
+    '<p class="note">TRAIN SAMPLES: '+f.samples.toLocaleString()+' H · CUTOFF '+f.trainEnd+'</p>'
   $('note').textContent='气象驱动研究试算 · 未考虑临时停机与限电 · 时间均为北京时间，Z 表示世界时'
 }
 function renderHistory(){
@@ -104,6 +108,7 @@ function render(){
   if(!data)return
   document.body.dataset.tab=power?'power':past?'past':'live'
   const {target,checked,sources}=data
+  $('mission').innerHTML=power?'TARGET <b>'+target+'</b>　·　MODE <span>METEO-DRIVEN</span>':''
   $('models').hidden=true
   $('choice').hidden=false
   $('controls').hidden=true
@@ -140,8 +145,10 @@ function render(){
   }
   instruments()
   $('title').innerHTML+=micro(power?'DAY-AHEAD TELEMETRY':past?'POWER REPLAY':'WIND FORECAST')
-  $('side').innerHTML+=micro(power&&data.forecast?'CONFIDENCE':past?'ERROR METRICS':power?'POWER':'NWP ARRIVALS')
-  $('heading').innerHTML+=micro(power?'HOURLY PROFILE':past?'MEASURED / FORECAST':'100M WIND')
+  $('side').innerHTML+=micro(power&&data.forecast?'CONFIDENCE TELEMETRY':past?'ERROR METRICS':power?'POWER':'NWP ARRIVALS')
+  if(power&&data.forecast?.confidence?.[primary]?.probability!=null)
+    $('side').innerHTML+='<span class="flag">历史达标率</span>'
+  $('heading').innerHTML+=micro(power?'HOURLY POWER PROFILE (MW)':past?'MEASURED / FORECAST':'100M WIND')
   $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(s.dash?'dashed ':'')+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
   Array.from($('legend').children).forEach((button,i)=>button.onclick=()=>{
     if(selected.has(i)&&series.filter((_,j)=>selected.has(j)).length===1)return
@@ -169,10 +176,10 @@ function draw(){
   const step=Math.ceil((peak-floor)/5)
   const low=Math.floor(floor/step)*step, high=Math.ceil(peak/step)*step
   x=h=>35+h*(width-55)/23
-  const inset=power?28:10
+  const inset=power&&high-peak<step*.5?26:10
   const focus=power?data?.forecast?.curves[primary]:null
   const trough=Math.min(...shown.flatMap(s=>s.points.map(p=>p[1])))
-  const bottom=focus&&trough<step?57:40
+  const bottom=focus&&trough<step?54:30
   y=v=>inset+(high-v)*(height-bottom-inset)/(high-low)
   let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="#38BDF8" stop-opacity=".15"/><stop offset="1" stop-color="#38BDF8" stop-opacity="0"/></linearGradient></defs>'
   for(let v=low;v<=high;v+=step){
@@ -195,10 +202,10 @@ function draw(){
   if(focus){
     const values=focus
     for(const [v,dir] of [[Math.max(...values),-1],[Math.min(...values),1]]){
-      const h=values.indexOf(v),px=x(h),py=y(v),sign=px>width/2?-1:1
+      const h=values.indexOf(v),px=x(h),py=y(v),sign=px>width-165?-1:1
       const end=px+sign*13,ty=y(dir<0?peak:trough)+dir*19
       html+='<path d="M'+px+' '+py+'L'+end+' '+ty+'h'+sign*7+'" stroke="#94A3B8" fill="none"/>'+
-        '<text class="extreme" x="'+(end+sign*11)+'" y="'+(ty+4)+'" text-anchor="'+(sign>0?'start':'end')+'">'+hour(h)+' · '+v.toFixed(2)+' MW</text>'
+        '<text class="extreme" x="'+(end+sign*11)+'" y="'+(ty+4)+'" text-anchor="'+(sign>0?'start':'end')+'">'+(width>480?(dir<0?'PEAK ':'MIN '):'')+hour(h)+' · '+v.toFixed(2)+' MW</text>'
     }
   }
   if(!shown.some(s=>s.points.length))html+='<text x="50%" y="50%" text-anchor="middle">暂无有效预报</text>'
@@ -207,11 +214,12 @@ function draw(){
 $('plot').onpointermove=$('plot').onpointerdown=e=>{
   if(!data)return
   const h=Math.min(23,Math.max(0,Math.round((e.clientX-$('chart').getBoundingClientRect().left-35)*23/(width-55))))
-  let tip=hour(h)+' · '+(past||power?'MW':'m/s'),markers='<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M'+x(h)+' 8V'+(height-32)+'"/>'
+  let tip=power?hour(h)+' CST　 '+micro('TELEMETRY'):hour(h)+' · '+(past?'MW':'m/s'),markers='<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M'+x(h)+' 8V'+(height-32)+'"/>'
   series.forEach((s,i)=>{
     if(!selected.has(i))return
     const v=value(s,h)
-    tip+='<div><i style="background:'+s.color+'"></i>'+s.label+'<b>'+(v===null?'—':v.toFixed(2))+'</b></div>'
+    if(power)tip+='<div>'+(i?'SPLINE':'GBDT')+'<b>'+v.toFixed(2)+' MW</b></div>'
+    else tip+='<div><i style="background:'+s.color+'"></i>'+s.label+'<b>'+(v===null?'—':v.toFixed(2))+'</b></div>'
     if(v!==null)markers+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="2.5" fill="'+s.color+'" />'
   })
   document.querySelectorAll('.heat .lit').forEach(cell=>cell.classList.remove('lit'))
@@ -219,7 +227,7 @@ $('plot').onpointermove=$('plot').onpointerdown=e=>{
   $('cursor').innerHTML=markers
   if(power&&data.forecast&&selected.size===2){
     const {LightGBM,Spline}=data.forecast.curves
-    tip+='<div class="delta">Δ DIV<b>'+Math.abs(LightGBM[h]-Spline[h]).toFixed(2)+'</b></div>'
+    tip+='<div class="delta">Δ DIV<b>'+Math.abs(LightGBM[h]-Spline[h]).toFixed(2)+' MW</b></div>'
   }
   $('tip').innerHTML=tip
   $('tip').hidden=false
