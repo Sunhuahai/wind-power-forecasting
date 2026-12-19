@@ -88,7 +88,7 @@ def source_files(root: Path) -> dict[str, bytes]:
         "tests/test_winddesk_desktop.py",
     ]
     files = {name: (root / name).read_bytes() for name in names}
-    files["README.md"] = b"""# Wind Atlas source package
+    files["README.md"] = """# Wind Atlas source package
 
 This is the Rust desktop client and its training/export helpers. Build inside a
 checkout of the wind-power-forecasting repository after copying these paths back:
