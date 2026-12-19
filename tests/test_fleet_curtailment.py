@@ -7,6 +7,19 @@ from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.fleet import ultra_joint
 from windpower.fleet.curtailment import WIND_CENTERS, curtailment_weights, fit_healthy_power_curve
 from windpower.fleet.experiment_config import parse_experiment_config
+from windpower.fleet.turbine_ratings import rating_metadata
+
+
+def test_registered_ratings_and_global_mode_for_missing_turbines():
+    units = json.loads(Path("configs/fleet_scada_validation.json").read_text())["turbines"]
+    full = rating_metadata(units)
+    assert full["imputed_turbines"] == []
+    assert full["fleet_sum_kw"] == 52160
+    assert full["per_turbine"] == {u: 5000 if u in ("F08", "F12") else 5270 for u in units}
+    subset = rating_metadata(["F08", "F12", "F99"])
+    assert subset["imputed_turbines"] == ["F99"]
+    assert subset["per_turbine"] == {"F08": 5000, "F12": 5000, "F99": 5270}
+    assert subset["fleet_sum_kw"] == 15270
 
 
 def test_healthy_curve_is_monotone_bounded_and_interpolates_sparse_bins():
@@ -66,3 +79,10 @@ def test_fit_receives_only_the_training_intersection_and_future_targets_keep_uni
     assert individual[0, 0, 0] < 1.
     np.testing.assert_allclose(fleet[0, 0], (5270. * individual[0, 0, 0] + 5000.) / 10270.)
     assert expanding["downweighted_training_labels"] == 1
+
+    data["data"]["turbines"] = ["F99", "F08"]
+    fallback = parse_experiment_config(json.dumps(data).encode())
+    _, imputed_fleet, _ = ultra_joint._training_health(
+        fallback, power, wind, slice(0, 5 * STEPS_PER_DAY), targets, labels,
+    )
+    np.testing.assert_array_equal(imputed_fleet, fleet)

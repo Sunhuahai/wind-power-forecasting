@@ -39,7 +39,7 @@ def core_files():
         return "\n\n".join(ast.get_source_segment(text, names[key]) for key in keys.split()) + "\n"
 
     for name in ("nwp_extended", "weather_delivery", "experiment_training", "experiment_products",
-                 "features", "curtailment", "temporal_weighting", "online_ensemble", "weather_regime",
+                 "features", "curtailment", "turbine_ratings", "temporal_weighting", "online_ensemble", "weather_regime",
                  "scada_memory", "site_wind", "ultra_joint", "rolling_tree", "joint_rolling_network",
                  "sequence_network", "tide_network", "transformer_network"):
         put("fleet/"+name, read("fleet/"+name))

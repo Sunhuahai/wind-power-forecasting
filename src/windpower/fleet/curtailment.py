@@ -1,15 +1,9 @@
-"""Training-only power-curve residual weights for the registered ten machines."""
+"""Training-only power-curve residual weights for the fleet."""
 from __future__ import annotations
 
 import numpy as np
 
 
-# Nominal kW from the turbine model designations in the training SCADA delivery.
-# These values are used only for the gating curve, not for the model or scoring capacity.
-TURBINE_NOMINAL_KW = {
-    "F01": 5270, "F02": 5270, "F05": 5270, "F06": 5270, "F08": 5000,
-    "F11": 5270, "F12": 5000, "F13": 5270, "F14": 5270, "F15": 5270,
-}
 WIND_EDGES = np.arange(0., 25.5, .5)
 WIND_CENTERS = WIND_EDGES[:-1] + .25
 

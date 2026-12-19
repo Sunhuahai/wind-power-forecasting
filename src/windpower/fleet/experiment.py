@@ -42,6 +42,7 @@ from windpower.fleet.rolling_weather import (
 )
 from windpower.fleet.runners import source_commit
 from windpower.fleet.site_wind import fit_site_wind
+from windpower.fleet.turbine_ratings import rating_metadata
 from windpower.fleet.ultra_joint import turbine_displacements_km
 
 def _load_power(data, start, stop, use_online):
@@ -1046,6 +1047,7 @@ def run_experiment(config_path: Path, out_dir: Path | None = None, *, unlock_tes
         "read_end_exclusive": read_end.isoformat(), "scored_splits": list(splits), "test_unlocked": unlock_test,
         "rule_version": GX_RULE, "score_scope": SCORE_SCOPE, "official_site_accuracy": None,
         "timezone": SITE_TZ.key, "training_capacity_kw": capacities,
+        "rated_power_kw": rating_metadata(turbines),
         "fits": forecasts[0].fits if task == "day_ahead" else (
             next(iter(forecasts.values())).fits if task == "ultra_short" else {
                 lead: forecast.fits for lead, forecast in forecasts.items()

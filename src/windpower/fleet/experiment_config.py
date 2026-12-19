@@ -12,7 +12,6 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from windpower.data.scada_grid import STEP_MINUTES
-from windpower.fleet.curtailment import TURBINE_NOMINAL_KW
 from windpower.fleet.data import D1_CUTOFF, GFS_D1_EXTRA_FIELDS, GFS_VARIABLES, GFS_WIND_VARIABLES
 from windpower.fleet.features import D1_CURVE_GROUPS
 from windpower.fleet.temporal_weighting import validate_temporal_weighting
@@ -349,9 +348,6 @@ def _validate_ultra_config(document: dict, windows: DateWindows) -> None:
                 or "ifs_ens_rolling_snapshot" not in document["data"]):
             raise ValueError(
                 "Uncertainty alpha gate requires joint rolling frozen_alpha and pinned rolling IFS snapshot")
-        if (model["params"].get("curtailment_gating_enabled", False)
-                and not set(document["data"]["turbines"]) <= TURBINE_NOMINAL_KW.keys()):
-            raise ValueError("Curtailment gating requires registered turbine model capacities")
         if model["params"].get("fleet_attention", False) and model["params"]["hidden_size"] % 4:
             raise ValueError("Joint fleet attention requires hidden_size divisible by four")
         if model["params"].get("trend_channels", False) and not {1, 3, 6} <= set(settings["lags"]):

@@ -83,6 +83,10 @@ def test_run_exp_test_gate_and_artifact_roundtrip(synthetic_experiment, tmp_path
     assert manifest["config"] == config and manifest["config_sha256"] == sha256(config_path.read_bytes()).hexdigest()
     assert sha256(manifest["config_text"].encode()).hexdigest() == manifest["config_sha256"]
     assert manifest["read_end_exclusive"] == VALIDATION_END.isoformat()
+    assert manifest["rated_power_kw"]["per_turbine"] == {"F01": 5270, "F02": 5270}
+    assert manifest["rated_power_kw"]["fleet_sum_kw"] == 10540
+    assert manifest["training_capacity_kw"]["fleet_sum_kw"] != 10540
+    assert manifest["official_site_accuracy"] is None
     assert len(manifest["data_sha256"]) == len(manifest["weather_sha256"]) == 64
     assert frame.height == 2 * 3 * STEPS_PER_DAY
     assert frame["split"].unique().to_list() == ["validation"]

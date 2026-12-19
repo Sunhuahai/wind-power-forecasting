@@ -8,12 +8,13 @@ import numpy as np
 
 from windpower.data.scada_grid import STEPS_PER_DAY
 from windpower.evaluation.guangxi import CAPACITY_FLOOR_FRACTION
-from windpower.fleet.curtailment import TURBINE_NOMINAL_KW, WIND_CENTERS, curtailment_weights, fit_healthy_power_curve
+from windpower.fleet.curtailment import WIND_CENTERS, curtailment_weights, fit_healthy_power_curve
 from windpower.fleet.data import training_capacity_kw
 from windpower.fleet.experiment_training import DayAheadForecast, training_oof_schedule
 from windpower.fleet.joint_rolling_network import train_joint_rolling
 from windpower.fleet.models import _masked_standardizer, _run_sequence_worker, fit_fleet_blend
 from windpower.fleet.temporal_weighting import temporal_sample_weight
+from windpower.fleet.turbine_ratings import rated_power_kw
 
 
 PHYSICAL_LAGS = {"nacelle": np.array([1, 2, 3, 6]), "pitch_mean": np.array([1, 2, 3]),
@@ -281,7 +282,7 @@ def _training_health(config, power, training_nacelle, training, targets, labels)
     left, right = training.start, min(training.stop, original_stop)
     settings = config.document["model"]["params"]
     turbines = config.document["data"]["turbines"]
-    rated = np.array([TURBINE_NOMINAL_KW[turbine] for turbine in turbines])
+    rated = np.array([rated_power_kw(turbine) for turbine in turbines])
     train_wind, train_power = training_nacelle[left:right], power[left:right]
     slot_weights = np.ones(train_power.shape, dtype=np.float32)
     for index, capacity in enumerate(rated):
