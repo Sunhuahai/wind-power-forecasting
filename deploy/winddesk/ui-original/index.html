@@ -1,0 +1,53 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; connect-src 'self'; style-src 'self' 'unsafe-inline' file:; object-src 'none'; base-uri 'none'">
+<link rel="icon" href="icon.svg"><title>风序 WindDesk</title>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="app.css"><link rel="stylesheet" href="desk.css"><link rel="stylesheet" href="live.css"><link rel="stylesheet" href="champion-inline.css"></head>
+<body data-page="dashboard">
+<aside><div class="logo"><svg viewBox="0 0 40 40" fill="none" stroke="#61e0cd" stroke-width="3.4" stroke-linecap="round"><path d="M3 15H23a5 5 0 1 0-5-5M7 22H32a5 5 0 1 0-5-5M3 29H20a4 4 0 1 1-4 4"/></svg>风序 <span>WindDesk</span></div>
+<nav id="nav"></nav><div class="bottom">旗舰版 · V1.5<br><span id="service">本地数据加载中</span></div></aside>
+<div class="shell"><header><div class="flex"><b id="title">综合驾驶舱</b><span class="sep">/</span><span id="stationHeader">示范风电场</span><div class="push"></div><span id="sourceTag" class="tag">历史回放</span><button id="help">使用说明</button></div></header>
+<main><div id="alert" hidden></div>
+<section id="progressBox" hidden role="status"><div class="flex"><strong id="jobTitle"></strong><span id="jobState"></span><b class="push" id="pct"></b><button id="closeJob" hidden>关闭</button></div><progress id="meter" value="0" max="100"></progress><div id="phases"></div></section>
+<div id="liveFlag" hidden></div><section id="auto" hidden></section><section id="stage15" hidden></section><section id="month14" hidden></section><section id="lab" hidden></section><section id="gx" hidden></section><section id="analysis" hidden></section>
+<div id="workspace">
+<section id="actionBar" class="flex" hidden>
+ <div><h2>快速预测</h2><small id="readyHint"></small></div>
+ <select id="quickTask" class="push" aria-label="快速预测任务"><option value="ultra">超短期 · 4 小时</option><option value="day">日前 · 24 小时</option></select>
+ <button id="newRun">自选时间与模型</button><button class="primary" id="quickRun">一键预测</button>
+</section>
+<section id="runBar" class="flex" hidden>
+<label>数据来源　<select id="source"><option value="old">内置历史回放</option><option value="saved">本机预测记录</option></select></label>
+<select id="recordsPick" aria-label="预测批次" hidden></select>
+<button id="reloadRuns" title="重新读取本机批次与实测">刷新</button>
+<button id="trace" hidden>批次详情</button><button id="analyse" class="push">批次对比</button><button id="excel" class="xlsx" hidden>导出 Excel</button>
+</section>
+<div class="row"><div class="tabs"><button id="us">超短期 · 4 小时</button><button id="da">日前 · 24 小时</button></div>
+<div class="flex"><label id="archiveDate"><span id="dateLabel"></span>　<select id="date"></select></label><select id="hour" aria-label="起报小时"></select><button id="jump" class="primary">进入功率预测　→</button><button id="batch" class="primary">新样本试算</button></div></div>
+<div class="hero"><div><span><span id="stationHero">示范风电场</span>　 /　 10 台风机</span><h1>52.16 <small>MW 装机容量</small></h1></div><div id="summaryText"></div></div>
+<section id="championInline" class="panel" hidden></section>
+<section class="panel">
+<div class="flex filters"><label>预测对象　<select id="target"></select></label><label>预测方案　<select id="method"></select></label><button class="push" id="detail">逐点明细</button><button class="primary" id="export">导出 CSV</button></div>
+<div class="metrics" id="numbers"></div>
+<div class="flex"><h2 id="heading"></h2><small id="range"></small><label class="push"><i class="key"></i>预测</label><label><input id="actual" type="checkbox" checked><i class="key green"></i>实测</label><label id="cmpLabel"><input id="compare" type="checkbox"><i class="key gold"></i><span id="cmp"></span></label></div>
+<div id="chart"></div><div id="note"></div></section>
+<div class="row"><h2>机组总览　<small id="cardLabel"></small></h2><button id="back">返回集群 ↗</button><button id="allUnits">全部风机　→</button></div><div class="fleet" id="fleet"></div>
+</div>
+<section id="units" hidden><div class="row"><h1>风机档案</h1><div class="flex"><input id="query" placeholder="搜索机号，如 机组08" aria-label="搜索机号"><select id="rating" aria-label="额定功率"><option value="">全部容量</option><option value="5">5.00 MW</option><option value="5.27">5.27 MW</option></select></div></div><div id="unitList" class="panel"></div></section>
+<section id="data" hidden><div id="importer"></div><div class="row"><h1>历史数据目录</h1><button id="catalog">导出目录 CSV</button></div><div class="panel"><p id="coverage"></p><div class="row"><label>月份　<select id="month"></select></label><label>开始　<input type="date" id="archiveFrom"></label><label>结束　<input type="date" id="archiveTo"></label><label><input type="checkbox" id="missing"> 仅看日前实测不完整的日期</label></div><div id="records"></div></div></section>
+<section id="library" hidden><div class="row"><h1>模型仓库</h1><button id="models">管理当前任务模型</button></div><div id="registry" class="panel" hidden></div><div id="modelList" class="panel"></div></section>
+<section id="settings" hidden><div class="row"><h1>系统设置</h1></div><div class="panel prefs"><h2>工作台偏好</h2>
+<label>界面主题<select id="theme"><option value="light">专业浅色</option><option value="dark">深色</option></select></label>
+<label>启动时显示<select id="task"><option value="ultra">超短期 · 4 小时</option><option value="day">日前 · 24 小时</option></select></label>
+<label>默认叠加对照曲线<input type="checkbox" id="overlay"></label>
+<button class="primary" id="commit">保存设置</button>　<span id="saved" role="status"></span></div>
+<div class="panel" id="safety" hidden><div class="row"><h2>备份与恢复</h2><a href="manual.html" target="_blank" rel="noopener">用户操作手册 ↗</a></div>
+<p>备份包含导入记录、预测批次、模型及偏好。还原会替换整个工作区，系统会先保存当前版本。</p>
+<div style="display:flex;gap:12px;flex-wrap:wrap"><button class="primary" id="backup">立即备份</button>
+<select id="snapshots" aria-label="本机备份"></select><button id="restore">还原所选备份</button><button id="shutdown">备份并退出</button></div>
+<p id="safetyStatus" role="status"></p><p class="sub">将 %LOCALAPPDATA%\WindDesk\backups 中的完整文件复制到其他磁盘，定期清理旧副本。</p></div>
+<div class="panel"><h2>本机环境</h2><a href="examples.html" target="_blank">示例数据与操作流程 ↗</a><p id="system"></p><p>时区为北京时间，间隔 15 分钟。系统未接入实时 SCADA，未启用商业授权检查。</p></div></section>
+<footer class="sub">北京时间 · 本机预测与历史回放　｜　仅供评审，不能直接用于调度报送</footer></main></div>
+<dialog id="modal"><form method="dialog"><button style="float:right">关闭 ×</button></form><div id="body"></div></dialog>
+<script src="day-model.js"></script><script src="day-data.js"></script><script src="ultra-model.js"></script><script src="ultra-data.js"></script><script src="engine.js"></script><script src="ui.js"></script><script src="batch.js"></script><script src="records.js"></script><script src="workbench.js"></script><script src="windows.js"></script><script src="demo.js"></script><script src="live.js"></script><script src="year13.js"></script><script src="lab.js"></script><script src="nov14.js"></script><script src="month.js"></script><script src="results15.js"></script><script src="validate15.js"></script><script src="app.js"></script><script src="import.js"></script><script src="safety.js"></script><script src="champion-inline.js"></script></body></html>
+
+

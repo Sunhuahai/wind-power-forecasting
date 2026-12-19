@@ -1,0 +1,32 @@
+/* Compact in-place champion algorithm / trust / recommendation panel for the
+   original WindDesk 1.5 light blue-white dashboard. No separate page. */
+#championInline{display:block;padding:13px 16px;margin:0 0 12px;background:var(--paper);border:1px solid var(--edge);border-radius:10px;box-shadow:0 2px 5px #20385805}
+#championInline .ci-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:9px}
+#championInline .ci-head h2{margin:0;font-size:15px}
+#championInline .ci-tag{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--edge);color:var(--muted);white-space:nowrap}
+#championInline .ci-tag.ok{color:#087a66;border-color:#a8d9ce;background:#eef9f6}
+#championInline .ci-tag.warn{color:#a55a14;border-color:#e8c9a2;background:#fff7ee}
+#championInline .ci-grid{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr) minmax(0,1.06fr);gap:10px}
+#championInline .ci-card{border:1px solid var(--edge);border-radius:8px;padding:9px 11px;background:var(--paper);min-width:0}
+#championInline .ci-card h3{font-size:11px;color:var(--muted);font-weight:600;margin:0 0 6px;letter-spacing:.35px}
+#championInline .ci-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+#championInline .ci-chip{font:inherit;font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--edge);background:var(--paper);color:var(--muted);cursor:pointer;min-height:0;line-height:1.45;box-shadow:none}
+#championInline .ci-chip:hover{border-color:var(--accent);color:var(--accent)}
+#championInline .ci-chip.on{border-color:var(--accent);color:var(--accent);font-weight:650;background:var(--wash)}
+#championInline .ci-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;font-size:12px;line-height:1.55;margin-top:5px}
+#championInline .ci-kv span{color:var(--muted)}
+#championInline .ci-kv b{font-weight:600;text-align:right;overflow-wrap:anywhere}
+#championInline .ci-warn{color:#a15a16}
+#championInline .ci-ok{color:#087a66}
+#championInline .ci-note{font-size:11px;color:var(--muted);line-height:1.55;margin-top:5px}
+#championInline .ci-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+#championInline .ci-actions button{font-size:12px;min-height:28px;padding:3px 9px;border-radius:6px}
+#championInline .ci-error{color:#b23320;font-size:11px;margin-top:5px;line-height:1.5;overflow-wrap:anywhere}
+#championInline .ci-job{font-size:11px;color:var(--muted);margin-top:5px;line-height:1.55;overflow-wrap:anywhere}
+[data-theme=dark] #championInline .ci-warn{color:#f2a35b}
+[data-theme=dark] #championInline .ci-ok{color:#64d9c8}
+[data-theme=dark] #championInline .ci-tag.ok{color:#7de7d5;border-color:#2a6a61;background:#123a39}
+[data-theme=dark] #championInline .ci-tag.warn{color:#f4b36f;border-color:#755229;background:#382713}
+[data-theme=dark] #championInline .ci-error{color:#ff9f8c}
+@media(max-width:1160px){#championInline .ci-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}#championInline .ci-card:last-child{grid-column:1/-1}}
+@media(max-width:720px){#championInline{padding:11px}#championInline .ci-grid{grid-template-columns:minmax(0,1fr)}#championInline .ci-card:last-child{grid-column:auto}}

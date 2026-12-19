@@ -67,6 +67,14 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     shutil.rmtree(destination, ignore_errors=True)
     shutil.copytree(source_candidate, destination,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.log", "*.sqlite3*"))
+    # The original-style UI keeps the pristine WindDesk navigation without the
+    # old separate "atlas" page; the web-style UI is opened at /atlas.html.
+    server_path = destination / "server.py"
+    server_text = server_path.read_text(encoding="utf-8")
+    server_path.write_text(server_text.replace(
+        "features=['dashboard','forecast','atlas','analysis','auto','gx','stage15','month14','lab','units','data','models','settings']",
+        "features=['dashboard','forecast','analysis','auto','gx','stage15','month14','lab','units','data','models','settings']",
+    ), encoding="utf-8")
     for name in ("payload.zip", "manifest"):
         (destination / "build" / name).unlink(missing_ok=True)
     (destination / "build").mkdir(exist_ok=True)
@@ -78,6 +86,22 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     shutil.copyfile(ROOT / "src/windpower/fleet/champion_portable.py", atlas / "champion_portable.py")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.js", destination / "web/atlas.js")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.css", destination / "web/atlas.css")
+    # Original-style UI: pristine WindDesk 1.5 index/app plus compact in-place champion panel.
+    for source_name, target_name in (
+        ("ui-original/index.html", "index.html"),
+        ("ui-original/app.js", "app.js"),
+        ("ui-original/champion-inline.js", "champion-inline.js"),
+        ("ui-original/champion-inline.css", "champion-inline.css"),
+    ):
+        shutil.copyfile(ROOT / "deploy/winddesk" / source_name, destination / "web" / target_name)
+    # Web/Atlas-style UI: black avionics three-column layout reusing fleet-dashboard assets.
+    for source_name, target_name in (
+        ("ui-atlas/atlas.html", "atlas.html"),
+        ("ui-atlas/atlas-app.js", "atlas-app.js"),
+        ("ui-atlas/atlas-instruments.js", "atlas-instruments.js"),
+        ("ui-atlas/screen.css", "atlas-screen.css"),
+    ):
+        shutil.copyfile(ROOT / "deploy/winddesk" / source_name, destination / "web" / target_name)
     # Generate a safe frozen catalog for the package sidecar (no weights, data, station or credentials).
     from windpower.fleet import champion_runtime
 
@@ -205,6 +229,14 @@ def source_files(commit: str) -> dict[str, bytes]:
         "scripts/package_winddesk_desktop.py",
         "deploy/winddesk/atlas.js",
         "deploy/winddesk/atlas.css",
+        "deploy/winddesk/ui-original/index.html",
+        "deploy/winddesk/ui-original/app.js",
+        "deploy/winddesk/ui-original/champion-inline.js",
+        "deploy/winddesk/ui-original/champion-inline.css",
+        "deploy/winddesk/ui-atlas/atlas.html",
+        "deploy/winddesk/ui-atlas/atlas-app.js",
+        "deploy/winddesk/ui-atlas/atlas-instruments.js",
+        "deploy/winddesk/ui-atlas/screen.css",
         "deploy/winddesk/README.md",
         "deploy/winddesk/INTEGRATION.md",
         "docs/部署与工程/WindAtlas跨平台客户端.md",
@@ -296,23 +328,40 @@ def build(args) -> dict:
         tauri_bytes = tauri_exe.read_bytes()
         if b"WindDesk-Champion.exe" not in tauri_bytes:
             raise ValueError("Tauri executable is missing bundled sidecar discovery path")
-        tauri_result = write_zip(
-            out / "WindDesk-Tauri-win-x64.zip", "WindDesk-Tauri",
-            {
-                "WindDesk-Champion-Tauri.exe": tauri_bytes,
-                "WindDesk-Champion.exe": exe.read_bytes(),
-                "WebView2Loader.dll": webview.read_bytes(),
-                "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · Windows x64 Tauri 2 外壳包
-含 Tauri 2 WebView 外壳与内嵌 CPython 的原版 WindDesk 兼容 sidecar；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”即可启动，无需安装 Python、Node 或开发环境。
-外壳会自动查找同目录 WindDesk-Champion.exe 并以 --demo --no-browser --port 0 启动内嵌本地服务，退出时结束 sidecar；保留原版 WindDesk 工作区与既有独立 EXE。
-运行依赖：Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime（Windows 11 通常内置；缺失时请安装 Evergreen Runtime）。本包为 Linux 交叉构建的 PE GUI，已检查 PE/导入表/嵌入清单，但尚未在 Windows 真机启动验证，未签名。
-数据边界：不读测试集，不访问云端；演示模式仅展示遮罩后的站名/机号；V7 可携带权重与固定验证输入切片随兼容 sidecar 提供，不代表实时预测。V38/V33 尚未导出可携带权重，明确降级。
+        common = {
+            "WindDesk-Champion-Tauri.exe": tauri_bytes,
+            "WindDesk-Champion.exe": exe.read_bytes(),
+            "WebView2Loader.dll": webview.read_bytes(),
+        }
+        variants = {
+            "WindDesk-Tauri-OriginalStyle-win-x64": ("WindDesk-Tauri-OriginalStyle", {
+                "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "启动 WindDesk 增强版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包
+复用原版 WindDesk 1.5 浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测和原有暗色主题，仅在综合驾驶舱/功率预测原位补紧凑的算法选择、可信度、推荐与输入就绪说明。
+同包含内嵌 CPython 的原版 sidecar 与 WebView2Loader.dll；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”无需开发环境，自动启动同目录 WindDesk-Champion.exe 并在退出时结束。
+“启动 WindDesk 增强版.cmd”默认进入独立历史示例库（演示脱敏）；“启动 WindDesk 增强版（本机工作区）.cmd”使用本机工作区模式（不注入演示种子，按本机实际工作区显示）。
+需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),
-                "SOURCE_COMMIT": (commit + "\n").encode(),
-            },
-            {"WindDesk-Champion-Tauri.exe": 0o755, "WindDesk-Champion.exe": 0o755, "WebView2Loader.dll": 0o755},
-        )
+            }),
+            "WindDesk-Tauri-WebStyle-win-x64": ("WindDesk-Tauri-WebStyle", {
+                "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "ui_mode_atlas": b"web-atlas-style\n",
+                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版风格 Tauri 2 包
+与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口为黑色航电三栏风迹布局：顶栏、左侧站况仪表、中央功率曲线与指标、右侧模型可信度/推荐/验证输入、底部误差热力矩阵。复用 deploy/fleet-dashboard 的 screen.css / instruments.js 视觉与图表语言，并直接调用本机 WindDesk /api/atlas 与原有工作台。
+顶部“原版界面 ↗”保留原版全部功能可达；无重复算法或数据副本。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
+“启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
+需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
+""".encode("utf-8-sig"),
+            }),
+        }
+        outputs = {}
+        for filename, (prefix, extra) in variants.items():
+            files = dict(common); files.update(extra); files["SOURCE_COMMIT"] = (commit + "\n").encode()
+            outputs[prefix] = write_zip(out / (filename + ".zip"), prefix, files,
+                {"WindDesk-Champion-Tauri.exe":0o755,"WindDesk-Champion.exe":0o755,"WebView2Loader.dll":0o755})
+        tauri_result = outputs
     return {"commit": commit, "windows_compat": win, "source": source,
             "tauri": tauri_result, "exe": str(exe.resolve()), "candidate": str(refreshed.resolve())}
 

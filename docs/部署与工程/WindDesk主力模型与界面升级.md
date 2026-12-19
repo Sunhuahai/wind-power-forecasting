@@ -90,3 +90,13 @@ uv run python scripts/package_winddesk_champion.py
 2. 当前未授权新日期的实时逐机 SCADA 与多源历史对齐缓存缺失，实时路径只能给出可操作缺源提示并降级到原软件模型。
 3. Windows 兼容版 EXE 已用 .NET 编译器交叉构建并校验嵌入清单/资源，但未在 Windows 真机启动；Tauri 2 `cargo check --target x86_64-pc-windows-gnu` 已实际尝试（日志 `runs/winddesk15/tauri_check_online.log`），需 Windows WebView2 与系统链接库才能最终生成窗口程序。
 4. macOS/Linux 新版本与旧 WindAtlas 新包按最新范围不产出；旧包保持原样。
+
+## 8. 双 UI 风格版本（2026-12-19 追加）
+
+按用户最新指令提供两个独立启动入口、共用同一 Tauri 2 内核/sidecar/后端/模型/数据口径/权限/分析与批次的 Windows x64 包，保留旧包不覆盖：
+
+- **原版风格 `WindDesk-Tauri-OriginalStyle-win-x64.zip`**：从 `runs/winddesk15/original/web` 原版浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测与原有暗色主题出发，仅新增 `deploy/winddesk/ui-original/champion-inline.js/.css` 在原综合驾驶舱/功率预测页内原位嵌入紧凑的“主力模型与可信度”面板（算法选择、独立校准、推荐前向、验证输入与实时采集区分、可携带 V7 推理入口）。不再使用上一版独立“风迹算法”大面板作为主界面，原版导航与 12 个原功能入口完整保留。
+- **网页风格 `WindDesk-Tauri-WebStyle-win-x64.zip`**：入口 `/atlas.html` 直接复用 `deploy/fleet-dashboard/screen.css` 与 `instruments.js` 的黑色航电三栏布局、顶栏、功率折线、细弧仪表、白色方块条、单色风速/误差热力矩阵与交互，直接调用本机 WindDesk `/api/atlas` 与 `/api/workspace`，并保留顶部“原版界面 ↗”返回完整原版工作台。`deploy/winddesk/ui-atlas/` 仅放布局适配与 API 绑定，不复制算法或数据。
+- 两个外壳统一读取 `WINDDESK_UI=atlas` 或同目录 `ui_mode_atlas` 标记切换入口；`WINDDESK_PROFILE=workspace` 时 sidecar 启动不传 `--demo` 以使用本机工作区，默认仍为独立历史示例库并仅对 DOM 显示做站名/机号/坐标脱敏（API/数据库/内部台账不改）。每个 ZIP 分别提供“历史示例”默认启动脚本与“（本机工作区）”可选启动脚本；两包共用同一内核，建议同一时间只启动一个入口以避免历史库写入竞争。
+- 复核（Linux Chrome/Playwright，最新构建 candidate）：1366×768、1093×614、911×512 三尺寸下控制台错误 0、失败请求 0、横向溢出 0；两版演示页面均不含真实站名/机号/坐标；原版导航（综合驾驶舱/功率预测/…/系统设置 12 项）与明暗主题切换通过；网页风格 V7 可携带推理实跑 34,560 点、最大差 0.0007 kW，显示“可携带主力推理完成”且明确区分固定验证切片与当前实时采集未接入。截图：`runs/winddesk15/screenshots/compare-original-*.png`、`compare-web-*.png`、`compare-original-forecast-1366x768.png`、`compare-original-dark-1366x768.png`、`compare-web-ultra-portable-1366x768.png`。
+- 当前交付包（本轮构建时）：`WindDesk-Tauri-OriginalStyle-win-x64.zip` SHA-256 `32e4cc128e9821d1c80a994c11ec00e1774844399b99678e199ffb967fb9c9c8`；`WindDesk-Tauri-WebStyle-win-x64.zip` SHA-256 `1cd8b026f169156f18206521d837c13a588a0d72ed9fc1d8763867a1cc9eabe4`；位于 `周进展/2026-W51（12-14～12-20）/归档/本地交付/`。仍为 Linux 交叉构建的 PE GUI，未在 Windows 真机启动验收、未签名；运行时依赖 WebView2 Runtime。

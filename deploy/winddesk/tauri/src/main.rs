@@ -36,8 +36,15 @@ fn packaged_sidecar(root: &std::path::Path) -> Option<PathBuf> {
 
 fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
     let root = sidecar_root();
+    let profile = std::env::var("WINDDESK_PROFILE").unwrap_or_else(|_| "history".into());
+    let mut side_args = vec!["--no-browser", "--port", "0"];
+    if profile != "workspace" {
+        side_args.insert(0, "--demo");
+    }
     let mut command;
-    let configured = std::env::var("WINDDESK_SIDECAR_EXE").ok().map(PathBuf::from);
+    let configured = std::env::var("WINDDESK_SIDECAR_EXE")
+        .ok()
+        .map(PathBuf::from);
     let discovered = configured.or_else(|| packaged_sidecar(&root));
     if let Some(exe) = discovered {
         // Preferred packaged path: WindDesk-Champion.exe embeds the full CPython
@@ -46,18 +53,22 @@ fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
             return Err(format!("未找到 sidecar 可执行文件：{}", exe.display()).into());
         }
         command = Command::new(exe);
-        command.args(["--demo", "--no-browser", "--port", "0"]);
+        command.args(&side_args);
     } else {
         let python = std::env::var("WINDDESK_PYTHON").unwrap_or_else(|_| {
             let bundled = root.join("python").join("python.exe");
-            if bundled.is_file() { bundled.to_string_lossy().into_owned() } else { "python".into() }
+            if bundled.is_file() {
+                bundled.to_string_lossy().into_owned()
+            } else {
+                "python".into()
+            }
         });
         let server = root.join("server.py");
         if !server.is_file() {
             return Err(format!("未找到 WindDesk 服务文件：{}；请设置 WINDDESK_SIDECAR_EXE 指向兼容版启动器，或提供 server.py 与 WINDDESK_PYTHON", server.display()).into());
         }
         command = Command::new(python);
-        command.arg(&server).args(["--demo", "--no-browser", "--port", "0"]);
+        command.arg(&server).args(&side_args);
     }
     let mut child = command
         .current_dir(&root)
@@ -78,10 +89,18 @@ fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let (url, child) = start_sidecar().map_err(|e| e.to_string())?;
+            let (mut url, child) = start_sidecar().map_err(|e| e.to_string())?;
+            let atlas_style = std::env::var("WINDDESK_UI").ok().as_deref() == Some("atlas")
+                || sidecar_root().join("ui_mode_atlas").is_file();
+            let window_title = if atlas_style {
+                url.set_path("/atlas.html");
+                "WindDesk 增强版 · 风迹网页风格"
+            } else {
+                "WindDesk 增强版 · 原版风格"
+            };
             app.manage(Sidecar(Mutex::new(Some(child))));
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("WindDesk 增强版")
+                .title(window_title)
                 .inner_size(1366.0, 768.0)
                 .min_inner_size(1180.0, 700.0)
                 .build()?;
