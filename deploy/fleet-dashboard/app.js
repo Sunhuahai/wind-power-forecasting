@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id)
 const names = ['IFS 12Z','AIFS 12Z','AIFS 18Z','GFS 18Z','GEFS 18Z','IFS ENS 00Z','AIFS ENS 12Z']
-const colors = ['#38BDF8','#94A3B8','#A78BFA','#F8FAFC','#2DD4BF','#E1AC77','#849AE8']
+const colors = ['#38BDF8','#94A3B8','#9ED6EF','#FFFFFF','#547C9C','#CFD6E0','#598DC4']
 const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
@@ -9,12 +9,12 @@ let data, past=false, power=true, series=[], selected=new Set([0,1]), day='', mo
 let x, y, width, height
 function updateTime(){
   const now=clock()
-  $('clock').innerHTML='<span>'+now.slice(0,10)+'</span> '+now.slice(11,19)
+  $('clock').innerHTML='<span>'+now.slice(0,10)+'</span> '+now.slice(11,19)+' <small>CST</small>'
 }
 updateTime()
 setInterval(updateTime,1000)
-function stat(label,value,suffix=''){
-  return '<div class="stat"><span>'+label+'</span><b>'+value+'</b><small>'+suffix+'</small></div>'
+function stat(label,value,suffix='',caption=''){
+  return '<div class="stat"><span>'+label+'</span>'+(caption?micro(caption):'')+'<b>'+value+'</b><small>'+suffix+'</small></div>'
 }
 const cache = {}
 const tasks = {
@@ -39,15 +39,15 @@ function renderForecast(){
   $('side').textContent='出力概览'
   $('sideNote').textContent='气象输入不足，暂不生成预测'
   $('note').textContent='仅使用目标日前一天 08:45 前收到的完整 GFS 18Z 预报。'
-  $('choice').hidden=!f
+  $('choice').hidden=true
+  $('models').hidden=!f
   $('stats').innerHTML=''
   series=[]
   if(!f)return
-  $('choice').innerHTML=Object.entries(liveNames).map(([k,v])=>option(k,v)).join('')
-  $('choice').value=primary
+  for(const button of $('models').children)button.setAttribute('aria-pressed',button.dataset.model===primary)
   const values=f.curves[primary],peak=Math.max(...values),low=Math.min(...values)
-  $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh')+
-    stat('平均功率',mean(values).toFixed(1),'MW')+stat('最高功率',peak.toFixed(1),'MW')
+  $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh','ENERGY')+
+    stat('平均功率',mean(values).toFixed(1),'MW','AVG POWER')+stat('最高功率',peak.toFixed(1),'MW','PEAK POWER')
   series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:colors[i],dash:i===1,points:points(f.curves[k])}))
   $('side').textContent='模型可信度'
   $('sideNote').textContent=liveNames[primary]+' · '+local(f.generated)+' 生成'
@@ -104,6 +104,7 @@ function render(){
   if(!data)return
   document.body.dataset.tab=power?'power':past?'past':'live'
   const {target,checked,sources}=data
+  $('models').hidden=true
   $('choice').hidden=false
   $('controls').hidden=true
   $('power').className=power?'on':''
@@ -138,6 +139,9 @@ function render(){
     $('note').textContent='数据来自 ECMWF 与 NOAA。时次间线性插值，缺测留空。IFS ENS 使用集合平均风速，GEFS 与 AIFS ENS 使用控制成员，其余展示中心格点。到达记录包含跨日边界时次。'
   }
   instruments()
+  $('title').innerHTML+=micro(power?'DAY-AHEAD TELEMETRY':past?'POWER REPLAY':'WIND FORECAST')
+  $('side').innerHTML+=micro(power&&data.forecast?'CONFIDENCE':past?'ERROR METRICS':power?'POWER':'NWP ARRIVALS')
+  $('heading').innerHTML+=micro(power?'HOURLY PROFILE':past?'MEASURED / FORECAST':'100M WIND')
   $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(s.dash?'dashed ':'')+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
   Array.from($('legend').children).forEach((button,i)=>button.onclick=()=>{
     if(selected.has(i)&&series.filter((_,j)=>selected.has(j)).length===1)return
@@ -208,19 +212,27 @@ $('plot').onpointermove=$('plot').onpointerdown=e=>{
     if(!selected.has(i))return
     const v=value(s,h)
     tip+='<div><i style="background:'+s.color+'"></i>'+s.label+'<b>'+(v===null?'—':v.toFixed(2))+'</b></div>'
-    if(v!==null)markers+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="4" fill="'+s.color+'" stroke="white"/>'
+    if(v!==null)markers+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="2.5" fill="'+s.color+'" />'
   })
   document.querySelectorAll('.heat .lit').forEach(cell=>cell.classList.remove('lit'))
   document.querySelectorAll('.heat [data-h="'+h+'"]').forEach(cell=>cell.classList.add('lit'))
   $('cursor').innerHTML=markers
+  if(power&&data.forecast&&selected.size===2){
+    const {LightGBM,Spline}=data.forecast.curves
+    tip+='<div class="delta">Δ DIV<b>'+Math.abs(LightGBM[h]-Spline[h]).toFixed(2)+'</b></div>'
+  }
   $('tip').innerHTML=tip
   $('tip').hidden=false
   $('tip').style.left=Math.max(0,Math.min(width-$('tip').offsetWidth,x(h)+(x(h)>width/2?-$('tip').offsetWidth-11:11)))+'px'
 }
 $('plot').onpointerleave=()=>{document.querySelectorAll('.heat .lit').forEach(cell=>cell.classList.remove('lit'));$('tip').hidden=true;if($('cursor'))$('cursor').replaceChildren()}
+for(const button of $('models').children)button.onclick=()=>{
+  primary=button.dataset.model
+  selected=new Set([0,1])
+  render()
+}
 $('choice').onchange=e=>{
-  if(power){primary=e.target.value;selected=new Set([0,1])}
-  else if(past)day=e.target.value
+  if(past)day=e.target.value
   else{
     mode=e.target.value
     if(mode!=='custom')selected=new Set(mode==='all'?series.map((_,i)=>i):[0,2,3])
