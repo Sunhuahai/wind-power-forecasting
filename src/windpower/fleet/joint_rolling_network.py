@@ -267,6 +267,7 @@ def train_joint_rolling(arrays, settings):
                     raise ValueError("Joint rolling early stopping did not find a finite inner-fold loss")
                 net.load_state_dict(best_state)
             net.eval()
+            captured.setdefault("net", net)
             with torch.no_grad():
                 predictions = np.concatenate([batch.cpu().numpy() for batch in predict_batches("future")])
             metadata = {"seed": seed}
@@ -277,6 +278,7 @@ def train_joint_rolling(arrays, settings):
             return predictions, sum(x.numel() for x in net.parameters()), metadata
 
     seeds = settings.get("seeds", [settings["random_state"]])
+    captured = {}
     try:
         fits = [fit_seed(seed) for seed in seeds]
     finally:
@@ -289,6 +291,29 @@ def train_joint_rolling(arrays, settings):
         runtime["seed_fits"] = [fit[2] for fit in fits]
     else:
         runtime.update({key: value for key, value in first_fit.items() if key != "seed"})
+    export_path = os.environ.get("WINDPOWER_EXPORT_MODEL_PATH")
+    if export_path:
+        if len(fits) != 1:
+            raise ValueError("Portable joint model export requires one fitted seed")
+        net = captured["net"]
+        torch.save({
+            "state_dict": {name: value.detach().cpu() for name, value in net.state_dict().items()},
+            "architecture": {
+                "lag_width": int(arrays["train_history"].shape[-1]),
+                "weather_width": int(arrays["train_wind"].shape[-1]),
+                "turbines": int(arrays["capacity"].shape[0]),
+                "horizons": int(arrays["labels"].shape[-1]),
+                "hidden_size": int(settings["hidden_size"]),
+                "weather_temporal_conv": bool(settings.get("weather_temporal_conv", False)),
+                "fleet_attention": bool(settings.get("fleet_attention", False)),
+                "bounded_residual_head": bool(settings.get("bounded_residual_head", False)),
+                "wind_auxiliary": bool(settings.get("wind_aux_weight", 0.)),
+                "physics": bool(settings.get("physics_power_synthesis", False)),
+                "advection_graph": bool(settings.get("advection_graph_attn", False)),
+                "dropout": float(settings.get("dropout", 0.0)),
+            },
+            "torch_version": str(torch.__version__),
+        }, export_path)
     return predictions, runtime
 
 
