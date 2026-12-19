@@ -36,3 +36,37 @@ def test_only_complete_aggregate_validation(tmp_path):
     first = view.validation(tmp_path)
     tied.reverse().write_parquet(path)
     assert first and first == view.validation(tmp_path)
+
+
+def test_future_weather_requires_full_on_time_batch(monkeypatch):
+    from windpower.fleet import dashboard_forecast as live
+
+    target = date(2026, 12, 20)
+    issue, _, cutoff = live.data.day_times(target, 18)
+    slots = [dict(lead=h, source="gfs_18z", target_day=str(target), status="ok",
+                  issued_at=issue.isoformat(), received_at=cutoff.isoformat()) for h in range(22, 46)]
+    monkeypatch.setattr(live.nwp_sync, "inspect_cached_tile",
+                        lambda *_: ("ok", {"issued": issue.isoformat()}, None))
+    monkeypatch.setattr(live.nwp_sync, "_check_wind", lambda s, r, t, h: np.full((3, 3, 2), h))
+    assert live.tomorrow_uv(dict(slots=slots[:-1]), target) is None
+    uv = live.tomorrow_uv(dict(slots=slots[::-1]), target)
+    np.testing.assert_array_equal(uv[:, 0], np.arange(22, 46))
+    np.testing.assert_allclose(live.features(uv)[:, 0], np.arange(22, 46) * np.sqrt(2))
+    slots[-1]["received_at"] = "2026-12-19T08:45:01+08:00"
+    assert live.tomorrow_uv(dict(slots=slots), target) is None
+
+
+def test_replay_separates_leads_and_intersects_complete_days(monkeypatch):
+    monkeypatch.setattr(view, "RUNS", {"medium": {"A": "first", "B": "second"}})
+
+    def rows(folder, multi):
+        assert multi
+        return {(lead, d): dict(actual=[1]*24, forecast=[lead]*24, score=lead)
+                for lead in range(1, 8) for d in ["x", folder.name]}
+
+    monkeypatch.setattr(view, "validation_by_lead", rows)
+    from pathlib import Path
+    history = view.replay(Path("runs"), "medium")
+    assert list(history[7]) == ["x"]
+    assert history[7]["x"]["curves"]["B"] == [7]*24
+    assert history[4]["x"]["scores"]["A"] == 4

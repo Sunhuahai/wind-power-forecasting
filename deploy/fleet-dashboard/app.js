@@ -5,7 +5,7 @@ const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
 const hour = n => pad((n+24)%24)+':00'
-let data, past=false, series=[], selected=new Set([0,2,3]), day='', mode='compare'
+let data, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
 let x, y, width, height
 function updateTime(){
   $('clock').innerHTML='北京时间 <b>'+clock().slice(11,19)+'</b>'
@@ -15,43 +15,110 @@ setInterval(updateTime,1000)
 function stat(label,value,suffix=''){
   return '<div class="stat"><span>'+label+'</span><b>'+value+'</b><small>'+suffix+'</small></div>'
 }
+const cache = {}
+const tasks = {
+  day:{title:'日前',models:{V38:'多源气象与 TimeXer',V6:'IFS ENS 空间融合'}},
+  ultra:{title:'超短期',models:{V7:'空间气象联合网络',V2:'历史功率与树模型融合'}},
+  medium:{title:'中期',models:{V33:'折外权重融合',V40:'TimeXer 交叉注意力',V2:'GFS 固定权重融合'}}
+}
+const liveNames={LightGBM:'LightGBM',Spline:'样条功率曲线'}
+const mean=values=>values.reduce((a,b)=>a+b,0)/values.length
+const option=(key,label)=>'<option value="'+key+'">'+label+'</option>'
+const points=values=>values.map((v,h)=>[h,v])
+let task='day',lead=1,algorithm='all',primary='LightGBM'
+function renderForecast(){
+  const {forecast:f,target}=data
+  const current=target>clock().slice(0,10)
+  $('title').textContent=target.slice(5,7)+' 月 '+target.slice(-2)+' 日功率预测'
+  $('badge').textContent=!current?'快照已过期 · 等待更新':f?'气象驱动 · 研究试算':'等待完整 GFS 预报'
+  $('badge').className='badge'+(!current||!f?' warn':'')
+  $('desc').textContent=target+' · 广西十机总功率 · GFS 18Z'
+  $('heading').textContent='逐小时功率 · MW'
+  $('sub').textContent='北京时间 00:00 – 23:00 · 选择主模型查看全天统计'
+  $('side').textContent='出力概览'
+  $('sideNote').textContent='气象输入不足，暂不生成预测'
+  $('note').textContent='仅使用目标日前一天 08:45 前收到的完整 GFS 18Z 预报。'
+  $('choice').hidden=!f
+  $('stats').innerHTML=''
+  series=[]
+  if(!f)return
+  $('choice').innerHTML=Object.entries(liveNames).map(([k,v])=>option(k,v)).join('')
+  $('choice').value=primary
+  const values=f.curves[primary],peak=Math.max(...values),low=Math.min(...values)
+  $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh')+
+    stat('平均功率',mean(values).toFixed(1),'MW')+stat('最高功率',peak.toFixed(1),'MW')
+  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:['#007e74','#8651ca'][i],points:points(f.curves[k])}))
+  $('side').textContent=liveNames[primary]+' · 出力概览'
+  $('sideNote').textContent='生成于 '+local(f.generated)+' · 目标日 '+target
+  const items=[['峰值时段',hour(values.indexOf(peak)),peak],['低谷时段',hour(values.indexOf(low)),low]]
+  for(let i=0;i<24;i+=6)items.push(['平均功率',hour(i)+' – '+(i===18?'24:00':hour(i+6)),mean(values.slice(i,i+6))])
+  $('list').innerHTML=items.map(([label,time,v])=>'<div class="source"><strong>'+time+'</strong><b>'+v.toFixed(2)+' MW</b><small>'+label+'</small></div>').join('')+
+    '<p class="note">使用 '+f.samples.toLocaleString()+' 个历史小时拟合，训练截至 '+f.trainEnd+'。模型未接入实时 SCADA，未考虑临时停机与限电。</p>'
+  $('note').textContent='两套模型均使用 100 米风速、风向分量与时刻。主模型决定上方统计，另一条曲线用于对比。未采用 V38，结果仅供研究演示。'
+}
+function renderHistory(){
+  const spec=tasks[task],history=cache[task][lead],days=Object.keys(history)
+  if(!history[day])day=days.at(-1)
+  const r=history[day]
+  const models={...spec.models}
+  const duplicate=task==='medium'&&days.every(d=>{
+    const row=history[d]
+    return row.scores.V33===row.scores.V2&&row.curves.V33.every((v,i)=>v===row.curves.V2[i])
+  })
+  if(duplicate)delete models.V2
+  if(!models[algorithm])algorithm='all'
+  const horizon=task==='ultra'?'提前 '+lead+' 分钟':'D+'+lead
+  $('title').textContent=spec.title+'功率回放 · '+horizon
+  $('desc').textContent=days[0]+' 至 '+days.at(-1)+' · '+days.length+' 个共同完整日'
+  $('controls').hidden=false
+  $('leadBox').hidden=task==='day'
+  $('lead').innerHTML=Object.keys(cache[task]).map(k=>option(k,task==='ultra'?k+' 分钟':'D+'+k)).join('')
+  $('lead').value=lead
+  $('task').value=task
+  $('algorithm').innerHTML=option('all','全部对比')+Object.entries(models).map(([k,v])=>option(k,k+' · '+v)).join('')
+  $('algorithm').value=algorithm
+  $('choice').innerHTML=days.reverse().map(d=>option(d,d)).join('')
+  $('choice').value=day
+  const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
+  $('stats').innerHTML=keys.map(k=>stat(k+' 日准确率',r.scores[k].toFixed(2),'%')).join('')
+  $('heading').textContent='预测与实测 · MW'
+  $('sub').textContent='目标日 '+day+' · 十机总功率小时均值'
+  series=[{label:'实测',color:'#193951',points:points(r.actual)},...keys.map(k=>({
+    label:k,color:['#00a38e','#d89136','#8651ca'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
+  }))]
+  $('side').textContent=spec.title+'模型 · '+horizon
+  $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · V2 与 V33 重合，已合并':'')
+  for(const k of keys){
+    const errors=r.curves[k].map((v,i)=>v-r.actual[i])
+    $('list').innerHTML+='<div class="source"><strong>'+k+'</strong><strong>'+spec.models[k]+'</strong><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
+  }
+  $('list').innerHTML+='<p class="note">日准确率采用原生 10 分钟广西研究代理评分，图表和误差按小时均值展示。</p>'
+  $('note').textContent=task==='ultra'?'曲线汇集目标日各时刻提前 '+lead+' 分钟发布的滚动预测。单一提前量的日分与全部提前量综合分不同。':
+    '选择目标日查看提前 '+lead+' 天发布的整日预测。切换算法可单独查看或叠加对比。'
+}
+
 function render(){
   if(!data)return
-  const {target,checked,sources,history}=data
-  const days=Object.keys(history)
+  const {target,checked,sources}=data
+  $('choice').hidden=false
+  $('controls').hidden=true
+  $('power').className=power?'on':''
   const count=sources.filter(s=>s.points.length===s.expected).length
   const total=sources.reduce((v,s)=>v+s.expected,0)
   const ready=sources.reduce((v,s)=>v+s.points.length,0)
   const latest=sources.map(s=>s.received).filter(Boolean).sort().at(-1)
   const current=target>clock().slice(0,10)
-  $('live').className=past?'':'on'
+  $('live').className=past||power?'':'on'
   $('past').className=past?'on':''
   $('badge').className='badge'+(!past&&(!current||count<7)?' warn':'')
   $('badge').textContent=past?'历史回放 · 验证集':!current?'快照已过期 · 等待更新':count===7?'日前气象 · 已到齐':'日前气象 · 等待补齐'
   $('title').textContent=past?'十机功率预测回放':target.slice(5,7)+' 月 '+target.slice(-2)+' 日风速预报'
-  $('desc').textContent=past?days[0]+' 至 '+days.at(-1)+' · 共同完整日':target+' · 广西十机风场'
+  $('desc').textContent=target+' · 广西十机风场'
   $('foot').textContent=past?'研究代理结果 · 未接入实时场站功率':'每日自动采集与复核  05:00 · 07:30 · 08:15 · 08:30'
   $('list').replaceChildren()
-  if(past){
-    if(!history[day]) day=days.at(-1)
-    const r=history[day]
-    $('stats').innerHTML=stat('完整日',days.length,'天')+stat('V38 日准确率',r.scores[0],'%')+stat('V6 日准确率',r.scores[1],'%')
-    $('choice').innerHTML=days.reverse().map(d=>'<option>'+d+'</option>').join('')
-    $('choice').value=day
-    $('heading').textContent='预测与实测 · MW'
-    $('sub').textContent='十机总功率 · 小时均值'
-    series=['实测','V38','V6'].map((label,i)=>({label,color:['#193951','#00a38e','#d89136'][i],
-      points:r[['actual','V38','V6'][i]].map((v,h)=>[h,v])}))
-    $('side').textContent='日前模型对比'
-    $('sideNote').textContent=day+' · 单日误差'
-    for(const key of ['V38','V6']){
-      const errors=r[key].map((v,i)=>v-r.actual[i])
-      const mean=arr=>arr.reduce((a,b)=>a+b)/arr.length
-      $('list').innerHTML+='<div class="source"><strong>'+key+'</strong><strong>'+ (key==='V38'?'多源融合':'IFS ENS 基线')+'</strong><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
-    }
-    $('list').innerHTML+='<p class="note">上方准确率来自原生 10 分钟广西研究代理评分。图表及右侧误差基于小时均值，不能用于正式考核。</p>'
-    $('note').textContent='V38 结合多源气象、上风向特征和 TimeXer。选择日期，可查看不同风况下两套模型的误差。'
-  }else{
+  if(power)renderForecast()
+  else if(past)renderHistory()
+  else{
     $('stats').innerHTML=stat('气象批次',count,'/ 7')+stat('有效时次',ready,'/ '+total)+stat('最近到达',latest?latest.slice(11,16):'—')
     $('heading').textContent='100 米风速 · m/s'
     $('sub').textContent='目标日 00:00 – 23:00 · 点击图例切换预报源'
@@ -68,9 +135,10 @@ function render(){
   }
   $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
   Array.from($('legend').children).forEach((button,i)=>button.onclick=()=>{
-    if(selected.has(i)&&selected.size===1)return
+    if(selected.has(i)&&series.filter((_,j)=>selected.has(j)).length===1)return
     if(selected.has(i))selected.delete(i);else selected.add(i)
-    if(!past)mode='custom'
+    if(!past&&!power)mode='custom'
+    if(power&&!selected.has(Object.keys(liveNames).indexOf(primary)))primary=Object.keys(liveNames)[[...selected][0]]
     render()
   })
   draw()
@@ -115,7 +183,7 @@ function draw(){
 $('plot').onpointermove=$('plot').onpointerdown=e=>{
   if(!data)return
   const h=Math.min(23,Math.max(0,Math.round((e.clientX-$('chart').getBoundingClientRect().left-35)*23/(width-55))))
-  let tip=hour(h)+' · '+(past?'MW':'m/s'),markers='<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M'+x(h)+' 8V'+(height-32)+'"/>'
+  let tip=hour(h)+' · '+(past||power?'MW':'m/s'),markers='<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M'+x(h)+' 8V'+(height-32)+'"/>'
   series.forEach((s,i)=>{
     if(!selected.has(i))return
     const v=value(s,h)
@@ -129,18 +197,44 @@ $('plot').onpointermove=$('plot').onpointerdown=e=>{
 }
 $('plot').onpointerleave=()=>{$('tip').hidden=true;if($('cursor'))$('cursor').replaceChildren()}
 $('choice').onchange=e=>{
-  if(past)day=e.target.value
+  if(power){primary=e.target.value;selected=new Set([0,1])}
+  else if(past)day=e.target.value
   else{
     mode=e.target.value
     if(mode!=='custom')selected=new Set(mode==='all'?series.map((_,i)=>i):[0,2,3])
   }
   render()
 }
-function change(toPast){
-  past=toPast;mode='compare';selected=new Set(past?[0,1,2]:[0,2,3]);render()
+let request=0
+async function change(tab,nextTask=task){
+  const id=++request
+  if(tab==='past'&&!cache[nextTask]){
+    $('past').textContent='载入中…'
+    try{
+      const r=await fetch(nextTask+'.json')
+      if(!r.ok)throw Error()
+      cache[nextTask]=await r.json()
+    }catch{
+      $('error').hidden=false
+      $('error').textContent='回放数据未加载，请重新选择任务。'
+      $('task').value=task
+      return
+    }finally{$('past').textContent='功率回放'}
+  }
+  if(id!==request)return
+  if(nextTask!==task){
+    task=nextTask
+    lead={ultra:60,day:1,medium:7}[task]
+    algorithm='all'
+  }
+  past=tab==='past';power=tab==='power';mode='compare'
+  selected=new Set(power?[0,1]:past?[0,1,2,3]:[0,2,3])
+  render()
 }
-$('live').onclick=()=>change(false)
-$('past').onclick=()=>change(true)
+for(const tab of ['power','live','past'])$(tab).onclick=()=>change(tab)
+$('task').onchange=e=>change('past',e.target.value)
+$('lead').onchange=e=>{lead=Number(e.target.value);change('past')}
+$('algorithm').onchange=e=>{algorithm=e.target.value;change('past')}
 async function refresh(){
   $('refresh').disabled=true
   try{

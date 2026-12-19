@@ -1,6 +1,7 @@
 """Project only verified weather and aggregate validation series into a static dashboard."""
 from __future__ import annotations
 
+import argparse
 import csv
 from datetime import date, datetime, timedelta
 import json
@@ -11,9 +12,15 @@ from zoneinfo import ZoneInfo
 import polars as pl
 
 from windpower.fleet import nwp_sync
+from windpower.fleet.dashboard_forecast import predict
 
 CST = ZoneInfo("Asia/Shanghai")
-RUNS = {"V38": "v38_d1_01_season_upwind_timexer", "V6": "v6_d1_01_ifs_ens_spatial_3x3"}
+RUNS = {
+    "day": {"V38": "v38_d1_01_season_upwind_timexer", "V6": "v6_d1_01_ifs_ens_spatial_3x3"},
+    "ultra": {"V7": "v7_us_01_ifs_spatial_3x3_rolling", "V2": "v2_us_01_dedicated_oof"},
+    "medium": {"V33": "v33_med_01_d4_oof_weights", "V40": "v40_med_01_d4_timexer_cross_attn",
+               "V2": "v2_med_01_d4_upgrade"},
+}
 
 
 def local(iso):
@@ -49,9 +56,9 @@ def weather(summary):
     return dict(target=target.isoformat(), checked=local(summary["run_at"]).isoformat(), sources=sources)
 
 
-def validation(folder):
+def validation_by_lead(folder, *, multi):
     with (folder / "per_day.csv").open() as f:
-        scores = {r["target_day"]: round(float(r["accuracy"]) * 100, 2)
+        scores = {(int(r.get("lead", 1)), r["target_day"]): round(float(r["accuracy"]) * 100, 2)
                   for r in csv.DictReader(f) if r["split"] == "validation"
                   and r["scope"] == "fleet_sum" and r["complete"] == "true"}
     # Integer sums avoid thread-order dependent rounding at half-kW boundaries.
@@ -62,31 +69,53 @@ def validation(folder):
     hourly = (pl.scan_parquet(folder / "predictions.parquet")
               .filter((pl.col("split") == "validation") & pl.col("actual_kw").is_finite()
                       & pl.col("prediction_kw").is_finite())
-              .group_by(pl.col("valid_at").dt.truncate("1h").alias("hour"))
+              .with_columns(pl.col("lead") if multi else pl.lit(1).alias("lead"))
+              .group_by("lead", pl.col("valid_at").dt.truncate("1h").alias("hour"))
               .agg(pl.len().alias("count"), hourly_mw("actual_kw"), hourly_mw("prediction_kw"))
-              .sort("hour").collect())
+              .sort("lead", "hour").collect())
     result = {}
-    for hour, count, actual, pred in hourly.iter_rows():
+    for lead, hour, count, actual, pred in hourly.iter_rows():
         day = hour.date().isoformat()
-        if count == 60 and day in scores:
-            r = result.setdefault(day, dict(score=scores[day], actual=[], forecast=[]))
+        if count == 60 and (lead, day) in scores:
+            r = result.setdefault((lead, day), dict(score=scores[lead, day], actual=[], forecast=[]))
             r["actual"].append(actual)
             r["forecast"].append(pred)
     return {d: r for d, r in result.items() if len(r["actual"]) == 24}
+
+
+def validation(folder):
+    return {day: row for (_, day), row in validation_by_lead(folder, multi=False).items()}
+
+
+def replay(root, task):
+    runs = RUNS[task]
+    models = {key: validation_by_lead(root / run, multi=task != "day") for key, run in runs.items()}
+    common = set.intersection(*(set(rows) for rows in models.values()))
+    history = {}
+    for lead, day in sorted(common):
+        rows = {key: values[lead, day] for key, values in models.items()}
+        actual = next(iter(rows.values()))["actual"]
+        if any(row["actual"] != actual for row in rows.values()):
+            raise ValueError(f"实测不一致 {task} {lead} {day}")
+        history.setdefault(lead, {})[day] = dict(
+            actual=actual, curves={k: r["forecast"] for k, r in rows.items()},
+            scores={k: r["score"] for k, r in rows.items()})
+    expected = {"day": {1}, "ultra": set(range(10, 241, 10)), "medium": set(range(1, 8))}
+    if set(history) != expected[task]:
+        raise ValueError(f"缺少共同完整验证日 {task}")
+    return history
 
 
 def snapshot(root=Path("runs")):
     summary = json.loads((root / "nwp_sync/latest.json").read_text())
     if summary["primary_target"] != (date.fromisoformat(summary["today_cst"]) + timedelta(days=1)).isoformat():
         raise ValueError("仅发布日前采集任务")
-    a, b = [validation(root / run) for run in RUNS.values()]
-    history = {d: dict(actual=r["actual"], V38=r["forecast"], V6=b[d]["forecast"],
-                       scores=[r["score"], b[d]["score"]])
-               for d, r in a.items() if d in b and r["actual"] == b[d]["actual"]}
-    if not history:
-        raise ValueError("缺少共同完整验证日")
-    return dict(**weather(summary), history=history)
+    return dict(**weather(summary), forecast=predict(summary))
 
 
 if __name__ == "__main__":
-    print(json.dumps(snapshot(), allow_nan=False, separators=(",", ":")))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--replay", choices=RUNS)
+    task = parser.parse_args().replay
+    payload = replay(Path("runs"), task) if task else snapshot()
+    print(json.dumps(payload, allow_nan=False, separators=(",", ":")))

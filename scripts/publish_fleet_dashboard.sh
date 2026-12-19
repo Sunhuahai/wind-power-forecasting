@@ -13,6 +13,11 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 touch -r "$ledger" "$tmp/published"
+if [[ ${1:-} == --force ]]; then
+    for task in day medium ultra; do
+        .venv/bin/python -m windpower.fleet.dashboard --replay "$task" > "$tmp/$task.json"
+    done
+fi
 .venv/bin/python -m windpower.fleet.dashboard > "$tmp/data.json"
-rsync -az --chmod=F644 -e 'ssh -o BatchMode=yes -o ConnectTimeout=10' "$tmp/data.json" tencent:/var/www/windpower/data.json
+rsync -az --chmod=F644 -e 'ssh -o BatchMode=yes -o ConnectTimeout=10' "$tmp"/*.json tencent:/var/www/windpower/
 mv "$tmp/published" "$state/published"
