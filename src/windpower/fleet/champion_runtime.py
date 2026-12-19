@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 RUNS = ROOT / "runs"
+PORTABLE_ROOT = RUNS / "champion_portable"
 CONFIG_DIR = ROOT / "configs" / "experiments"
 
 
@@ -89,6 +90,38 @@ def validation_windows(task: str) -> tuple[date, date]:
     return date.fromisoformat(windows["validation_start"]), date.fromisoformat(windows["validation_end_exclusive"])
 
 
+def portable_status(task: str) -> dict:
+    """Verify trusted portable weight artifacts without loading torch or touching DB."""
+    import hashlib
+
+    folder = PORTABLE_ROOT / task
+    manifest_path = folder / "manifest.json"
+    metadata_path = folder / "metadata.json"
+    if not manifest_path.is_file() or not metadata_path.is_file():
+        return {"available": False, "artifact": str(folder), "reason": "尚未导出可携带权重/变换制品", "target_day": None}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if manifest.get("origin") != "WindDesk internal training export" or manifest.get("trusted") is not True:
+            raise ValueError("非内部可信导出")
+        if metadata.get("test_unlocked") is not False:
+            raise ValueError("测试集标记异常")
+        for name, expected in manifest.get("sha256", {}).items():
+            path = folder / name
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"校验失败: {name}")
+        input_name = metadata.get("input_slice", "input_validation_slice.npz")
+        if not (folder / input_name).is_file():
+            raise ValueError("缺少输入特征切片")
+        return {"available": True, "artifact": str(folder), "reason": "可携带权重与变换校验通过",
+                "target_day": metadata.get("validation_target_day"), "experiment_id": metadata.get("experiment_id"),
+                "format": manifest.get("format"), "input_slice": str(folder / input_name),
+                "input_sha256": manifest.get("sha256", {}).get(input_name),
+                "runtime": metadata.get("portable_runtime", "windpower.fleet.champion_portable")}
+    except Exception as exc:
+        return {"available": False, "artifact": str(folder), "reason": f"可携带制品校验失败: {exc}", "target_day": None}
+
+
 def _days(task: str, model_id: str) -> list[dict]:
     return list(_days_cached(task, model_id, str(RUNS)))
 
@@ -154,9 +187,13 @@ def catalog(task: str | None = None) -> dict:
     result = {}
     for key in tasks:
         spec = CHAMPIONS[key]
+        portable = portable_status(key)
+        verified = (RUNS / spec.frozen_run / "per_day.csv").is_file()
         entries = [{
             "id": spec.id, "name": spec.display_name, "role": "champion",
-            "threshold": spec.threshold, "available": (RUNS / spec.frozen_run / "per_day.csv").is_file(),
+            "threshold": spec.threshold, "available": portable["available"] and verified,
+            "verified_validation": verified, "portable_target_day": portable.get("target_day"),
+            "portable_reason": portable["reason"],
             "calibration": calibration(key, spec.id),
         }]
         for model_id, name, role in BASELINES[key]:
@@ -286,9 +323,16 @@ def input_status(task: str, target: date | None = None) -> dict:
                        "当前七源缓存只含近期 NWP，缺少对齐的逐机 SCADA 与历史多源上下文")
     # A target inside the registered validation window is immediately runnable from local archives.
     ready = not missing and start <= target < stop and all(item["ok"] for item in checks)
+    portable = portable_status(task)
+    portable_ready = bool(portable["available"] and portable.get("target_day") == target.isoformat())
+    if not portable_ready and ready:
+        missing = [*missing, "该目标日缺少已导出的可携带权重/输入切片"]
+        actions = [*actions, "在授权开发环境运行 scripts/export_champion_artifacts.py 导出该任务权重与变换；"
+                            "当前仅完成 V7 单日可携带制品，其余任务请使用验证复跑而非宣称在线主力可用"]
     return {
         "task": task, "task_name": TASK_NAMES[task], "target_day": target.isoformat(),
-        "ready": ready, "missing": missing, "actions": actions,
+        "ready": ready, "inference_ready": portable_ready, "missing": missing, "actions": actions,
+        "portable": portable,
         "snapshots": checks, "nwp_sync": nwp,
         "data_time": {"validation_start": start.isoformat(), "validation_end_exclusive": stop.isoformat(),
                       "scada_archive_max": "2026-10-19（测试期锁定，仅用验证截止 2026-04-19 前数据）"},
@@ -304,30 +348,37 @@ def model_decision(task: str, target: date | None = None, requested: str | None 
     match = next((row for row in catalog_rows if row["id"] == requested), None)
     if match is None:
         raise ValueError("请求的算法不在模型目录中")
+    portable_ready = bool(status.get("inference_ready"))
     if match["role"] == "fallback":
         chosen = match
         degraded = True
         reason = "用户选择轻量后备模型；不输出历史概率"
-    elif match["available"] and status["ready"]:
+    elif match["role"] == "champion" and match.get("available") and portable_ready:
         chosen = match
         degraded = False
-        reason = "主力模型可用且所需输入就绪"
+        reason = "可携带权重、变换与该目标日输入切片校验通过，无需训练库即可推理"
+    elif match["role"] == "baseline" and status.get("ready"):
+        chosen = match
+        degraded = True
+        reason = "对照算法仅用于验证回放，不作为在线主力推理"
     else:
         fallback = next((row for row in catalog_rows if row["role"] == "fallback"), None)
         chosen = fallback or {"id": None, "name": "无可用模型", "role": "none", "calibration": {}}
         degraded = True
         why = []
-        if not match["available"]:
-            why.append("未找到该模型冻结验证产物/权重")
+        if match["role"] == "champion" and not match.get("available"):
+            why.append("尚未导出自有可信权重与变换制品")
         why.extend(status["missing"] or ["输入未就绪"])
         reason = "；".join(why)
     return {
         "task": task, "task_name": TASK_NAMES[task], "requested": match["name"],
         "selected_id": chosen["id"], "selected_name": chosen["name"], "role": chosen["role"],
         "degraded": degraded, "reason": reason, "input_ready": status["ready"],
+        "portable_ready": portable_ready,
         "missing_inputs": status["missing"], "actions": status["actions"],
         "data_time": status["data_time"], "confidence": chosen.get("calibration"),
-        "prediction_kind": "live_inference" if not degraded else ("fallback_inference" if chosen["role"] == "fallback" else "unavailable"),
+        "prediction_kind": ("portable_inference" if chosen["role"] == "champion" and not degraded
+                            else "fallback_inference" if chosen["role"] == "fallback" else "unavailable"),
     }
 
 
@@ -452,6 +503,61 @@ def live_validation_config(task: str, target: date, out_dir: Path) -> Path:
     return path
 
 
+def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: int = 120) -> Path:
+    """Run DB-free portable inference in the isolated torch worker and compare with frozen day."""
+    status = input_status(task, target)
+    if not status.get("inference_ready"):
+        raise RuntimeError("可携带推理未就绪：" + "；".join(status["missing"] + status["actions"]))
+    portable = status["portable"]
+    if task != "ultra_short":
+        raise RuntimeError("目前仅 V7 超短期完成可携带权重推理，其余任务尚未导出")
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_path = out_dir / "portable_predictions.parquet"
+    portable_python = os.environ.get("WINDPOWER_PORTABLE_PYTHON", sys.executable)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["DATABASE_URL"] = "postgresql+psycopg://offline:offline@127.0.0.1:1/offline"
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    subprocess.run([
+        portable_python, "-m", "windpower.fleet.champion_portable", "predict",
+        "--artifact", portable["artifact"], "--input", portable["input_slice"], "--output", str(output_path),
+    ], cwd=ROOT, env=env, check=True, timeout=timeout)
+    import polars as pl
+    frozen_dir = RUNS / CHAMPIONS[task].frozen_run
+    frozen = pl.read_parquet(frozen_dir / "predictions.parquet").filter(
+        (pl.col("split") == "validation") & (pl.col("valid_at").dt.date() == target)
+    ).select(["turbine", "valid_at", "lead", "prediction_kw"]).rename({"prediction_kw": "frozen_kw"})
+    portable_frame = pl.read_parquet(output_path).rename({"prediction_kw": "portable_kw"})
+    if portable_frame.schema["valid_at"].time_zone is None:
+        portable_frame = portable_frame.with_columns(
+            pl.col("valid_at").cast(pl.Datetime).dt.replace_time_zone("Asia/Shanghai"))
+    portable_frame = portable_frame.with_columns(pl.col("lead").cast(pl.Int32))
+    joined = frozen.join(portable_frame, on=["turbine", "valid_at", "lead"], how="inner", validate="1:1")
+    if joined.height != frozen.height or joined.height != portable_frame.height:
+        raise ValueError(f"可携带推理样本未对齐：冻结 {frozen.height}，可携带 {portable_frame.height}，共同 {joined.height}")
+    diff = joined.select((pl.col("portable_kw") - pl.col("frozen_kw")).abs().max()).item()
+    lead_series = 60 if 60 in portable_frame["lead"].unique().to_list() else int(portable_frame["lead"].min())
+    curve = (portable_frame.filter(pl.col("lead") == lead_series)
+             .group_by("valid_at").agg(pl.col("portable_kw").sum().alias("mw"))
+             .sort("valid_at"))
+    labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
+    values = [round(float(value) / 1000.0, 4) for value in curve["mw"].to_list()]
+    report = {
+        "task": task, "target_day": target.isoformat(), "mode": "portable_db_free",
+        "samples": joined.height, "max_abs_diff_kw": float(diff or 0.0),
+        "artifact": portable["artifact"], "input_slice": portable["input_slice"],
+        "output": str(output_path), "database_required": False, "training_required": False,
+        "test_unlocked": False,
+        "series": {"lead_minutes": lead_series, "labels": labels, "values_mw": values,
+                   "unit": "MW", "note": "十机合计，可携带权重在验证输入切片上的实际新推理"},
+    }
+    (out_dir / "comparison.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output_path
+
+
 def run_live_validation(task: str, target: date, out_dir: Path) -> Path:
     """Run the registered champion on one validation target day (real model inference)."""
     status = input_status(task, target)
@@ -480,6 +586,7 @@ def run_live_validation(task: str, target: date, out_dir: Path) -> Path:
 def status_payload() -> dict:
     return {
         "models": catalog(),
+        "portable": {task: portable_status(task) for task in CHAMPIONS},
         "decisions": {task: model_decision(task) for task in CHAMPIONS},
         "inputs": {task: input_status(task) for task in CHAMPIONS},
         "recommendations": {task: recommendation_forward_report(task) for task in CHAMPIONS},

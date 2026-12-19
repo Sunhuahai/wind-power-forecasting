@@ -91,37 +91,117 @@ def champion_status():
     }
 
 
+def _packaged_catalog() -> dict:
+    path = Path(__file__).with_name("champion_catalog.json")
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _portable_module():
+    try:
+        from . import champion_portable
+        return champion_portable
+    except Exception:
+        pass
+    try:
+        from windpower.fleet import champion_portable
+        return champion_portable
+    except Exception:
+        return None
+
+
+def _series_from_csv(path: Path, lead_minutes: int = 60) -> dict:
+    import csv
+    from datetime import datetime
+    by_time = {}
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if int(row["lead"]) != lead_minutes:
+                continue
+            stamp = datetime.strptime(row["valid_at"], "%Y-%m-%d %H:%M:%S")
+            by_time[stamp] = by_time.get(stamp, 0.0) + float(row["prediction_kw"])
+    stamps = sorted(by_time)
+    return {"lead_minutes": lead_minutes, "labels": [s.strftime("%H:%M") for s in stamps],
+            "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
+            "note": "十机合计，可携带权重在验证输入切片上的实际新推理"}
+
+
 def _start_champion_infer(params: dict):
     runtime = _champion_module()
-    if runtime is None:
-        raise ValueError("当前环境没有主力模型推理运行时（需要项目 Python 环境、训练快照与本地数据库）")
     task = params.get("task")
-    if task not in runtime.CHAMPIONS:
+    if task not in ("ultra_short", "day_ahead", "medium_term"):
         raise ValueError("任务须为 ultra_short、day_ahead 或 medium_term")
     try:
         target = date.fromisoformat(str(params.get("target_day")))
     except ValueError as exc:
         raise ValueError("目标日期须为 YYYY-MM-DD") from exc
-    status = runtime.input_status(task, target)
-    if not status["ready"]:
-        raise ValueError("输入未就绪：" + "；".join(status["missing"] + status["actions"]))
     job_id = uuid.uuid4().hex[:12]
-    out_dir = Path(os.environ.get("WIND_ATLAS_PROJECT_ROOT", Path.cwd())) / "runs" / "champion_jobs" / job_id
+    root = Path(os.environ.get("WIND_ATLAS_PROJECT_ROOT", Path.cwd()))
+    out_dir = root / "runs" / "champion_jobs" / job_id
+    if runtime is not None:
+        status = runtime.input_status(task, target)
+        if not status.get("inference_ready"):
+            raise ValueError("可携带主力推理未就绪：" + "；".join(status["missing"] + status["actions"]))
+        with _JOB_LOCK:
+            _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(),
+                             "out_dir": str(out_dir), "mode": "portable_db_free"}
+        def run():
+            with _JOB_LOCK:
+                _JOBS[job_id]["state"] = "running"
+            try:
+                runtime.run_portable_inference(task, target, out_dir)
+                comparison = json.loads((out_dir / "comparison.json").read_text(encoding="utf-8"))
+                with _JOB_LOCK:
+                    _JOBS[job_id].update(state="done", comparison=comparison, result=comparison)
+            except Exception as exc:
+                with _JOB_LOCK:
+                    _JOBS[job_id].update(state="error", error=str(exc))
+        threading.Thread(target=run, name=f"champion-{job_id}", daemon=True).start()
+        return {"job_id": job_id, "state": "queued", "task": task, "target_day": target.isoformat(),
+                "mode": "portable_db_free"}
+    catalog = _packaged_catalog()
+    portable = (catalog.get("portable") or {}).get(task) or {}
+    if not portable.get("available") or portable.get("target_day") != target.isoformat():
+        reason = portable.get("reason") or "当前内部包未包含该任务/目标日的可携带权重与输入切片"
+        raise ValueError("可携带主力推理未就绪：" + reason)
+    module = _portable_module()
+    if module is None or task != "ultra_short":
+        raise ValueError("当前内部包仅随附 V7 超短期 NumPy 可携带推理运行时；其他任务仍明示降级")
+    base = Path(__file__).resolve().parent.parent
+    artifact = base / portable["artifact_rel"]
+    input_slice = artifact / portable.get("input_rel", "input_validation_slice.npz")
+    if not input_slice.is_file():
+        raise ValueError("当前内部包缺少该目标日的输入特征切片")
     with _JOB_LOCK:
-        _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(), "out_dir": str(out_dir)}
-    def run():
+        _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(),
+                         "out_dir": str(out_dir), "mode": "portable_db_free"}
+    def run_packaged():
         with _JOB_LOCK:
             _JOBS[job_id]["state"] = "running"
         try:
-            runtime.run_live_validation(task, target, out_dir)
-            comparison = json.loads((out_dir / "comparison.json").read_text(encoding="utf-8"))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            output_csv = out_dir / "portable_predictions.csv"
+            summary = module.predict_ultra(artifact, input_slice, output_csv)
+            series = _series_from_csv(output_csv)
+            expected = portable.get("validation_reference") or {}
+            comparison = {"task": task, "target_day": target.isoformat(), "mode": "portable_db_free",
+                          "samples": summary.get("rows"), "artifact": portable["artifact_rel"],
+                          "database_required": False, "training_required": False,
+                          "validation_reference": expected}
+            result = {"task": task, "target_day": target.isoformat(), "rows": summary.get("rows"),
+                      "series": series, "mode": "portable_db_free", "validation_reference": expected}
             with _JOB_LOCK:
-                _JOBS[job_id].update(state="done", comparison=comparison)
+                _JOBS[job_id].update(state="done", comparison=comparison, result=result)
         except Exception as exc:
             with _JOB_LOCK:
                 _JOBS[job_id].update(state="error", error=str(exc))
-    threading.Thread(target=run, name=f"champion-{job_id}", daemon=True).start()
-    return {"job_id": job_id, "state": "queued", "task": task, "target_day": target.isoformat()}
+    threading.Thread(target=run_packaged, name=f"champion-{job_id}", daemon=True).start()
+    return {"job_id": job_id, "state": "queued", "task": task, "target_day": target.isoformat(),
+            "mode": "portable_db_free"}
 
 
 def _champion_job(params: dict):

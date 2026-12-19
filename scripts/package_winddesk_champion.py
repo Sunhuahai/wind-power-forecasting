@@ -74,16 +74,41 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     atlas = destination / "atlas"
     atlas.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "src/windpower/fleet/winddesk_extension.py", atlas / "winddesk_extension.py")
+    shutil.copyfile(ROOT / "src/windpower/fleet/champion_portable.py", atlas / "champion_portable.py")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.js", destination / "web/atlas.js")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.css", destination / "web/atlas.css")
     # Generate a safe frozen catalog for the package sidecar (no weights, data, station or credentials).
     from windpower.fleet import champion_runtime
 
     payload = champion_runtime.status_payload()
+    safe_portable = {}
+    portable_root = destination / "portable"
+    for task, status in payload.get("portable", {}).items():
+        entry = {"available": bool(status.get("available")), "reason": status.get("reason"),
+                 "target_day": status.get("target_day"), "format": status.get("format")}
+        if status.get("available"):
+            source = Path(status["artifact"]).resolve()
+            rel = f"portable/{task}"
+            target_dir = destination / rel
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("metadata.json", "stats.npz", "weights.npz", "manifest.json",
+                         "input_validation_slice.npz"):
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, target_dir / name)
+            entry.update(artifact_rel=rel, input_rel="input_validation_slice.npz",
+                         input_sha256=status.get("input_sha256"))
+            comparison_file = source / "validation_reference.json"
+            if comparison_file.is_file():
+                entry["validation_reference"] = json.loads(comparison_file.read_text(encoding="utf-8"))
+        safe_portable[task] = entry
+    safe_inputs = {}
+    for task_name, entry in payload["inputs"].items():
+        safe_inputs[task_name] = {key: value for key, value in entry.items() if key != "portable"}
     compact = {
         "models": payload["models"],
-        "inputs": payload["inputs"],
+        "inputs": safe_inputs,
         "recommendations": payload["recommendations"],
+        "portable": safe_portable,
         "scope": payload["scope"],
         "test_unlocked": False,
     }
@@ -164,11 +189,14 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
 def source_files(commit: str) -> dict[str, bytes]:
     names = [
         "src/windpower/fleet/champion_runtime.py",
+        "src/windpower/fleet/champion_portable.py",
         "src/windpower/fleet/winddesk_extension.py",
         "src/windpower/fleet/desktop/src/main.rs",
         "src/windpower/fleet/desktop/index.html",
         "scripts/verify_champions.py",
         "scripts/champion_infer.py",
+        "scripts/export_champion_artifacts.py",
+        "scripts/build_winddesk_sidecar.py",
         "scripts/package_winddesk_champion.py",
         "scripts/build_winddesk_extension.py",
         "scripts/package_winddesk_desktop.py",
@@ -181,6 +209,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "docs/部署与工程/WindDesk主力模型与界面升级.md",
         "tests/test_champion_runtime.py",
         "tests/test_winddesk_extension.py",
+        "tests/test_champion_portable.py",
         "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json",
         "configs/experiments/v38_d1_01_season_upwind_timexer.json",
         "configs/experiments/v33_med_01_d4_oof_weights.json",

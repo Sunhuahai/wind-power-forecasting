@@ -13,7 +13,7 @@
     task:'day_ahead', mode:'run', model:'v7_us_01_ifs_spatial_3x3_rolling',
     dates:[], date:'', lead:'', replayLead:'', replay:null, replayLoading:false,
     output:null, outputs:{}, outputDemo:false, catalog:null, catalogError:'', history:[],
-    job:null, jobTimer:0, error:'', notice:'', importing:false,
+    job:null, jobTimer:0, error:'', notice:'', importing:false, portableResults:{},
     ultraLead:60, mediumLead:4, launched:false,
   }
   const taskInfo = id => tasks.find(t => t.id === id) || tasks[1]
@@ -32,6 +32,67 @@
     } catch (e) {
       throw Error(e.name === 'AbortError' ? '本地推理任务等待超时，可稍后在后台完成后重试' : e.message)
     } finally { clearTimeout(timer) }
+  }
+  const demoMask = {active:false, station:'', map:{}, scheduled:false}
+  async function initDemoMask(){
+    try {
+      const response = await fetch('/api/workspace')
+      if (!response.ok) return
+      const workspace = await response.json()
+      if (!workspace.demo) return
+      demoMask.active = true
+      demoMask.station = workspace.station || ''
+      const ids = Object.keys(workspace.turbines || {}).sort()
+      ids.forEach((id, i) => { demoMask.map[id] = '机组' + String(i + 1).padStart(2, '0') })
+      applyDemoMask()
+      const observer = new MutationObserver(() => {
+        if (demoMask.scheduled) return
+        demoMask.scheduled = true
+        setTimeout(() => { demoMask.scheduled = false; applyDemoMask() }, 30)
+      })
+      observer.observe(document.body, {childList:true, subtree:true, characterData:true})
+    } catch {}
+  }
+  function maskText(text){
+    if (!demoMask.active || !text) return text
+    let out = demoMask.station ? text.split(demoMask.station).join('示范风电场') : text
+    for (const [id, alias] of Object.entries(demoMask.map)) {
+      const pattern = new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g')
+      out = out.replace(pattern, alias)
+    }
+    return out.replace(/\b24\.75\b/g, '已隐藏').replace(/\b109\.75\b/g, '已隐藏')
+  }
+  function applyDemoMask(){
+    if (!demoMask.active) return
+    document.title = maskText(document.title)
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+    const nodes = []
+    while (walker.nextNode()) nodes.push(walker.currentNode)
+    for (const node of nodes) {
+      const parent = node.parentElement
+      if (!parent || ['SCRIPT','STYLE','NOSCRIPT'].includes(parent.tagName)) continue
+      const masked = maskText(node.nodeValue)
+      if (masked !== node.nodeValue) node.nodeValue = masked
+    }
+    for (const el of document.querySelectorAll('[title],[aria-label],[placeholder]')) {
+      for (const attr of ['title','aria-label','placeholder']) {
+        const value = el.getAttribute(attr)
+        if (value) { const masked = maskText(value); if (masked !== value) el.setAttribute(attr, masked) }
+      }
+    }
+  }
+  async function refreshWorkspaceMask(){
+    if (!demoMask.active) return
+    applyDemoMask()
+    await Promise.resolve()
+    applyDemoMask()
+  }
+  function portableFor(){
+    const p = state.catalog?.portable?.[state.task]
+    if (p) return p
+    const model = selectedModel()
+    return {available: !!(model?.available), target_day: model?.portable_target_day || null,
+            reason: model?.portable_reason || '未导出可携带权重'}
   }
   function mount() {
     pane.innerHTML = `
@@ -130,10 +191,17 @@
   }
   async function startChampionInfer() {
     const model = selectedModel()
-    if (!model || model.role === 'fallback') { state.error = '当前选择的是后备模型，请在日前面板导入 GFS request.json 或切换主力模型'; render(); return }
+    const portable = portableFor()
+    if (!model || model.role === 'fallback') { state.error = '当前选择的是后备模型；请在日前面板导入 GFS request.json 或切换主力模型'; render(); return }
     if (model.role !== 'champion') { state.error = '该对照算法用于验证回放，不提供在线推理'; render(); return }
+    if (!portable.available || portable.target_day !== state.date) {
+      state.error = portable.available
+        ? `可携带主力制品仅覆盖 ${portable.target_day || '未知日期'}，当前目标日未导出输入切片`
+        : (portable.reason || '尚未导出自有可信权重与变换制品，不能把验证复跑当作在线推理')
+      render(); return
+    }
     if (!state.date) { state.error = '请先选择验证目标日期'; render(); return }
-    state.error = ''; state.notice = '正在提交新数据推理任务…'; render()
+    state.error = ''; state.notice = '正在提交可携带主力推理任务（无需训练库/数据库）…'; render()
     try {
       state.job = await call({action:'champion_infer', task:state.task, target_day:state.date})
       state.notice = '推理任务已启动，正在后台加载历史训练窗与特征…'
@@ -147,7 +215,15 @@
     state.jobTimer = setTimeout(async () => {
       try {
         state.job = await call({action:'champion_job', job_id:state.job.job_id})
-        if (state.job.state === 'done') { state.notice = '新数据推理完成，已与冻结验证预测逐点对照。' }
+        if (state.job.state === 'done') {
+          state.notice = '可携带模型推理完成。'
+          const result = state.job.result || state.job
+          if (result.series) {
+            state.portableResults[state.task] = {series: result.series,
+              comparison: state.job.comparison || result.comparison || null,
+              summary: result.summary || null, target_day: result.target_day || state.date}
+          }
+        }
         else if (state.job.state === 'error') { state.error = state.job.error || '推理失败'; state.notice = '' }
         else pollJob()
       } catch (e) { state.error = e.message; state.notice = '' }
@@ -163,12 +239,16 @@
     const input = state.catalog?.inputs?.[state.task]
     const ready = !!input?.ready
     if (!model) return {name:'未配置', degraded:true, reason:'模型目录不可用'}
-    if (model.role === 'fallback') return {name:model.name, degraded:true, reason:'后备模型：缺少主力所需输入时可用，不用于正式精度判断'}
-    if (model.available && ready) return {name:model.name, degraded:false, reason:'主力模型与所需输入均已就绪'}
+    if (model.role === 'fallback') return {name:model.name, degraded:true, reason:'后备模型：缺少主力可携带权重或输入时可用，不用于正式精度判断'}
+    const portable = portableFor()
+    if (model.role === 'baseline') return {name:model.name, degraded:true, reason:'对照算法仅用于验证回放，不作为在线主力推理'}
+    if (model.available && portable.available && portable.target_day === state.date)
+      return {name:model.name, degraded:false, reason:'可携带权重、变换与该目标日输入切片校验通过，无需训练库/数据库', portable_ready:true}
     const why = []
-    if (!model.available) why.push('本机缺少该模型冻结产物或权重')
+    if (!portable.available) why.push(portable.reason || '尚未导出自有可信权重与变换制品')
+    else if (portable.target_day !== state.date) why.push(`可携带制品仅覆盖 ${portable.target_day || '未知日期'}，当前目标日未导出输入切片`)
     if (!ready) why.push(...(input?.missing || ['输入未就绪']))
-    return {name:model.name, degraded:true, reason:why.join('；') || '输入未就绪'}
+    return {name:model.name, degraded:true, reason:why.join('；') || '可携带制品未就绪'}
   }
   function renderMeta() {
     const info = taskInfo(state.task), model = selectedModel()
@@ -221,12 +301,13 @@
       el('ReplayControls').style.display = 'none'
       el('ReplayControls').innerHTML = ''
       const model = selectedModel()
-      const canInfer = model?.role === 'champion' && state.catalog?.inputs?.[state.task]?.ready
+      const portable = portableFor()
+      const canInfer = model?.role === 'champion' && portable.available && portable.target_day === state.date
       el('RunControls').style.display = 'flex'
       el('RunControls').innerHTML = `
         <label>验证目标日 <select id="atTargetDate">${(state.catalog?.inputs?.[state.task]?.data_time ? dateRangeForTask() : []).map(d => `<option value="${d}" ${d === state.date ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
-        <button type="button" class="atPrimary" id="atInfer" ${canInfer && state.task !== 'day_ahead' ? '' : (state.task === 'day_ahead' && canInfer ? '' : 'disabled')}>${model?.role === 'champion' ? '运行主力新数据推理' : '运行所选模型推理'}</button>
-        ${state.task === 'day_ahead' ? '<button type="button" id="atImport">导入温和 GFS 气象并预测</button><input type="file" id="atFile" accept=".json" hidden><button type="button" id="atDemo">内置示例</button>' : ''}`
+        <button type="button" class="atPrimary" id="atInfer" ${canInfer ? '' : 'disabled'}>${model?.role === 'champion' ? '运行可携带主力推理' : '运行所选模型推理'}</button>
+        ${state.task === 'day_ahead' ? '<button type="button" id="atImport">导入 GFS 气象并预测</button><input type="file" id="atFile" accept=".json" hidden><button type="button" id="atDemo">内置示例</button>' : ''}`
       el('TargetDate').onchange = e => { state.date = e.target.value; render() }
       el('Infer').onclick = startChampionInfer
       if (state.task === 'day_ahead') {
@@ -255,16 +336,31 @@
     const input = state.catalog?.inputs?.[state.task]
     const model = selectedModel()
     const decision = decisionFor(model)
+    const portable = portableFor()
+    const portableResult = state.portableResults[state.task]
     const cal = model?.calibration
     const rec = state.catalog?.recommendations?.[state.task]
     const dataTime = input?.data_time
+    const panelLabel = state.mode === 'replay'
+      ? '验证集回放（独立冻结口径）'
+      : portableResult ? '可携带主力推理（无训练库/无数据库）'
+      : state.output ? '轻量 GFS 后备试算（未调用主力）'
+      : '尚未运行面板推理'
+    const statusLabel = state.mode === 'replay' ? '回放口径（非在线预测）'
+      : portableResult ? '可携带主力推理完成'
+      : state.output ? '降级：当前展示轻量后备'
+      : decision.degraded ? '降级：主力可携带制品未就绪' : '可携带主力就绪（尚未运行）'
+    const statusClass = (state.mode === 'replay' || portableResult) ? 'atOk' : 'atWarn'
+    const portableLabel = portable.available
+      ? `已校验 · 覆盖 ${portable.target_day || '未知日期'}`
+      : (portable.reason || '未导出可携带权重')
     el('ModelCard').innerHTML = `
       <div class="atCardTitle"><h4>模型与降级</h4><small>${esc(taskInfo(state.task).name)}</small></div>
       <div class="atList">
         <div class="atKV"><span>当前选择</span><b>${esc(model?.name || '—')}</b></div>
-        <div class="atKV"><span>实际采用</span><b>${esc(decision.name)}</b></div>
-        <div class="atKV"><span>面板结果</span><b>${state.mode === 'replay' ? '验证回放（独立口径）' : (state.output ? '轻量 GFS 后备试算（未调用主力）' : (decision.degraded ? '降级 / 待补输入' : '待运行主力新数据推理'))}</b></div>
-        <div class="atKV"><span>状态</span><b class="${decision.degraded ? 'atWarn' : 'atOk'}">${decision.degraded ? '降级 / 待补输入' : '主力可用'}</b></div>
+        <div class="atKV"><span>面板实际采用</span><b>${esc(panelLabel)}</b></div>
+        <div class="atKV"><span>可携带权重</span><b class="${portable.available ? 'atOk' : 'atWarn'}">${esc(portableLabel)}</b></div>
+        <div class="atKV"><span>状态</span><b class="${statusClass}">${esc(statusLabel)}</b></div>
         <div class="atKV"><span>原因</span><b>${esc(decision.reason)}</b></div>
         <div class="atKV"><span>数据时间</span><b>${esc(dataTime ? `${dataTime.validation_start} ～ ${dataTime.validation_end_exclusive}` : '—')}</b></div>
       </div>
@@ -283,7 +379,7 @@
     el('InputCard').innerHTML = `
       <div class="atCardTitle"><h4>输入与采集状态</h4><small>缺源提示</small></div>
       <div class="atList">
-        <div class="atKV"><span>所需输入</span><b class="${input?.ready ? 'atOk' : 'atWarn'}">${input?.ready ? '就绪' : '未就绪'}</b></div>
+        <div class="atKV"><span>验证窗输入</span><b class="${input?.ready ? 'atOk' : 'atWarn'}">${input?.ready ? '快照齐备（非在线主力）' : '未就绪'}</b></div>
         <div class="atKV"><span>目标日</span><b>${esc(input?.target_day || state.date || '—')}</b></div>
         <div class="atKV"><span>采集账本</span><b>${esc(input?.nwp_sync?.target_day ? `${input.nwp_sync.target_day} ${input.nwp_sync.ok ? '齐备' : '未齐备'}` : '本机未发现')}</b></div>
       </div>
@@ -402,6 +498,30 @@
   }
   function renderRunChart() {
     const info = taskInfo(state.task)
+    const portableResult = state.portableResults[state.task]
+    if (state.mode !== 'replay' && portableResult?.series) {
+      const result = portableResult.series
+      const values = result.values_mw || []
+      const labels = result.labels || []
+      const peak = values.length ? Math.max(...values) : 0
+      const mean = values.length ? sum(values) / values.length : 0
+      const energy = sum(values) / 6
+      const diff = portableResult.comparison?.max_abs_diff_kw
+      nameMap = {portable: '空间风场网络（可携带推理）'}
+      el('Stats').innerHTML = `
+        <div><small>十机平均功率</small><b>${fmt(mean, 2)}<small> MW</small></b></div>
+        <div><small>峰值功率</small><b>${fmt(peak, 2)}<small> MW</small></b></div>
+        <div><small>当日预测电量</small><b>${fmt(energy, 2)}<small> MWh</small></b></div>
+        <div><small>验证逐点最大差</small><b>${diff != null ? fmt(diff, 4) : '—'}<small> kW</small></b></div>`
+      renderLegend({prediction: nameMap.portable})
+      seriesNote = `可携带权重实际新数据推理 · 目标日 ${esc(portableResult.target_day || state.date)} · 提前 ${esc(result.lead_minutes ?? 60)} 分钟 · 单位 MW · 无训练库/无数据库；验证输入切片来自授权验证窗，未读测试集，不显示真实站名/机号。` +
+        (diff != null ? ` 与冻结验证预测逐点最大差 ${fmt(diff, 4)} kW。` : '')
+      drawChart({portable: values}, labels, `${portableResult.target_day || state.date} 超短期可携带推理`)
+      el('ChartTitle').textContent = `${portableResult.target_day || state.date} 超短期可携带推理`
+      el('ChartBadge').textContent = '可携带主力 · 无训练库'
+      el('ChartBadge').className = 'atBadge live'
+      return
+    }
     const out = state.output?.output
     if (!out || !out.forecasts) {
       el('Stats').innerHTML = ''
@@ -437,6 +557,7 @@
   }
   function renderBatch() { renderSide() }
   function render() {
+    if (demoMask.active) setTimeout(applyDemoMask, 0)
     const model = selectedModel()
     const decision = decisionFor(model)
     const input = state.catalog?.inputs?.[state.task]
@@ -465,6 +586,7 @@
   window.windAtlas = async () => {
     if (pane.children.length) return
     if (location.protocol === 'file:') { pane.textContent = '请启动 WindDesk 本地服务。'; return }
+    initDemoMask()
     mount()
     updateDateForTask()
     render()

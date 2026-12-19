@@ -27,9 +27,11 @@
 
 - `src/windpower/fleet/champion_runtime.py` 注册三套 Champion、独立校准、推荐前向比较、模型选择/降级与验证点对点比较。
 - `scripts/champion_infer.py --task <ultra_short|day_ahead|medium_term> --target <YYYY-MM-DD> --out <dir>` 会生成只改验证目标日（保留原训练窗与原冻结测试切点）的临时配置，调用原实验入口实际训练并推理目标日，输出 `comparison.json`。已实跑 V7 `--target 2025-10-20`，结果为上述 0.000597 kW 单日对照。
-- **限制（如实记录）**：目前没有单独导出/持久化三套模型的完整权重与变换，也未完成 ONNX 转换；在线新数据推理等价于按注册配置重新训练并推理，耗时较长（GPU 本机约分钟级），不能当作已部署毫秒级权重推理。Python sidecar 优先保持数值一致，作为后续权重/ONNX 导出前的基线。
+- **可携带权重推理（V7 已端到端打通）**：`scripts/export_champion_artifacts.py` 从原训练窗训练并导出 `weights.npz`（NumPy allow_pickle=False）+ `stats.npz`（wind/physical 标准化器、容量）+ `metadata.json`（结构、lags、horizons、alpha、时间/单位 schema）+ 输入切片，并写入 SHA-256 `manifest.json`。运行时 `windpower.fleet.champion_portable` 只加载经可信来源/校验和确认的制品，拒绝任意反序列化；在**未连接数据库、无训练流程、无 PyTorch** 的进程中，仅靠 NumPy 从带时间戳的合法输入切片完成 V7 推理（约 0.3–0.5 s），输出 34,560 个验证目标点；与冻结 `predictions.parquet` 逐点最大差 **0.000732 kW**（约 0.7 W，NumPy/Torch 浮点舍入），无缺失点。输入配方：连续十分钟北京时间 `power/nacelle/gfs_reference/ifs_reference` 历史（含最大 144 步滞后）与起报时刻 `weather` 特征切片；无需实时现场 SCADA 或训练库，但新业务日期仍需对应来源切片与权限。
+- **限制（如实记录）**：V38 日前与 V33 中期目前仅完成原配置验证复跑与逐点 0 kW 对齐，尚未导出可携带权重/变换与输入切片；未做 ONNX 转换。缺可携带制品时界面明确降级为后备并禁止宣称主力可用，不能把“完整复跑验证”当作在线可交付推理。Python sidecar 保持数值一致优先。
 - 输入状态会检查对应快照与本地数据库覆盖：本机验证窗输入齐备；当前 2026-12 七源气象缓存只有近期 NWP，且逐机 SCADA 归档止于 2026-10-19（测试期锁定），因此当前/次日真实场站新数据推理会明确提示缺输入，不能把冻结验证快照当作实时输入。
-- 缺输入/权重不可用时的降级：保留原 WindDesk 的轻量 GFS 梯度树/样条试算作为后备，界面明示“未调用主力/降级原因/数据时间”；没有历史样本时不输出虚假概率。
+- 缺输入/权重不可用时的降级：保留原 WindDesk 的轻量 GFS 梯度树/样条试算作为后备，界面明示“面板实际采用=轻量 GFS 后备试算（未调用主力）”“可携带权重未导出/覆盖日期”“降级原因/数据时间”；V7 可携带推理完成后才显示“可携带主力推理完成”。没有历史样本时不输出虚假概率。
+- 交付演示模式与截图脱敏：`atlas.js` 检测 `/api/workspace` 的 `demo=true` 时仅对页面文本做展示遮罩（真实站名→示范风电场，机号→机组01…，坐标→已隐藏），不改内部数据库/台账/API 数据；真实内部台账保持原值。
 
 ## 3. 七源采集与状态
 
@@ -43,12 +45,15 @@
 - 侧栏：实际采用模型、降级/后备原因、数据时间、独立校准（样本不足不输出概率）、推荐前向依据与是否自动切换、输入/采集缺源提示及本机批次。
 - 校准口径按每算法自身验证完整日历史达标频率（V7 139/161、V38 97/162、V33 143/162）；这是历史验证研究代理，不是本次预测正确概率。
 - 前向推荐比较（仅使用此前至少 30 个完整日选择候选）：V7 131 个共同日相对固定主力 −0.114 pp，V38 132 日 0 pp，V33 132 日 −0.454 pp；结果均未超过固定主力，界面明确提示不自动切换。
-- UI 实测：Linux Chrome/Playwright 1366×768（以及对应 Windows 125%/150% 缩放的 1093×614、911×512 等效视口），浅色/深色主题、三任务回放、日前面板试算、悬停读数、导航切换，控制台错误 0、失败请求 0、横向溢出 0；截图在 `runs/winddesk15/screenshots/champion-*.png`（本机脱敏截图，仅本地交付）。Windows 真机与真实 100%/125%/150% 系统缩放尚未启动验证，需在 Windows 复核。
+- 面板状态口径：日前面板默认示例明确标为“轻量 GFS 后备试算（未调用主力）”，模型卡“面板实际采用/可携带权重/状态”三行与之一致；未导出可携带权重时显示“降级：当前展示轻量后备”，输入卡显示“验证窗输入快照齐备（非在线主力）”；只有实际运行 V7 可携带推理后才显示“可携带主力推理完成”及 144 点预测曲线/电量/峰值/验证最大差。页签芯片不再出现“导入温和 GFS”等错误文案。
+- 演示脱敏：`atlas.js` 识别 `/api/workspace` 的 `demo=true` 仅遮罩 DOM 显示（站名→示范风电场、机号→机组01…、坐标→已隐藏），API/数据库/内部台账不改；交付截图中已复核不含真实场站名、机号与坐标。
+- UI/侧栏实测：Linux Chrome/Playwright 1366×768（以及对应 Windows 125%/150% 缩放的 1093×614、911×512 等效视口），浅色/深色主题、三任务回放、日前面板试算、V7 可携带推理（34560 点/144 点曲线）、悬停读数、侧栏完整、导航切换，控制台错误 0、失败请求 0、横向溢出 0；截图在 `runs/winddesk15/screenshots/champion-*.png`（本机脱敏截图，仅本地交付）。Windows 真机与真实 100%/125%/150% 系统缩放尚未启动验证，需在 Windows 复核。
 
 ## 5. 桌面与交付形态
 
 - **Windows 兼容版**（实际构建）：`WindDesk-Champion-compat-win-x64.zip`。它复用现有 WindDesk 1.5 的 Python/Web 启动器与 `server.py`、独立工作区，叠加新的 `atlas.js/atlas.css`、`winddesk_extension.py` 与安全模型目录 `champion_catalog.json`；不含新的独立浏览器跳转。它**不是 Tauri WebView 构建**。
-- **Tauri 2 外壳源码**：`deploy/winddesk/tauri/`（`Cargo.toml`、`tauri.conf.json`、`src/main.rs`、`ui/`）。源码实现为 Windows 上启动本地回环 Python sidecar 并用 Tauri WebView 承载；当前 Linux 开发机缺 WebView2/Windows 链接环境，**未构建、未真机验证**，不能冒充已完成 Tauri 包。
+- **Tauri 2 外壳源码与实际交叉构建检查**：`deploy/winddesk/tauri/`（`Cargo.toml`、`tauri.conf.json`、`src/main.rs`、`ui/`）。Rust 支持 `WINDDESK_SIDECAR_EXE` 指向兼容版内嵌启动器（无需独立 python.exe），也支持独立 `server.py`+`WINDDESK_PYTHON`。本机使用 `runs/winddesk15/cross` 工具链实际执行 `cargo check --target x86_64-pc-windows-gnu`（在线拉取 Tauri 2 crates）；结果见 `runs/winddesk15/tauri_check_online.log`（若失败保留具体报错，例如缺少 WebView2/Windows 系统库或 GNU 链接器），未在 Windows 真机构建 NSIS 安装包，不能冒充已完成 Tauri 包。
+- **原版 sidecar 一键构建**：兼容版 ZIP 只有内嵌完整运行时的 `WindDesk-Champion.exe`；运行 `python scripts/build_winddesk_sidecar.py` 可一键解包出 `server.py`、`web/`、`atlas/`、`models/`、`portable/`、`python314.dll/Lib/DLLs` 与启动脚本，用于检查/移植（不会修改用户工作区）。
 - 源码包：`WindDesk-Champion-source.zip`（不含真实 SCADA、权重、演示库、`.env`、凭据或坐标）。旧 `WindDesk-Atlas-*.zip`、旧 Mac/Linux `WindAtlas-*` 包保留不覆盖。
 - 原有 WindDesk 旧功能（历史回放、批次、模型仓库、数据目录、备份、设置、原 GFS 18Z 轻量预测）继续保留；三套 Champion 需要完整训练/验证归档和 PyTorch sidecar，不满足时仅明示降级，不伪造完成状态。
 
@@ -80,7 +85,7 @@ uv run python scripts/package_winddesk_champion.py
 
 ## 7. 已知未完成/阻塞
 
-1. 三套 Champion 的独立权重/标准化变换导出与 ONNX 转换尚未完成；当前靠原配置复跑推理，已逐点对齐冻结验证。
+1. V7 超短期已完成可携带权重/标准化变换/状态导出与无数据库/无训练/无 PyTorch 的 NumPy 端到端推理（34,560 点对冻结验证最大差 0.000732 kW）；V38 日前与 V33 中期仅完成验证复跑 0 kW 对齐，尚未导出可携带制品，UI 明确显示降级；三套均未做 ONNX 转换。
 2. 当前未授权新日期的实时逐机 SCADA 与多源历史对齐缓存缺失，实时路径只能给出可操作缺源提示并降级到原软件模型。
-3. Windows 兼容版 EXE 已用 .NET 编译器交叉构建并校验嵌入清单/资源，但未在 Windows 真机启动；Tauri 2 WebView 构建需 Windows WebView2 环境。
+3. Windows 兼容版 EXE 已用 .NET 编译器交叉构建并校验嵌入清单/资源，但未在 Windows 真机启动；Tauri 2 `cargo check --target x86_64-pc-windows-gnu` 已实际尝试（日志 `runs/winddesk15/tauri_check_online.log`），需 Windows WebView2 与系统链接库才能最终生成窗口程序。
 4. macOS/Linux 新版本与旧 WindAtlas 新包按最新范围不产出；旧包保持原样。

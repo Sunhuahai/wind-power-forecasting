@@ -21,17 +21,29 @@ fn sidecar_root() -> PathBuf {
 
 fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
     let root = sidecar_root();
-    let python = std::env::var("WINDDESK_PYTHON").unwrap_or_else(|_| {
-        let bundled = root.join("python").join("python.exe");
-        if bundled.is_file() { bundled.to_string_lossy().into_owned() } else { "python".into() }
-    });
-    let server = root.join("server.py");
-    if !server.is_file() {
-        return Err(format!("未找到 WindDesk 服务文件：{}（请将 sidecar 与 python 放在程序同目录）", server.display()).into());
+    let mut command;
+    if let Ok(sidecar_exe) = std::env::var("WINDDESK_SIDECAR_EXE") {
+        // Preferred packaged path: the verified WindDesk-Champion.exe launcher embeds
+        // the full CPython runtime and server; no python.exe path is required.
+        let exe = PathBuf::from(sidecar_exe);
+        if !exe.is_file() {
+            return Err(format!("未找到 sidecar 可执行文件：{}", exe.display()).into());
+        }
+        command = Command::new(exe);
+        command.args(["--demo", "--no-browser", "--port", "0"]);
+    } else {
+        let python = std::env::var("WINDDESK_PYTHON").unwrap_or_else(|_| {
+            let bundled = root.join("python").join("python.exe");
+            if bundled.is_file() { bundled.to_string_lossy().into_owned() } else { "python".into() }
+        });
+        let server = root.join("server.py");
+        if !server.is_file() {
+            return Err(format!("未找到 WindDesk 服务文件：{}；请设置 WINDDESK_SIDECAR_EXE 指向兼容版启动器，或提供 server.py 与 WINDDESK_PYTHON", server.display()).into());
+        }
+        command = Command::new(python);
+        command.arg(&server).args(["--demo", "--no-browser", "--port", "0"]);
     }
-    let mut child = Command::new(python)
-        .arg(&server)
-        .args(["--no-browser", "--port", "0"])
+    let mut child = command
         .current_dir(&root)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
