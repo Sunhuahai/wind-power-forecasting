@@ -58,7 +58,7 @@ def weather(summary):
 
 def validation_by_lead(folder, *, multi):
     with (folder / "per_day.csv").open() as f:
-        scores = {(int(r.get("lead", 1)), r["target_day"]): round(float(r["accuracy"]) * 100, 2)
+        scores = {(int(r.get("lead", 1)), r["target_day"]): float(r["accuracy"]) * 100
                   for r in csv.DictReader(f) if r["split"] == "validation"
                   and r["scope"] == "fleet_sum" and r["complete"] == "true"}
     # Integer sums avoid thread-order dependent rounding at half-kW boundaries.

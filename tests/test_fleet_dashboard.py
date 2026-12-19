@@ -28,6 +28,11 @@ def test_only_complete_aggregate_validation(tmp_path):
     path = tmp_path / "predictions.parquet"
     pl.concat([frame] * 10 + [frame.with_columns(pl.lit("train").alias("split"))]).write_parquet(path)
     assert view.validation(tmp_path) == {"2025-11-01": dict(score=65, actual=[20]*24, forecast=[10]*24)}
+    # Preserve the unrounded score so a near miss does not count as a passing day.
+    (tmp_path / "per_day.csv").write_text(
+        "split,scope,target_day,accuracy,complete\nvalidation,fleet_sum,2025-11-01,0.59999,true\n")
+    score = view.validation(tmp_path)["2025-11-01"]["score"]
+    assert score < 60 and round(score, 2) == 60
     frame.write_parquet(path)
     assert not view.validation(tmp_path)
     # The same reading can occur on the half-kW rounding boundary.

@@ -374,3 +374,84 @@ footer{padding:7px var(--pad);border-top:1px solid var(--border);line-height:1.3
   #lead{flex:1;width:0;min-width:0}
   #days button{font-size:11px}
 }
+
+/* Validation and paired day review */
+#guide{color:white;background:var(--surface);border:1px solid #293442;width:min(92vw,580px);padding:24px}
+#guide::backdrop{background:#000b}
+#guide h2{margin-top:20px}
+#guide p{font-size:14px;line-height:1.8;color:var(--secondary)}
+#guide button,#csv,.openDay{color:var(--primary)}
+#analysis{flex:1;display:flex;flex-direction:column;min-width:0}
+.reportHead{padding-inline:var(--pad);flex-wrap:wrap;border-bottom:1px solid var(--border)}
+#months{display:flex;gap:1.3vw;color:var(--muted)}
+#months button{height:44px;border-bottom:2px solid transparent}
+#months button[aria-pressed=true]{color:white;border-color:white}
+#summary{overflow:auto;border-bottom:1px solid var(--border)}
+#summary table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
+#summary th,#summary td{font-weight:400;padding:9px var(--pad);border-bottom:1px solid var(--border)}
+#summary th:first-child{text-align:left}
+#summary thead{color:var(--secondary);font-size:12px;background:var(--surface)}
+#summary td{font-size:1.1em}
+.modelName{color:var(--ink);white-space:nowrap}
+.modelName:before{content:"";display:inline-block;width:13px;height:2px;background:currentColor;vertical-align:middle;margin-right:7px}
+.reviewGrid{display:grid;grid-template-columns:1fr 1fr;flex:1}
+.reviewGrid>article+article{border-left:1px solid var(--border)}
+#calendar{flex:1;display:grid;grid-template-columns:repeat(7,1fr);grid-template-rows:24px;grid-auto-rows:minmax(46px,1fr);margin:14px 0 10px}
+#calendar small{text-align:center}
+#calendar button{position:relative;background:#070b11;border:1px solid #171d26}
+#calendar button:disabled{color:#475569;background:none;cursor:default}
+#calendar button:not(:disabled):hover,#calendar button[aria-pressed=true]{background:#0a1c2a;outline:1px solid var(--primary);outline-offset:-1px}
+#calendar button b{position:absolute;right:6px;top:4px;color:var(--primary);font-size:11px}
+#calendar span{display:flex;justify-content:center;gap:5px;margin-top:6px}
+#calendar i{width:6px;height:6px}
+.hit{background:var(--primary)}
+.miss{background:var(--caution)}
+#calKey{display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;font-size:12px}
+#comparison{display:flex;flex-direction:column;flex:1}
+#comparison section{flex:1;display:flex;flex-direction:column;padding-top:10px}
+#comparison section+section{margin-top:10px;border-top:1px solid var(--border)}
+.slot{border:1px solid var(--border);padding:5px 10px}
+.slot[aria-pressed=true]{color:var(--primary);border-color:var(--primary)}
+.miniChart{min-height:64px;flex:1;position:relative;margin:12px 4px 3px 26px;background:repeating-linear-gradient(to top,#ffffff10 0 1px,transparent 1px 33.33%);border-top:1px solid var(--border)}
+.miniChart svg{position:absolute;width:100%;height:100%;overflow:visible}
+.miniChart small{position:absolute;right:calc(100% + 7px);top:-8px}
+.miniChart small+small{top:auto;bottom:-8px}
+.timeAxis,.daily{display:flex;align-items:center;justify-content:space-between}
+.timeAxis{margin-left:24px}
+.daily{font-size:.94em;padding-top:3px}
+.daily b{margin-left:auto;font-weight:400}
+.daily span:last-child{color:var(--secondary);text-align:right;width:14ch;margin-left:10px}
+@media(max-width:1480px){#mission{display:none}.tools{margin-left:auto}}
+@media(max-width:1080px){.reportHead .micro,.reviewGrid .micro{display:none}#summary td,#summary th{padding:8px 10px}}
+@media(max-width:930px){
+  .reviewGrid{grid-template-columns:1fr}
+  .reviewGrid>article+article{border-left:none;border-top:1px solid var(--border)}
+  .reportHead{padding-top:10px}
+  #months{order:3;width:100%;overflow:auto;gap:16px}
+  #months button{flex:none}
+  .miniChart{min-height:100px}
+  #summary th:first-child{position:sticky;left:0;background:var(--surface)}
+  #clock span{display:none}
+}
+@media(max-width:740px){
+  #calendar button b{font-size:9px;right:2px;top:1px}
+  .reviewGrid p,.reviewGrid small,#calKey{font-size:11px}
+  #comparison .row{font-size:11px}
+  .slot{padding:6px}
+  nav{gap:0}
+  .tools #help{width:16px}
+}
+@media(max-width:380px){.tools{gap:2px}.daily{font-size:11px}}
+@media(max-width:740px){
+  #months{display:grid;grid-template-columns:repeat(4,1fr);gap:0;font-size:12px}
+  #months button{height:34px}
+  #summary table{display:flex}
+  #summary thead,#summary tbody,#summary tr{display:flex;flex-direction:column}
+  #summary tbody{flex-direction:row;flex:1}
+  #summary tr{flex:1}
+  #summary th,#summary td,#summary th:first-child{font-size:11px;line-height:16px;height:30px;padding:7px 4px;text-align:right;position:static}
+  #summary thead th,#summary thead th:first-child{text-align:left;padding-left:8px}
+  #summary th .modelName:before{display:none}
+  #summary small{font-size:9px}
+  #summary:has(tbody tr:nth-child(3)) th{font-size:10px;padding-inline:2px}
+}

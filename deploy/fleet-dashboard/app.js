@@ -5,7 +5,7 @@ const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
 const hour = n => pad((n+24)%24)+':00'
-let data, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
+let data, evaluating=false, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
 let x, y, width, height
 function updateTime(){
   const now=clock()
@@ -70,7 +70,9 @@ function renderHistory(){
   const models={...spec.models}
   const duplicate=task==='medium'&&days.every(d=>{
     const row=history[d]
-    return row.scores.V33===row.scores.V2&&row.curves.V33.every((v,i)=>v===row.curves.V2[i])
+    // Ignore sub-micro-point noise only when both the pass flag and hourly curves match.
+    const {V33,V2}=row.scores
+    return Math.abs(V33-V2)<1e-6&&(V33>=60)===(V2>=60)&&row.curves.V33.every((v,i)=>v===row.curves.V2[i])
   })
   if(duplicate)delete models.V2
   if(!models[algorithm])algorithm='all'
@@ -92,10 +94,14 @@ function renderHistory(){
     $('next').disabled=lead>=Number(slider.max)
   }
   switches('algorithm',[['all','全部对比'],...Object.entries(models)],algorithm)
+  const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
+  if(evaluating){
+    renderReview(history,days,keys,models,horizon)
+    return
+  }
   $('choice').innerHTML=days.reverse().map(d=>option(d,d)).join('')
   $('choice').value=day
-  const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
-  $('stats').innerHTML=keys.map(k=>stat(models[k]+' · 日准确率',r.scores[k].toFixed(2),'%')).join('')
+  $('stats').innerHTML=keys.map(k=>stat(models[k]+' · 日准确率',scoreLabel(r.scores[k]),'%')).join('')
   $('heading').textContent='预测与实测 · MW'
   $('sub').textContent='目标日 '+day+' · 场站总功率小时均值'
   series=[{label:'实测',color:'#edf7ff',points:points(r.actual)},...keys.map(k=>({
@@ -105,7 +111,7 @@ function renderHistory(){
   $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · 相同预测已合并':'')
   for(const k of keys){
     const errors=r.curves[k].map((v,i)=>v-r.actual[i])
-    $('list').innerHTML+='<div class="source"><strong>'+models[k]+'</strong><span>'+r.scores[k].toFixed(2)+'%</span><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
+    $('list').innerHTML+='<div class="source"><strong>'+models[k]+'</strong><span>'+scoreLabel(r.scores[k])+'%</span><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
   }
   $('list').innerHTML+='<p class="note">日准确率采用原生 10 分钟研究代理评分，图表和误差按小时均值展示。</p>'
   $('note').textContent=task==='ultra'?'曲线汇集目标日各时刻提前 '+lead+' 分钟发布的滚动预测。单一提前量的日分与全部提前量综合分不同。':
@@ -127,7 +133,10 @@ function render(){
   const latest=sources.map(s=>s.received).filter(Boolean).sort().at(-1)
   const current=target>clock().slice(0,10)
   $('live').className=past||power?'':'on'
-  $('past').className=past?'on':''
+  $('past').className=past&&!evaluating?'on':''
+  $('evaluate').className=evaluating?'on':''
+  $('analysis').hidden=!evaluating
+  $('dashboard').hidden=evaluating
   $('badge').className='badge'+(past?' archive':!current?' warn':count<7?' critical':'')
   $('badge').textContent=past?'历史回放 · 验证集':!current?'快照已过期 · 等待更新':count===7?'日前气象 · 已到齐':'日前气象 · 等待补齐'
   $('title').textContent=past?'功率预测回放':target.slice(5,7)+' 月 '+target.slice(-2)+' 日风速预报'
@@ -151,6 +160,7 @@ function render(){
     })
     $('note').textContent='数据来自 ECMWF 与 NOAA。时次间线性插值，缺测留空。IFS ENS 使用集合平均风速，GEFS 与 AIFS ENS 使用控制成员，其余展示中心格点。到达记录包含跨日边界时次。'
   }
+  if(evaluating)return
   instruments()
   $('title').innerHTML+=micro(power?'DAY-AHEAD TELEMETRY':past?'POWER REPLAY':'WIND FORECAST')
   $('side').innerHTML+=micro(power&&data.forecast?'CONFIDENCE TELEMETRY':past?'ERROR METRICS':power?'POWER':'NWP ARRIVALS')
@@ -175,6 +185,7 @@ function value(s,h){
   return before[1]+(after[1]-before[1])*(h-before[0])/(after[0]-before[0])
 }
 function draw(){
+  if(evaluating)return
   const svg=$('chart')
   $('tip').hidden=true
   width=svg.clientWidth; height=svg.clientHeight
@@ -258,7 +269,8 @@ $('choice').onchange=e=>{
 let request=0
 async function change(tab,nextTask=task){
   const id=++request
-  if(tab==='past'&&!cache[nextTask]){
+  const historical=tab==='past'||tab==='evaluate'
+  if(historical&&!cache[nextTask]){
     $('past').textContent='载入中…'
     try{
       const r=await fetch(nextTask+'.json')
@@ -276,11 +288,14 @@ async function change(tab,nextTask=task){
     lead={ultra:60,day:1,medium:7}[task]
     algorithm='all'
   }
-  past=tab==='past';power=tab==='power';mode='compare'
+  evaluating=tab==='evaluate'
+  past=historical;power=tab==='power';mode='compare'
   selected=new Set(power?[0,1]:past?[0,1,2,3]:[0,2,3])
   render()
 }
-for(const tab of ['power','live','past'])$(tab).onclick=()=>change(tab)
+setupReview()
+$('help').onclick=()=>$('guide').showModal()
+for(const tab of ['power','live','past','evaluate'])$(tab).onclick=()=>change(tab)
 // Keep focused buttons and the slider mounted while the chart updates.
 function switches(id,options,active){
   const group=$(id)
@@ -296,14 +311,14 @@ function switches(id,options,active){
   }
   for(const button of group.children)button.setAttribute('aria-pressed',button.value===active)
 }
-$('task').onclick=e=>{if(e.target.value)change('past',e.target.value)}
+$('task').onclick=e=>{if(e.target.value)change(evaluating?'evaluate':'past',e.target.value)}
 $('algorithm').onclick=e=>{
-  if(e.target.value){algorithm=e.target.value;change('past')}
+  if(e.target.value){algorithm=e.target.value;change(evaluating?'evaluate':'past')}
 }
 function chooseLead(value){
   if(value===lead||!cache[task]?.[value])return
   lead=value
-  change('past')
+  change(evaluating?'evaluate':'past')
 }
 $('days').onclick=e=>chooseLead(Number(e.target.value))
 $('lead').oninput=e=>chooseLead(e.target.valueAsNumber)
