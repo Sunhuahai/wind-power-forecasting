@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#030508">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; connect-src 'self'; style-src 'self' 'unsafe-inline' file:; object-src 'none'; base-uri 'none'">
+<title>风迹 · WindDesk 航电三栏预测主视图</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="atlas-screen.css">
+<style>
+/* Only additions needed to bind the bundled WindDesk service to the existing
+   black avionics three-column layout; the visual language comes from screen.css. */
+body.atlas-web{min-height:100dvh}
+body.atlas-web main{padding:0}
+body.atlas-web #controls{display:flex;flex-wrap:wrap;align-items:center;gap:4px 1.2vw;padding:4px var(--pad);border-bottom:1px solid var(--border);background:var(--surface)}
+body.atlas-web #controls .switches{min-height:36px}
+body.atlas-web #controls select{min-height:28px;background:#050b12;border-color:#263447;color:var(--text)}
+body.atlas-web #models button{white-space:nowrap}
+body.atlas-web .at-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;font-size:12px;line-height:1.55}
+body.atlas-web .at-kv span{color:var(--secondary)}
+body.atlas-web .at-kv b{font-weight:400;text-align:right;overflow-wrap:anywhere;color:var(--text)}
+body.atlas-web .at-warn{color:var(--caution)}
+body.atlas-web .at-ok{color:var(--normal)}
+body.atlas-web .at-btn{background:#050b12;border:1px solid #2b3b4f;color:var(--text);padding:5px 10px;border-radius:2px;font:inherit;font-size:12px;cursor:pointer}
+body.atlas-web .at-btn:hover{border-color:var(--primary);color:var(--primary)}
+body.atlas-web .at-btn.primary{background:var(--primary);border-color:var(--primary);color:#03111d;font-weight:700}
+body.atlas-web .at-btn:disabled{opacity:.45;cursor:not-allowed}
+body.atlas-web .at-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #263447;background:#050b12;color:var(--secondary);padding:4px 8px;border-radius:2px;font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}
+body.atlas-web .at-chip.on{border-color:var(--primary);color:var(--primary);background:#081827}
+body.atlas-web .at-chip small{font-size:10px;color:var(--muted)}
+body.atlas-web .at-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}
+body.atlas-web .at-actions input[type=file]{display:none}
+body.atlas-web .at-note{font-size:11px;line-height:1.6;color:var(--muted);margin-top:6px}
+body.atlas-web .at-error{color:#ff9f8c;font-size:12px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere}
+body.atlas-web .at-job{font-size:11px;line-height:1.6;color:var(--secondary);margin-top:6px;overflow-wrap:anywhere}
+body.atlas-web #list{justify-content:flex-start;overflow:auto;max-height:38vh;gap:0}
+body.atlas-web #list .source{font-size:12px;grid-template-columns:minmax(0,1fr) auto}
+body.atlas-web #list .source strong{overflow-wrap:anywhere}
+body.atlas-web #rightBottom{overflow:auto;max-height:52vh}
+body.atlas-web #rightBottom .at-kv{margin-top:5px}
+body.atlas-web #matrix .heat{margin-top:6px}
+body.atlas-web #matrix #read{font-size:11px;color:var(--secondary);min-height:18px;padding:4px 0 0}
+body.atlas-web #matrix #read strong{color:var(--primary);font-weight:500}
+body.atlas-web #station #desc{font-size:11px}
+body.atlas-web #error{margin:10px var(--pad) 0;padding:9px 12px;border:1px solid #63331c;background:#1d0f08;color:#ffb38a;font-size:12px}
+body.atlas-web #links{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+body.atlas-web #links a{color:var(--secondary);font-size:11px;text-decoration:none;border:1px solid var(--border);padding:3px 7px;border-radius:2px}
+body.atlas-web #links a:hover{color:var(--primary);border-color:var(--primary)}
+body.atlas-web #nav a{height:100%;display:flex;align-items:center;border-bottom:2px solid transparent;color:var(--secondary);text-decoration:none;padding:2px 4px 0;font:inherit}
+body.atlas-web #nav a:hover,body.atlas-web #nav a.on{border-color:white;color:white}
+body.atlas-web #modeSwitch{display:flex;border:1px solid var(--border);border-radius:2px;overflow:hidden}
+body.atlas-web #modeSwitch button{min-height:27px;padding:3px 9px;font-size:12px;color:var(--secondary);border-right:1px solid var(--border)}
+body.atlas-web #modeSwitch button:last-child{border-right:0}
+body.atlas-web #modeSwitch button.on{background:var(--primary);color:#03111d;font-weight:700}
+@media(max-width:940px){
+  body.atlas-web #controls{padding:3px 12px}
+  body.atlas-web #controls .switches{min-height:32px}
+  body.atlas-web #rightBottom{max-height:none}
+  body.atlas-web #list{max-height:none}
+}
+</style>
+</head>
+<body class="atlas-web" data-tab="power">
+<header>
+<div class="brand"><svg width="23" height="22" viewBox="0 0 24 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6H15a2.5 2.5 0 1 0-2.5-2.5M1 16H9"/><path stroke="#38BDF8" d="M1 11H19a2.5 2.5 0 1 1-2.5 2.5"/></svg>风迹 <span>//</span> <small>WIND ATLAS</small></div>
+<nav id="nav" aria-label="主导航">
+  <button data-task="day_ahead" class="on">日前功率</button>
+  <button data-task="ultra_short">超短期</button>
+  <button data-task="medium_term">中期七日</button>
+  <a href="/atlas.html" id="fullConsoleLink" title="打开完整 12 模块黑航电功能视图">完整功能 12 模块 ↗</a>
+</nav>
+<div id="mission"></div>
+<div class="tools"><span class="badge" id="badge">载入中</span><time id="clock" title="北京时间"></time><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button></div>
+</header>
+<main>
+<p id="error" role="alert" hidden></p>
+<section id="controls" aria-label="预测控制">
+  <div class="switches"><span>任务</span><div id="task" role="group" aria-label="预测任务"></div></div>
+  <div class="switches" id="leadBox" hidden>
+    <span>提前量</span>
+    <div id="days" role="group" aria-label="中期提前量"></div>
+    <div id="minutes">
+      <button id="prev" aria-label="减少十分钟">−</button>
+      <input type="range" id="lead" min="10" max="240" step="10" aria-label="超短期提前量">
+      <button id="next" aria-label="增加十分钟">+</button>
+      <output for="lead" id="duration"></output>
+    </div>
+  </div>
+  <div class="switches"><span>算法</span><div id="algorithm" role="group" aria-label="算法"></div></div>
+  <div class="switches"><span>模式</span><div id="modeSwitch" role="group" aria-label="验证回放或预测试算"><button type="button" data-mode="replay" class="on">验证回放</button><button type="button" data-mode="run">预测试算</button></div></div>
+  <div class="switches"><span>日期</span><select id="choice" aria-label="目标日期"></select></div>
+</section>
+<div class="grid" id="dashboard">
+  <div class="rail left">
+    <article id="station"><h2 id="scope"></h2><div id="windDial"></div><div id="siteInfo"></div><p id="desc"></p></article>
+    <article id="leftBottom"></article>
+  </div>
+  <article id="center">
+    <div class="row headline"><h1 id="title">正在加载</h1><div id="models" role="group" aria-label="主算法选择" hidden></div></div>
+    <div id="stats"></div>
+    <div class="row"><h2 id="heading"></h2><div id="legend"></div></div>
+    <div id="plot"><svg id="chart" role="img" aria-label="功率趋势图"></svg><div id="tip" hidden></div></div>
+    <div id="sub"></div>
+  </article>
+  <div class="rail right">
+    <article id="aside"><h2 id="side"></h2><p id="sideNote"></p><div id="list"></div></article>
+    <article id="rightBottom"></article>
+  </div>
+  <article id="matrix"></article>
+</div>
+<footer><span id="note"></span><span id="foot"></span></footer>
+</main>
+<dialog id="guide">
+<form method="dialog" class="row"><h1>使用说明 <small class="micro">WIND ATLAS</small></h1><button aria-label="关闭说明">关闭 ×</button></form>
+<h2>风迹网页风格 · WindDesk 本地服务</h2>
+<p>本页为原风迹航电三栏预测主视图，复用黑色航电三栏布局、功率折线、细弧仪表、白色方块条与单色风速/误差热力图，并接入同一本机 WindDesk 1.5 服务的模型目录、验证回放、可携带推理与批次存储。完整功能的 12 个模块通过顶部“完整功能 12 模块”入口在同一黑色航电视图中可达，不跳回蓝白界面。数据、模型、客户与辅助页面保持原口径。</p>
+<h2>数据与口径</h2>
+<p>验证回放展示授权验证窗内的共同完整日；预测试算仅在确认验证日切片就绪后运行可携带主力推理。无实时现场数据时不会把固定历史验证切片宣称为实时预测。原生 10 分钟研究代理口径，非正式场站考核。</p>
+<h2>演示脱敏</h2>
+<p>演示工作区仅对界面显示遮罩站名、机号和坐标，内部台账、模型与批次数据不变。结果仅供研究评审，不用于生产调度。</p>
+</dialog>
+<script src="atlas-instruments.js"></script>
+<script src="atlas-cockpit-app.js"></script>
+</body>
+</html>

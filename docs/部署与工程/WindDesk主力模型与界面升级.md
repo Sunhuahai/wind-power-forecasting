@@ -180,3 +180,15 @@ uv run python scripts/package_winddesk_champion.py
 - **旧库隔离**：`deploy/winddesk/server.py` 沿用独立目录 `%LOCALAPPDATA%\WindDesk-Atlas\workspace.sqlite3` 与 `%LOCALAPPDATA%\WindDesk-Atlas-History\workspace.sqlite3`；旧版为 `%LOCALAPPDATA%\WindDesk\workspace.sqlite3` 与 `%LOCALAPPDATA%\WindDesk-History-1.5\workspace.sqlite3`。回归在临时 `LOCALAPPDATA` 预置旧库哨兵文件，完整运行服务/UI/模型登记切换后旧库哈希与目录内容均未变化，新库只写入 `WindDesk-Atlas-History`。
 - **手动迁移说明**（写入两版包内 `使用说明.txt`）：先完全退出新旧两版程序和 sidecar 并备份旧库；再把旧 `WindDesk\workspace.sqlite3` 复制到 `WindDesk-Atlas\workspace.sqlite3`（历史示例从 `WindDesk-History-1.5` 复制到 `WindDesk-Atlas-History`）；启动增强版确认模型与批次正常；切勿同时运行新旧两版写同一迁移副本，可删除新目录恢复初始状态，旧库不动。
 - 边界不变：Linux 交叉构建与 Chromium 等效验证，未在 Windows 真机/WebView2 启动验收；仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX。
+
+
+## 15. 保留 12 模块并恢复原风迹航电三栏预测主视图（2026-12-20 追加）
+
+- **布局与入口**：保留 `/atlas.html` 的 12 个完整功能模块与全部既有修复；新增独立可达的黑色航电三栏预测主视图 `/atlas-cockpit.html`（`deploy/winddesk/ui-atlas/atlas-cockpit.html` + `atlas-cockpit-app.js`，复用 `atlas-screen.css` 与 `atlas-instruments.js`）。`/atlas.html` 顶栏新增“航电三栏主视图”入口 `#waCockpit`，三栏页顶部“完整功能 12 模块 ↗”返回 `/atlas.html`，两页均为黑底航电视图，不跳转 `/index.html` 蓝白界面。原三栏布局完整恢复：任务切换（日前/超短期/中期七日）、验证回放日期与提前量控制、风速时钟/场站摘要、左侧验证日均/当前试算摘要、中间功率曲线/弧仪表/图例/图下统计、右侧模型可信度/可携带推理/本机批次、底部逐小时风速或绝对误差热力图与页脚口径说明。
+- **推理曲线与提前量**：`atlas-cockpit-app.js` 消费后端 `series`、`series_by_lead`、`leads`、`default_lead`、`live_steps`；固定验证下 V7 超短期 24 档默认 60 分钟、V33 中期 D+1～D+7 默认 D+4、V38 日前仅单一曲线，切换下拉只重用已返回结果并重绘，不重新提交 `champion_infer`；V7 模拟实时起报保留单次 24 步完整曲线；界面统一显示“导出时验证最大差”并注明为导出参考值而非独立实测。提交按 `task+model+target_day+fixed/live` 上下文隔离，校验轮询返回的 `job_id`，切换任务/模型/日期时延迟返回结果不会污染其他面板，切回原上下文可恢复。
+- **回归实测**（`scripts/verify_winddesk_webstyle.py` 的 `cockpit_suite` / `cockpit_view`，隔离临时工作区、Linux Chromium/Playwright 等效）：
+  - 入口：`/atlas.html` 点击 `#waCockpit` 到 `/atlas-cockpit.html`；1366×768 下左/中/右三栏并排且无横向溢出；黑底 `rgb(0,0,0)`、正文脱敏无真实站名/机号/坐标；1093×614 与 911×512 无横向溢出、控制台错误 0、失败请求 0、HTTP≥400 0。
+  - 验证回放与热力图：默认日前验证回放渲染曲线与 168 个逐小时误差热力色块，悬停色块更新读数；超短期回放 60→70 分钟、中期回放 D+4→D+2 重新加载曲线，热力图保持。
+  - 推理曲线：V7 固定 24 档默认 60→70 复用结果且曲线变化（导出时验证最大差 0.0007 kW）；V7 模拟实时 24 步（0.0004 kW，无拆分下拉）；V38 1,440 点（0.0061 kW）；V33 7 档默认 D+4→D+1 复用结果（0.0317 kW）且 `champion_infer` 请求计数不增加。
+  - 任务隔离：V7 提交后立即切日前，延迟返回的超短期结果不显示在日前面板；切回超短期恢复已运行曲线与下拉。
+- **交付与边界**：WebStyle 新包命名 `WindDesk-Tauri-WebStyle-win-x64-Cockpit.zip`（含外置 `候选模型/` 4 文件）；旧 `WindDesk-Tauri-WebStyle-win-x64-Models.zip` 与全部旧包保留不覆盖；`WindDesk-Tauri-OriginalStyle-win-x64-Models.zip` 保留。仍为 Linux 交叉构建与 Chromium 等效验证，未在 Windows 真机/WebView2 启动验收、未签名；仅 validation、`test_unlocked=false`、固定验证切片、无生产实时 SCADA、无 ONNX。

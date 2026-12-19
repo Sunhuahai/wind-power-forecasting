@@ -1214,6 +1214,263 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
     }
     context.close()
 
+def cockpit_suite(browser, base_url, workspace, report):
+    """Restored original black avionics three-column prediction main view."""
+    result = {}
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+
+    def wait_cockpit_ready():
+        page.wait_for_function(
+            "() => document.querySelector('#title')?.textContent.includes('回放') && "
+            "document.querySelector('#chart path') && "
+            "document.querySelectorAll('#matrix .heat i').length>=24",
+            timeout=30000,
+        )
+        page.wait_for_timeout(400)
+
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_selector('#waCockpit[href="/atlas-cockpit.html"]', timeout=10000)
+    page.click("#waCockpit")
+    page.wait_for_url("**/atlas-cockpit.html", timeout=15000)
+    wait_cockpit_ready()
+    check(page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(0, 0, 0)",
+          "cockpit view is not the black avionics surface")
+    check(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+          "cockpit view overflows horizontally")
+    assert_masked(page, workspace)
+    geometry = page.evaluate(
+        """() => {
+          const rect = sel => { const r = document.querySelector(sel).getBoundingClientRect();
+            return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height}; };
+          return {station: rect('#station'), center: rect('#center'), aside: rect('#aside'), matrix: rect('#matrix')};
+        }"""
+    )
+    check(geometry["station"]["right"] <= geometry["center"]["left"] + 2
+          and geometry["aside"]["left"] >= geometry["center"]["right"] - 2,
+          f"cockpit three-column layout not side-by-side: {geometry}")
+    check(geometry["station"]["width"] > 80 and geometry["center"]["width"] > 300
+          and geometry["aside"]["width"] > 80, f"cockpit columns collapsed: {geometry}")
+    check(page.locator("#matrix .heat i").count() >= 168, "cockpit validation replay heatmap missing")
+    first_heat = page.locator("#matrix .heat i[data-info]").first
+    heat_info = first_heat.get_attribute("data-info")
+    first_heat.hover()
+    page.wait_for_timeout(120)
+    check(heat_info in page.locator("#read").inner_text(),
+          f"cockpit heatmap hover did not update readout: {page.locator('#read').inner_text()}")
+    result["replay_day_ahead"] = {
+        "title": page.locator("#title").inner_text(),
+        "heat_cells": page.locator("#matrix .heat i").count(),
+        "heat_hover": heat_info,
+        "left_validation_days": "验证期日均准确率" in page.locator("#leftBottom").inner_text(),
+    }
+
+    # Ultra-short replay lead control must reload a different validation curve.
+    page.click('#nav button[data-task="ultra_short"]')
+    page.wait_for_function(
+        "() => !document.querySelector('#leadBox').hidden && "
+        "document.querySelector('#duration').textContent==='60 分钟' && "
+        "document.querySelector('#title').textContent.includes('超短期')", timeout=15000,
+    )
+    page.wait_for_timeout(300)
+    before_ultra = page.locator("#chart").inner_html()
+    page.click("#next")
+    page.wait_for_function(
+        "prev => document.querySelector('#duration').textContent==='70 分钟' && "
+        "document.querySelector('#chart').innerHTML !== prev", arg=before_ultra, timeout=15000,
+    )
+    check(page.locator("#matrix .heat i").count() >= 168, "ultra replay heatmap missing after lead change")
+    result["replay_ultra_leads"] = {"default": "60", "switched": "70", "curve_changed": True}
+
+    # Medium-term replay uses D+1..D+7 schedule chips.
+    page.click('#nav button[data-task="medium_term"]')
+    page.wait_for_function(
+        "() => !document.querySelector('#days').hidden && "
+        "document.querySelectorAll('#days button').length===7 && "
+        "document.querySelector('#days button.on').textContent==='D+4'", timeout=15000,
+    )
+    page.wait_for_timeout(300)
+    before_medium = page.locator("#chart").inner_html()
+    page.click('#days button[value="2"]')
+    page.wait_for_function(
+        "prev => document.querySelector('#days button.on').textContent==='D+2' && "
+        "document.querySelector('#chart').innerHTML !== prev", arg=before_medium, timeout=15000,
+    )
+    result["replay_medium_leads"] = {"chips": 7, "default": "D+4", "switched": "D+2", "curve_changed": True}
+
+    # V7 fixed inference: returned curve, 24 lead choices, reuse without rerun.
+    page.click('#nav button[data-task="ultra_short"]')
+    page.wait_for_timeout(300)
+    page.click('#modeSwitch button[data-mode="run"]')
+    page.wait_for_function(
+        "() => document.querySelector('#runInfer') && !document.querySelector('#runInfer').disabled && "
+        "document.querySelector('#choice').value==='2025-10-20'", timeout=15000,
+    )
+    infer_requests = []
+    page.on("request", lambda request: infer_requests.append(request.post_data or "")
+            if "/api/atlas" in request.url and '"champion_infer"' in (request.post_data or "") else None)
+    page.click("#runInfer")
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#rightBottom'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && p.querySelector('#inferLead') && "
+        "document.querySelector('#sub').textContent.includes('当前提前量 60 分钟') && "
+        "document.querySelector('#chart path'); }", timeout=60000,
+    )
+    page.wait_for_timeout(300)
+    check(page.locator("#inferLead option").count() == 24, "cockpit V7 fixed should expose 24 leads")
+    check(page.locator("#inferLead").input_value() == "60", "cockpit V7 fixed default lead should be 60")
+    check("导出时验证最大差 0.0007 kW" in page.locator("#sub").inner_text(),
+          f"cockpit V7 reference diff label missing: {page.locator('#sub').inner_text()}")
+    before_fixed = page.locator("#chart").inner_html()
+    calls_before = len(infer_requests)
+    page.select_option("#inferLead", "70")
+    page.wait_for_function(
+        "prev => document.querySelector('#sub').textContent.includes('当前提前量 70 分钟') && "
+        "document.querySelector('#chart').innerHTML !== prev", arg=before_fixed, timeout=10000,
+    )
+    check(len(infer_requests) == calls_before, "cockpit V7 lead switch reran inference instead of reusing result")
+    result["V7_fixed"] = {"leads": 24, "default": "60", "switched": "70", "curve_changed": True, "reused_result": True}
+
+    # V7 simulated live issue: single 24-step future curve, no lead split.
+    page.select_option("#choice", "2025-10-21")
+    page.wait_for_function(
+        "() => document.querySelector('#rightBottom').textContent.includes('模拟实时起报就绪') && "
+        "!document.querySelector('#runInfer').disabled", timeout=15000,
+    )
+    page.click("#runInfer")
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#rightBottom'), t=document.querySelector('#sub'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && p.textContent.includes('模拟实时起报') && "
+        "t && t.textContent.includes('未来 24 步') && t.textContent.includes('保留 24 步') && "
+        "!p.querySelector('#inferLead') && document.querySelector('#chart path'); }", timeout=60000,
+    )
+    check("导出时验证最大差 0.0004 kW" in page.locator("#sub").inner_text(),
+          f"cockpit V7 live reference diff label missing: {page.locator('#sub').inner_text()}")
+    check(page.locator("#matrix .heat i").count() >= 24, "cockpit V7 live hourly heatmap missing")
+    result["V7_simulated_live"] = {
+        "live_steps": 24, "no_lead_split": True,
+        "sub": page.locator("#sub").inner_text(),
+    }
+
+    # V38 day-ahead inference curve.
+    page.click('#nav button[data-task="day_ahead"]')
+    page.wait_for_function(
+        "() => document.querySelector('#runInfer') && !document.querySelector('#runInfer').disabled && "
+        "document.querySelector('#choice').value==='2026-04-19' && "
+        "document.querySelector('#title').textContent.includes('日前')", timeout=15000,
+    )
+    page.click("#runInfer")
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#rightBottom'), t=document.querySelector('#sub'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && "
+        "t && t.textContent.includes('导出时验证最大差 0.0061 kW') && document.querySelector('#chart path'); }",
+        timeout=60000,
+    )
+    page.wait_for_timeout(250)
+    check(not page.locator("#inferLead").count(), "cockpit V38 day-ahead should not show a multi-lead selector")
+    result["V38_day_ahead"] = {
+        "sub": page.locator("#sub").inner_text(),
+        "stats": page.locator("#stats").inner_text().replace("\n", " | "),
+        "chart_paths": page.locator("#chart path").count(),
+    }
+
+    # V33 medium-term inference curve with 7 leads, default D+4, switch to D+1 without rerun.
+    page.click('#nav button[data-task="medium_term"]')
+    page.wait_for_function(
+        "() => document.querySelector('#runInfer') && !document.querySelector('#runInfer').disabled && "
+        "document.querySelector('#choice').value==='2026-04-19' && "
+        "document.querySelector('#title').textContent.includes('中期七日')", timeout=15000,
+    )
+    page.click("#runInfer")
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#rightBottom'), t=document.querySelector('#sub'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && p.querySelector('#inferLead') && "
+        "t && t.textContent.includes('导出时验证最大差 0.0317 kW') && document.querySelector('#chart path'); }",
+        timeout=60000,
+    )
+    page.wait_for_timeout(250)
+    check(page.locator("#inferLead option").count() == 7, "cockpit V33 should expose 7 leads")
+    check(page.locator("#inferLead").input_value() == "4", "cockpit V33 default lead should be D+4")
+    before_medium_run = page.locator("#chart").inner_html()
+    calls_before = len(infer_requests)
+    page.select_option("#inferLead", "1")
+    page.wait_for_function(
+        "prev => document.querySelector('#sub').textContent.includes('当前提前日 D+1') && "
+        "document.querySelector('#chart').innerHTML !== prev", arg=before_medium_run, timeout=10000,
+    )
+    check(len(infer_requests) == calls_before, "cockpit V33 lead switch reran inference instead of reusing result")
+    result["V33_medium_term"] = {
+        "leads": 7, "default": "D+4", "switched": "D+1", "curve_changed": True,
+        "reused_result": True, "sub": page.locator("#sub").inner_text(),
+    }
+    recorder.assert_clean("cockpit full flow")
+
+    # Task isolation: an ultra-short submission finishing after switching to day-ahead
+    # must stay in its own context and not leak into the day-ahead panel.
+    page.goto(base_url + "/atlas-cockpit.html", wait_until="domcontentloaded")
+    wait_cockpit_ready()
+    install_fetch_wrapper(page)
+    set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "delay": 80}])
+    page.click('#nav button[data-task="ultra_short"]')
+    page.wait_for_function("() => document.querySelector('#title').textContent.includes('超短期')", timeout=15000)
+    page.wait_for_timeout(200)
+    page.click('#modeSwitch button[data-mode="run"]')
+    page.wait_for_function("() => document.querySelector('#runInfer') && !document.querySelector('#runInfer').disabled",
+                           timeout=15000)
+    page.click("#runInfer")
+    page.click('#nav button[data-task="day_ahead"]')
+    page.wait_for_function("() => (window.__championDone || 0) >= 1 && "
+                           "document.querySelector('#title').textContent.includes('日前')", timeout=30000)
+    page.wait_for_timeout(250)
+    day_title = page.locator("#title").inner_text()
+    day_right = page.locator("#rightBottom").inner_text()
+    check("可携带模型推理完成" not in day_right and "导出时验证最大差 0." not in day_right,
+          f"cockpit stale ultra-short result leaked into day-ahead panel: {day_right[:400]}")
+    check("日前预测试算" in day_title, f"cockpit day-ahead context title wrong: {day_title}")
+    page.click('#nav button[data-task="ultra_short"]')
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#rightBottom'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && p.querySelector('#inferLead') && "
+        "document.querySelector('#sub').textContent.includes('导出时验证最大差 0.0007 kW'); }",
+        timeout=15000,
+    )
+    result["task_isolation"] = {
+        "day_panel_clean": True,
+        "restored_ultra_short_result": page.locator("#sub").inner_text(),
+    }
+    recorder.assert_clean("cockpit task isolation")
+    context.close()
+
+    # Responsive check of the restored three-column main view.
+    responsive = {}
+    for vw, vh in ((1093, 614), (911, 512)):
+        vctx = browser.new_context(viewport={"width": vw, "height": vh})
+        vpage = vctx.new_page()
+        vr = Recorder(vpage)
+        vpage.goto(base_url + "/atlas-cockpit.html", wait_until="domcontentloaded")
+        vpage.wait_for_function(
+            "() => document.querySelector('#chart path') && document.querySelectorAll('#matrix .heat i').length>=24",
+            timeout=30000,
+        )
+        vpage.wait_for_timeout(350)
+        check(vpage.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(0, 0, 0)",
+              f"cockpit {vw}x{vh}: not black surface")
+        check(vpage.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+              f"cockpit {vw}x{vh}: horizontal overflow")
+        assert_masked(vpage, workspace)
+        vr.assert_clean(f"cockpit {vw}x{vh}")
+        responsive[f"{vw}x{vh}"] = {
+            "title": vpage.locator("#title").inner_text(),
+            "heat_cells": vpage.locator("#matrix .heat i").count(),
+            "overflow": False,
+        }
+        vctx.close()
+    result["responsive"] = responsive
+    report["cockpit_view"] = result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
@@ -1268,6 +1525,7 @@ def main() -> int:
                 race_suite(browser, base_url, workspace, report)
                 original_style_suite(browser, base_url, workspace, report)
                 model_management_suite(browser, base_url, candidate_models, report)
+                cockpit_suite(browser, base_url, workspace, report)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()
@@ -1292,6 +1550,15 @@ def main() -> int:
             "operations": sorted(report["operations"]),
             "race_regressions": sorted(report["race_regressions"]),
             "model_management": {"builtin": 6, "candidate": 4, "defaults_restored": True},
+            "cockpit_view": {
+                "V7_fixed": report["cockpit_view"]["V7_fixed"],
+                "V7_simulated_live": report["cockpit_view"]["V7_simulated_live"]["live_steps"],
+                "V38_day_ahead": report["cockpit_view"]["V38_day_ahead"]["sub"],
+                "V33_medium_term": report["cockpit_view"]["V33_medium_term"],
+                "task_isolation": report["cockpit_view"]["task_isolation"]["day_panel_clean"],
+                "replay_heatmap_cells": report["cockpit_view"]["replay_day_ahead"]["heat_cells"],
+                "responsive": sorted(report["cockpit_view"]["responsive"]),
+            },
             "database_isolation": report["database_isolation"],
             "champion": {k: v["max_abs_diff_kw"] for k, v in report["operations"]["champion"].items()},
             "output": str(args.output),

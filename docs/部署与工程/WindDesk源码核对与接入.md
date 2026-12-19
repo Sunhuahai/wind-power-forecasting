@@ -40,3 +40,9 @@ Windows 上用 64 位 CPython 3.14 安装生成目录的 requirements.txt，运�
 
 - 原版发布包外置 `候选模型/` 的四个原始 `.wdmodel`（`day-R3.wdmodel`、`ET-Local-R2.wdmodel`、`ultra-R3.wdmodel`、`XGB-Residual-R2.wdmodel`）已从原版附件仅提取到本地忽略目录 `runs/winddesk15/original/候选模型/`，不提交 git；重新打包时原样放入两版 Windows 包根目录 `候选模型/`，不嵌入 sidecar、不自动登记、不改变内置 6 个模型与默认值（超短期 `XGB-B`、日前 `ET-1`）。6+4 结构兼容、登记/导出/切换与恢复默认已回归。
 - 旧版数据库为 `%LOCALAPPDATA%\WindDesk\workspace.sqlite3`（历史示例 `%LOCALAPPDATA%\WindDesk-History-1.5\workspace.sqlite3`），增强版固定使用 `%LOCALAPPDATA%\WindDesk-Atlas\workspace.sqlite3`（历史示例 `%LOCALAPPDATA%\WindDesk-Atlas-History\workspace.sqlite3`），程序不会自动读写或迁移旧库。手动迁移前须退出新旧程序并备份旧库，再把旧 `workspace.sqlite3` 复制到对应 `WindDesk-Atlas` / `WindDesk-Atlas-History` 目录，不要同时运行新旧两版写入同一工作区。
+
+
+## 2026-12-20 原风迹航电三栏主视图恢复
+
+- WebStyle 保持 `/atlas.html` 的 12 个完整功能模块不变，同时新增独立可达的黑色航电三栏预测主视图 `/atlas-cockpit.html`（`deploy/winddesk/ui-atlas/atlas-cockpit.html`、`atlas-cockpit-app.js`），顶栏“航电三栏主视图”与三栏页“完整功能 12 模块 ↗”在同一黑色界面双向切换，不跳回蓝白界面。三栏页支持验证回放/提前量、热力图、V7/V38/V33 可携带推理曲线与全部已输出提前量复用、模拟单次起报 24 步和提交上下文隔离。
+- 回归已验证 V7 固定 24 档、V7 模拟实时 24 步、V38 与 V33 7 档曲线、验证回放 168 色块热力图、响应式与任务隔离；新 WebStyle Windows 包命名为 `WindDesk-Tauri-WebStyle-win-x64-Cockpit.zip`，旧包保留不覆盖。

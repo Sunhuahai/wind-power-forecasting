@@ -151,6 +151,8 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     for source_name, target_name in (
         ("ui-atlas/atlas.html", "atlas.html"),
         ("ui-atlas/atlas-app.js", "atlas-app.js"),
+        ("ui-atlas/atlas-cockpit.html", "atlas-cockpit.html"),
+        ("ui-atlas/atlas-cockpit-app.js", "atlas-cockpit-app.js"),
         ("ui-atlas/atlas-full.css", "atlas-full.css"),
         ("ui-atlas/atlas-instruments.js", "atlas-instruments.js"),
         ("ui-atlas/screen.css", "atlas-screen.css"),
@@ -301,6 +303,8 @@ def source_files(commit: str) -> dict[str, bytes]:
         "deploy/winddesk/server.py",
         "deploy/winddesk/ui-atlas/atlas.html",
         "deploy/winddesk/ui-atlas/atlas-app.js",
+        "deploy/winddesk/ui-atlas/atlas-cockpit.html",
+        "deploy/winddesk/ui-atlas/atlas-cockpit-app.js",
         "deploy/winddesk/ui-atlas/atlas-full.css",
         "deploy/winddesk/ui-atlas/atlas-instruments.js",
         "deploy/winddesk/ui-atlas/screen.css",
@@ -422,13 +426,14 @@ def build(args) -> dict:
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """ + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64-Models": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-Cockpit": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（FullLeadFix / Models）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（Cockpit / Models）
 与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
-所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；FullLeadFix 包含全部已输出提前量选择与复用、模拟单次起报 24 步、导出时验证最大差标注，以及延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
+顶栏“航电三栏主视图”进入 /atlas-cockpit.html：恢复原风迹航电三栏预测主视图（日前/超短期/中期七日、验证回放与提前量控制、三栏仪表、验证回放风速/误差热力图、V7/V38/V33 可携带推理曲线及不同提前量复用），与 12 个完整模块同属黑色航电视图并可互相切换，不跳回蓝白界面。
+所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；Cockpit 包含全部已输出提前量选择与复用、模拟单次起报 24 步、导出时验证最大差标注，以及延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
 “启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """ + CANDIDATE_NOTE).encode("utf-8-sig"),
@@ -462,7 +467,7 @@ def main() -> int:
     parser.add_argument("--candidate-models-dir", type=Path, default=DEFAULT_CANDIDATE_MODELS_DIR,
                         help="local ignored directory holding the four original 候选模型/*.wdmodel files")
     parser.add_argument("--only", choices=("all", "tauri", "webstyle", "originalstyle"), default="all",
-                        help="tauri: write only both new Tauri Models zips; keeps existing packages untouched")
+                        help="tauri: write only both new Tauri model zips; keeps existing packages untouched")
     args = parser.parse_args()
     result = build(args)
     report = args.build_root / "package-report.json"

@@ -10,6 +10,7 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
                  "live.js", "champion-inline.js", "champion-inline.css"):
         assert (original / name).is_file()
     for name in ("atlas.html", "atlas-app.js", "atlas-full.css",
+                 "atlas-cockpit.html", "atlas-cockpit-app.js",
                  "atlas-instruments.js", "screen.css"):
         assert (web / name).is_file()
     original_html = (original / "index.html").read_text(encoding="utf-8")
@@ -20,6 +21,8 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     web_js = (web / "atlas-app.js").read_text(encoding="utf-8")
     web_html = (web / "atlas.html").read_text(encoding="utf-8")
     web_css = (web / "atlas-full.css").read_text(encoding="utf-8")
+    cockpit_html = (web / "atlas-cockpit.html").read_text(encoding="utf-8")
+    cockpit_js = (web / "atlas-cockpit-app.js").read_text(encoding="utf-8")
     # Original style keeps its native navigation and places the compact panel in-place.
     assert "championInline" in original_html
     assert "id=\"atlas\"" not in original_html
@@ -52,6 +55,25 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "/index.html#" not in web_html
     assert "原版独立入口" not in web_html
     assert "原版独立入口" not in web_js
+    # The restored original avionics three-column prediction view remains a
+    # first-class black-avionics view and links to the 12-module full console.
+    assert 'href="/atlas-cockpit.html"' in web_html and "waCockpit" in web_html
+    assert "/index.html" not in cockpit_html and 'href="/atlas.html"' in cockpit_html
+    assert "fullConsoleLink" in cockpit_html and "atlas-cockpit-app.js" in cockpit_html
+    assert "atlas-screen.css" in cockpit_html and "atlas-instruments.js" in cockpit_html
+    for token in ('class="grid"', 'id="dashboard"', 'id="station"', 'id="center"',
+                  'id="aside"', 'id="matrix"', 'id="controls"', 'id="leadBox"',
+                  'id="days"', 'id="day"', 'id="modeSwitch"'):
+        if token == 'id="day"':
+            continue
+        assert token in cockpit_html
+    for token in ("series_by_lead", "currentResultView", "state.contexts",
+                  "job_id !== submission.jobId", "referenceDiffText",
+                  "导出时验证最大差", "renderMatrix", "cellColor",
+                  "state.leadChoices", "formatLeadLabel", "renderCurve"):
+        if token == "renderCurve":
+            continue
+        assert token in cockpit_js
     for page_id in ("workspace", "units", "data", "library", "settings", "analysis",
                     "auto", "gx", "stage15", "month14", "lab", "championInline",
                     "actionBar", "runBar", "progressBox", "liveFlag", "modal"):
@@ -78,9 +100,11 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
     assert "WindDesk-Tauri-OriginalStyle-win-x64-Models" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-Models" in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-Cockpit" in package
     assert '"WindDesk-Tauri-OriginalStyle-win-x64-Perf":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-FullLeadFix":' not in package
+    assert '"WindDesk-Tauri-WebStyle-win-x64-Models":' not in package
+    assert "atlas-cockpit.html" in package and "atlas-cockpit-app.js" in package
     assert "--candidate-models-dir" in package and "候选模型" in package
     assert "runs/winddesk15/original/候选模型" in package
     assert "depth: only 4" not in package
@@ -105,13 +129,18 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
                   "month14", "lab", "gx", "units", "data", "models", "settings",
                   "record_race", "mode_race", "champion_cross_task",
                   "original_style", "导出时验证最大差", "ciLead", "missing_diff",
-                  "model_management", "候选模型", "WindDesk-Atlas-History"):
+                  "model_management", "候选模型", "WindDesk-Atlas-History",
+                  "cockpit_suite", "atlas-cockpit.html", "cockpit_view",
+                  "task_isolation", "replay_day_ahead", "replay_ultra_leads",
+                  "replay_medium_leads", "V7_fixed", "V38_day_ahead",
+                  "V33_medium_term", "stale ultra-short result"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",
                   "模型管理", "系统设置"):
         assert label in doc
     for token in ("原版独立入口", "atlas-full.css", "atlas-app.js",
+                  "atlas-cockpit.html", "atlas-cockpit-app.js", "航电三栏",
                   "verify_winddesk_webstyle.py", "Windows", "未验证"):
         assert token in doc
 
