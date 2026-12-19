@@ -51,6 +51,8 @@
   const modelList = (task = state.task) => state.catalog?.models?.[task]?.models || []
   const selectedModel = () => modelList().find(m => m.id === state.model) || modelList().find(m => m.role === 'champion') || modelList()[0] || null
   const portableFor = (task = state.task) => state.catalog?.portable?.[task] || {}
+  const liveIssueFor = (task = state.task) => task === 'ultra_short'
+    ? (state.catalog?.portable?.[task]?.live_issue || null) : null
   const inputStatusFor = (task = state.task) => state.catalog?.inputs?.[task] || {}
   const recallFor = (task = state.task) => state.catalog?.recommendations?.[task] || null
 
@@ -105,8 +107,12 @@
     if (state.mode === 'replay') dates = replayDates()
     else {
       const portable = portableFor()
-      dates = portable?.available && portable.target_day
-        ? [portable.target_day, ...dateRange(state.task).filter(d => d !== portable.target_day)]
+      const live = liveIssueFor()
+      const fixed = portable?.available && portable.target_day ? [portable.target_day] : []
+      const liveDays = live?.target_day && !fixed.includes(live.target_day) ? [live.target_day] : []
+      const prefix = [...fixed, ...liveDays]
+      dates = prefix.length
+        ? [...prefix, ...dateRange(state.task).filter(d => !prefix.includes(d))]
         : dateRange(state.task)
     }
     state.dates = dates
@@ -229,7 +235,11 @@
     }
     switches('algorithm', options, active)
     const dateSel = $('choice')
-    dateSel.innerHTML = state.dates.map(d => `<option value="${esc(d)}" ${d === state.date ? 'selected' : ''}>${esc(d)}</option>`).join('')
+    const liveRun = state.mode === 'run' ? liveIssueFor() : null
+    dateSel.innerHTML = state.dates.map(d => {
+      const suffix = liveRun && d === liveRun.target_day ? `（模拟实时起报 ${String(liveRun.issue_at || '').slice(11)}）` : ''
+      return `<option value="${esc(d)}" ${d === state.date ? 'selected' : ''}>${esc(d + suffix)}</option>`
+    }).join('')
     dateSel.disabled = !state.dates.length
     $('modeSwitch').querySelectorAll('button').forEach(b => b.className = b.dataset.mode === state.mode ? 'on' : '')
   }
@@ -332,8 +342,13 @@
     if (model.role === 'baseline' || model.role === 'comparison') {
       return {name:model.name, degraded:true, reason:'对照/基线算法仅用于验证回放，不作为在线主力推理'}
     }
+    const live = liveIssueFor()
     if (model.available && portable.available && portable.target_day === state.date) {
       return {name:model.name, degraded:false, reason:'可携带权重、变换与该目标日输入切片校验通过，无需训练库或数据库', portable_ready:true}
+    }
+    if (model.available && portable.available && live && live.target_day === state.date) {
+      return {name:model.name, degraded:false,
+        reason:'模拟实时起报输入切片校验通过（历史逐机 SCADA+NWP，无未来实测，未来 24 步），无需训练库或数据库', portable_ready:true, simulated_live:true}
     }
     const why = []
     if (!portable.available) why.push(portable.reason || '尚未导出可携带权重/变换制品')
@@ -423,14 +438,19 @@
     const input = inputStatusFor()
     const rec = recallFor()
     const cal = model?.calibration
+    const live = liveIssueFor()
+    const liveDay = Boolean(state.task === 'ultra_short' && live && live.target_day === state.date)
+    const currentResult = state.portableResults[state.task]
+    const resultIsLive = Boolean(currentResult && (currentResult.mode === 'portable_db_free_simulated_live_issue' || currentResult.issue_at))
     const panelLabel = state.mode === 'replay'
       ? '验证集回放（冻结历史）'
-      : state.portableResults[state.task] ? '可携带主力推理（无训练库/无数据库）'
+      : currentResult ? (resultIsLive ? '模拟实时起报推理（历史SCADA+NWP，无未来实测）' : '可携带主力推理（无训练库/无数据库）')
       : state.output ? '轻量 GFS 后备试算（未调用主力）' : '尚未运行面板推理'
     const statusLabel = state.mode === 'replay'
       ? '回放口径（非在线预测）'
-      : state.portableResults[state.task] ? '可携带主力推理完成'
+      : currentResult ? (resultIsLive ? '模拟实时起报完成 · 未来 24 步' : '可携带主力推理完成')
       : state.output ? '降级：当前展示轻量后备'
+      : liveDay ? '模拟实时起报就绪（历史SCADA+NWP，无未来实测）'
       : decision.degraded ? '降级：主力可携带制品未就绪' : '可携带主力就绪（尚未运行）'
 
     $('side').innerHTML = '模型可信度' + micro('TRUST')
@@ -449,10 +469,9 @@
     $('list').innerHTML = list
 
     const portableText = portable.available
-      ? `已校验 · 覆盖 ${portable.target_day || '未知日期'}`
+      ? `已校验 · 覆盖 ${portable.target_day || '未知日期'}${live ? ' · 模拟起报 ' + live.target_day : ''}`
       : (portable.reason || '尚未导出可携带权重/变换制品')
-    const canInfer = model?.role === 'champion' && portable.available && portable.target_day === state.date
-    const currentResult = state.portableResults[state.task]
+    const canInfer = model?.role === 'champion' && portable.available && (portable.target_day === state.date || liveDay)
     let html = `<div class="row"><h2>模型与降级${micro('MODEL / DEGRADE')}</h2><span class="${decision.degraded && state.mode !== 'replay' && !state.portableResults[state.task] ? 'warn' : 'status'}">${esc(state.mode === 'replay' ? '回放' : decision.degraded && !state.portableResults[state.task] ? '降级' : '本地')}</span></div>`
     html += `<div class="at-kv"><span>当前选择</span><b>${esc(model?.name || '—')}</b></div>`
     html += `<div class="at-kv"><span>面板实际采用</span><b>${esc(panelLabel)}</b></div>`
@@ -460,13 +479,17 @@
     html += `<div class="at-kv"><span>状态</span><b class="${state.mode === 'replay' || currentResult ? 'at-ok' : 'at-warn'}">${esc(statusLabel)}</b></div>`
     html += `<div class="at-kv"><span>原因</span><b>${esc(decision.reason)}</b></div>`
     html += `<div class="at-kv"><span>验证目标日</span><b>${esc(state.date || '—')}</b></div>`
-    html += `<div class="at-kv"><span>固定验证切片</span><b class="${portable.available && portable.target_day === state.date ? 'at-ok' : 'at-warn'}">${portable.available && portable.target_day === state.date ? '就绪（固定历史验证）' : '未导出 / 不可用'}</b></div>`
+    const fixedReady = portable.available && portable.target_day === state.date
+    const liveReady = portable.available && liveDay
+    html += `<div class="at-kv"><span>${liveDay ? '模拟实时起报切片' : '固定验证切片'}</span><b class="${fixedReady || liveReady ? 'at-ok' : 'at-warn'}">${liveReady ? '就绪（历史SCADA+NWP，无未来实测 · 未来 24 步）' : fixedReady ? '就绪（固定历史验证）' : '未导出 / 不可用'}</b></div>`
     html += `<div class="at-kv"><span>当前实时采集 D+1</span><b>${esc(input.nwp_sync?.target_day ? (input.nwp_sync.target_day + ' · ' + (input.nwp_sync.ok ? '七源齐备' : '未齐备') + ' · 未接入实时特征切片') : '未发现七源账本')}</b></div>`
     html += `<div class="at-note">${esc(state.mode === 'replay'
       ? '当前展示固定验证目标的冻结回放，与实时预测分离；它不读取未来实测标签。'
-      : (portable.available && portable.target_day === state.date
-        ? '当前为固定历史验证目标日与验证输入切片；它不等同于实时预测，也不读取未来实测标签。'
-        : '当前没有该目标日的可携带主力输入切片；只展示后备试算或等待导出，不宣称完成实时主力预测。'))}</div>`
+      : liveDay
+        ? `当前为模拟实时起报：历史逐机 SCADA+NWP 因果输入构建到未来 24 步，起报后实测/参考均置空；未接入现场实时 SCADA，不等同于生产实时预测。`
+        : (portable.available && portable.target_day === state.date
+          ? '当前为固定历史验证目标日与验证输入切片；它不等同于实时预测，也不读取未来实测标签。'
+          : '当前没有该目标日的可携带主力输入切片；只展示后备试算或等待导出，不宣称完成实时主力预测。'))}</div>`
     html += `<div class="at-actions">`
     if (state.mode === 'run') {
       html += `<button type="button" class="at-btn primary" id="runInfer" ${canInfer ? '' : 'disabled'}>${model?.role === 'champion' ? '运行可携带主力推理' : '选择主力模型后可运行'}</button>`
@@ -545,10 +568,12 @@
   async function startPortable() {
     const model = selectedModel()
     const portable = portableFor()
+    const live = liveIssueFor()
+    const liveMode = Boolean(model && model.role === 'champion' && model.available && portable.available && live && live.target_day === state.date)
     if (!model || model.role !== 'champion') { state.error = '请选择主力模型后再运行可携带推理'; render(); return }
-    if (!portable.available || portable.target_day !== state.date) {
+    if (!portable.available || (portable.target_day !== state.date && !liveMode)) {
       state.error = portable.available
-        ? `可携带制品覆盖 ${portable.target_day || '未知日期'}，当前目标日未导出输入切片`
+        ? `可携带制品覆盖 ${portable.target_day || '未知日期'}${live ? ' / 模拟起报 ' + live.target_day : ''}，当前目标日未导出输入切片`
         : (portable.reason || '尚未导出自有可信权重与变换制品')
       render(); return
     }
@@ -577,6 +602,9 @@
               series: result.series,
               comparison: state.job.comparison || result.comparison || null,
               target_day: result.target_day || state.date,
+              mode: result.mode || (state.job.comparison || result.comparison || {}).mode || null,
+              issue_at: result.issue_at || (state.job.comparison || result.comparison || {}).issue_at || null,
+              future_steps: result.future_steps || (state.job.comparison || result.comparison || {}).future_steps || null,
             }
           }
         } else if (state.job.state === 'error') {
@@ -793,12 +821,15 @@
         : (state.loadingReplay ? '正在读取验证回放…' : '暂无验证回放数据')
       if (!row && !state.loadingReplay) $('title').textContent = `${info.label}验证回放`
     } else if (portable) {
-      $('title').innerHTML = `${esc(portable.target_day || state.date)} ${esc(info.label)}可携带推理`
+      const liveResult = portable.mode === 'portable_db_free_simulated_live_issue' || Boolean(portable.issue_at)
+      $('title').innerHTML = `${esc(portable.target_day || state.date)} ${esc(info.label)}${liveResult ? '模拟实时起报' : '可携带推理'}`
       $('models').innerHTML = modelList().map(m =>
         `<button type="button" data-model="${esc(m.id)}" aria-pressed="${state.algo === m.id}" class="${state.algo === m.id ? 'on' : ''}"><span>${esc(m.name)}</span> ${roleLabel[m.role] || ''}</button>`
       ).join('')
-      $('heading').innerHTML = '可携带主力推理' + micro('PORTABLE DB-FREE')
-      $('sub').textContent = `十机合计 · MW · 无训练库/无数据库 · 验证输入切片固定历史 · 验证最大差 ${fmt(portable.comparison?.max_abs_diff_kw, 4)} kW`
+      $('heading').innerHTML = (liveResult ? '模拟实时起报（未来 24 步）' : '可携带主力推理') + micro(liveResult ? 'SIMULATED LIVE ISSUE' : 'PORTABLE DB-FREE')
+      $('sub').textContent = liveResult
+        ? `起报 ${String(portable.issue_at || '').slice(0, 16)} · 历史逐机SCADA+NWP因果输入 · 无未来实测 · 未来 ${portable.future_steps || 24} 步 × 10 机 · 验证参考差 ${fmt(portable.comparison?.max_abs_diff_kw, 4)} kW`
+        : `十机合计 · MW · 无训练库/无数据库 · 验证输入切片固定历史 · 验证最大差 ${fmt(portable.comparison?.max_abs_diff_kw, 4)} kW`
     } else if (output) {
       $('title').innerHTML = `${esc(output.target_day || state.date)} ${esc(info.label)}后备试算`
       $('models').innerHTML = modelList().map(m =>
@@ -830,9 +861,12 @@
     renderStats()
     renderLegend()
     drawChart()
+    const resultLive = Boolean(state.mode === 'run' && portable && (portable.mode === 'portable_db_free_simulated_live_issue' || portable.issue_at))
     $('note').textContent = state.mode === 'replay'
       ? '历史验证回放：共同完整日对齐，原生 10 分钟研究代理口径；非正式场站考核，不代表实时预测。'
-      : '预测试算：仅在固定历史验证切片校验通过后展示可携带主力推理；后备试算明确降级，不冒称主力结果。'
+      : resultLive
+        ? '模拟实时起报：用历史逐机 SCADA + NWP 在验证窗内按真实起报时刻构建因果输入，未来实测与实测参考置空；未接入现场实时 SCADA，不等同生产实时预测。'
+        : '预测试算：仅在固定历史验证切片校验通过后展示可携带主力推理；后备试算明确降级，不冒称主力结果。'
     $('foot').textContent = state.mode === 'replay'
       ? `共同完整日 ${state.dates.length} 天 · 仅验证窗 · 未读取测试集`
       : '本机 WindDesk 服务 · 历史/实时分离 · 演示仅遮罩显示'
@@ -900,10 +934,12 @@
     $('mission').innerHTML = `TASK <b>${esc(info.label)}</b>　·　${state.mode === 'replay' ? '验证目标日' : '试算目标日'} <b>${esc(state.date || '—')}</b>` +
       (state.workspace?.demo ? '　·　' + esc(station) : '')
     const portable = state.portableResults[state.task]
+    const liveResult = Boolean(portable && (portable.mode === 'portable_db_free_simulated_live_issue' || portable.issue_at))
     const degrade = state.mode === 'run' && !portable && !state.output
     const badgeText = state.error ? '本地服务异常' : state.mode === 'replay'
       ? (state.loadingReplay ? '载入验证回放…' : '验证回放 · 冻结历史')
-      : portable ? '可携带主力推理完成' : state.output ? '轻量 GFS 后备 · 降级' : degrade ? '降级 · 未就绪' : '预测试算'
+      : portable ? (liveResult ? '模拟实时起报完成 · 未来 24 步' : '可携带主力推理完成')
+      : state.output ? '轻量 GFS 后备 · 降级' : degrade ? '降级 · 未就绪' : '预测试算'
     $('badge').className = 'badge ' + (state.error || (state.mode === 'run' && !portable && !state.output) ? 'warn' : '')
     $('badge').textContent = badgeText
   }

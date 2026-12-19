@@ -117,11 +117,13 @@ def refresh_candidate(source_candidate: Path, destination: Path):
             target_dir = destination / rel
             target_dir.mkdir(parents=True, exist_ok=True)
             for name in ("metadata.json", "stats.npz", "weights.npz", "manifest.json",
-                         "input_validation_slice.npz"):
+                         "input_validation_slice.npz", "input_live_issue.npz", "input_live_issue.json"):
                 if (source / name).is_file():
                     shutil.copyfile(source / name, target_dir / name)
             entry.update(artifact_rel=rel, input_rel="input_validation_slice.npz",
                          input_sha256=status.get("input_sha256"))
+            if status.get("live_issue"):
+                entry["live_issue"] = status["live_issue"]
             comparison_file = source / "validation_reference.json"
             if comparison_file.is_file():
                 entry["validation_reference"] = json.loads(comparison_file.read_text(encoding="utf-8"))
@@ -223,6 +225,8 @@ def source_files(commit: str) -> dict[str, bytes]:
         "scripts/champion_infer.py",
         "scripts/export_champion_artifacts.py",
         "scripts/build_winddesk_sidecar.py",
+        "scripts/build_v7_live_input.py",
+        "src/windpower/fleet/transformer_network.py",
         "scripts/build_winddesk_tauri_windows.sh",
         "scripts/package_winddesk_champion.py",
         "scripts/build_winddesk_extension.py",

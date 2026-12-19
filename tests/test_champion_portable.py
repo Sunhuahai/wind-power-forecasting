@@ -96,3 +96,84 @@ def test_features_only_use_strictly_past_rows_for_each_issue():
     h2, c2, w2, l2, cap2 = portable._build_ultra_features(meta, stats, changed, issues, idx)
     assert np.array_equal(history[0], h2[0]) and np.array_equal(latest[0], l2[0])
     assert np.array_equal(clock[0], c2[0]) and np.array_equal(wind[0], w2[0]) and np.array_equal(capacity, cap2)
+
+
+DAY_ARTIFACT = Path("runs/champion_portable/day_ahead")
+MEDIUM_ARTIFACT = Path("runs/champion_portable/medium_term")
+
+
+@pytest.mark.skipif(not (DAY_ARTIFACT / "weights.npz").is_file(),
+                    reason="local exported V38 day-ahead portable artifact not present")
+def test_ported_v38_matches_frozen_validation_without_database(tmp_path, monkeypatch):
+    import polars as pl
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://offline:offline@127.0.0.1:1/offline")
+    output = tmp_path / "day.parquet"
+    summary = portable.predict_artifact(DAY_ARTIFACT, DAY_ARTIFACT / "input_validation_slice.npz", output)
+    assert summary["task"] == "day_ahead" and summary["target_day"] == "2026-04-19"
+    assert summary["rows"] == 1440
+    assert summary["site_wind_local_max_diff"]["d1"] < 1e-8
+    frozen = pl.read_parquet("runs/v38_d1_01_season_upwind_timexer/predictions.parquet").filter(
+        (pl.col("split") == "validation") & (pl.col("valid_at").dt.date() == __import__("datetime").date(2026, 4, 19))
+    )
+    portable_frame = pl.read_parquet(output)
+    joined = frozen.join(portable_frame, on=["turbine", "valid_at"], how="inner", validate="1:1",
+                         suffix="_portable")
+    assert joined.height == frozen.height == portable_frame.height == 1440
+    diff = joined.select((pl.col("prediction_kw_portable") - pl.col("prediction_kw")).abs().max()).item()
+    assert diff < 0.02
+
+
+@pytest.mark.skipif(not (MEDIUM_ARTIFACT / "weights.npz").is_file(),
+                    reason="local exported V33 medium-term portable artifact not present")
+def test_ported_v33_all_leads_match_frozen_validation_without_database(tmp_path, monkeypatch):
+    import polars as pl
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://offline:offline@127.0.0.1:1/offline")
+    output = tmp_path / "medium.parquet"
+    summary = portable.predict_artifact(MEDIUM_ARTIFACT, MEDIUM_ARTIFACT / "input_validation_slice.npz", output)
+    assert summary["task"] == "medium_term" and summary["leads"] == [1, 2, 3, 4, 5, 6, 7]
+    assert summary["rows"] == 10080
+    assert summary["site_wind_local_max_diff"]["l4"] < 1e-8
+    frozen = pl.read_parquet("runs/v33_med_01_d4_oof_weights/predictions.parquet").filter(
+        (pl.col("split") == "validation") & (pl.col("valid_at").dt.date() == __import__("datetime").date(2026, 4, 19))
+    )
+    portable_frame = pl.read_parquet(output)
+    joined = frozen.join(portable_frame, on=["turbine", "valid_at", "lead"], how="inner", validate="1:1",
+                         suffix="_portable")
+    assert joined.height == frozen.height == portable_frame.height == 10080
+    for lead in range(1, 8):
+        part = joined.filter(pl.col("lead") == lead)
+        assert part.height == 1440
+        diff = part.select((pl.col("prediction_kw_portable") - pl.col("prediction_kw")).abs().max()).item()
+        assert diff < 0.05
+
+
+LIVE_INPUT = ARTIFACT / "input_live_issue.npz"
+
+
+@pytest.mark.skipif(not LIVE_INPUT.is_file(),
+                    reason="local simulated-live V7 input slice not present")
+def test_simulated_live_v7_causal_input_matches_frozen_issue_without_future(tmp_path, monkeypatch):
+    import polars as pl
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://offline:offline@127.0.0.1:1/offline")
+    with np.load(LIVE_INPUT, allow_pickle=False) as data:
+        issue_index = list(data["time"]).index(str(data["issue_time"][0]))
+        assert issue_index == 144
+        for name in ("power", "nacelle"):
+            assert np.isnan(data[name][issue_index:]).all()
+        for name in ("gfs_reference", "ifs_reference"):
+            assert np.isfinite(data[name][issue_index]).all()
+            assert np.isnan(data[name][issue_index + 1:]).all()
+    output = tmp_path / "live.parquet"
+    summary = portable.predict_artifact(ARTIFACT, LIVE_INPUT, output)
+    assert summary["rows"] == 240 and summary["target_day"] == "2025-10-21"
+    live = pl.read_parquet(output)
+    frozen = pl.read_parquet("runs/v7_us_01_ifs_spatial_3x3_rolling/predictions.parquet").filter(
+        (pl.col("split") == "validation")
+        & (pl.col("issued_at").dt.date() == __import__("datetime").date(2025, 10, 21))
+        & (pl.col("issued_at").dt.hour() == 12) & (pl.col("issued_at").dt.minute() == 0)
+    )
+    joined = frozen.select(["turbine", "valid_at", "lead", "prediction_kw"]).join(
+        live, on=["turbine", "valid_at", "lead"], how="inner", validate="1:1")
+    assert joined.height == frozen.height == live.height == 240
+    diff = joined.select((pl.col("prediction_kw_right") - pl.col("prediction_kw")).abs().max()).item()
+    assert diff < 0.002

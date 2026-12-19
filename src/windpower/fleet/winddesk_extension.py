@@ -114,20 +114,37 @@ def _portable_module():
         return None
 
 
-def _series_from_csv(path: Path, lead_minutes: int = 60) -> dict:
+def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 60,
+                     *, live_issue: bool = False) -> dict:
     import csv
     from datetime import datetime
+    lead = lead_minutes if task == "ultra_short" else (4 if task == "medium_term" else 0)
     by_time = {}
     with path.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
-            if int(row["lead"]) != lead_minutes:
+            if not live_issue and int(row["lead"]) != lead:
                 continue
             stamp = datetime.strptime(row["valid_at"], "%Y-%m-%d %H:%M:%S")
             by_time[stamp] = by_time.get(stamp, 0.0) + float(row["prediction_kw"])
     stamps = sorted(by_time)
-    return {"lead_minutes": lead_minutes, "labels": [s.strftime("%H:%M") for s in stamps],
-            "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
-            "note": "十机合计，可携带权重在验证输入切片上的实际新推理"}
+    if task == "ultra_short" and live_issue:
+        return {"aggregation": "future_24_steps",
+                "labels": [s.strftime("%H:%M") for s in stamps],
+                "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
+                "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
+    if task == "ultra_short":
+        return {"lead_minutes": lead, "labels": [s.strftime("%H:%M") for s in stamps],
+                "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
+                "note": "十机合计，可携带权重在验证输入切片上的实际新推理"}
+    hourly = {}
+    for stamp in stamps:
+        hour = stamp.replace(minute=0, second=0, microsecond=0)
+        hourly.setdefault(hour, []).append(by_time[stamp])
+    hours = sorted(hourly)
+    return {"lead": lead, "aggregation": "hourly_mean",
+            "labels": [s.strftime("%H:%M") for s in hours],
+            "values_mw": [round(sum(hourly[s]) / len(hourly[s]) / 1000.0, 4) for s in hours],
+            "unit": "MW", "note": "十机合计小时均值，可携带权重在验证输入切片上的实际新推理"}
 
 
 def _start_champion_infer(params: dict):
@@ -165,15 +182,19 @@ def _start_champion_infer(params: dict):
                 "mode": "portable_db_free"}
     catalog = _packaged_catalog()
     portable = (catalog.get("portable") or {}).get(task) or {}
-    if not portable.get("available") or portable.get("target_day") != target.isoformat():
+    live = portable.get("live_issue") or {}
+    live_mode = bool(task == "ultra_short" and live.get("target_day") == target.isoformat())
+    if not portable.get("available") or (portable.get("target_day") != target.isoformat() and not live_mode):
         reason = portable.get("reason") or "当前内部包未包含该任务/目标日的可携带权重与输入切片"
         raise ValueError("可携带主力推理未就绪：" + reason)
     module = _portable_module()
-    if module is None or task != "ultra_short":
-        raise ValueError("当前内部包仅随附 V7 超短期 NumPy 可携带推理运行时；其他任务仍明示降级")
+    if module is None:
+        raise ValueError("当前内部包缺少 NumPy 可携带推理运行时")
     base = Path(__file__).resolve().parent.parent
     artifact = base / portable["artifact_rel"]
-    input_slice = artifact / portable.get("input_rel", "input_validation_slice.npz")
+    input_name = live.get("input_file", "input_live_issue.npz") if live_mode else portable.get(
+        "input_rel", "input_validation_slice.npz")
+    input_slice = artifact / input_name
     if not input_slice.is_file():
         raise ValueError("当前内部包缺少该目标日的输入特征切片")
     with _JOB_LOCK:
@@ -185,15 +206,28 @@ def _start_champion_infer(params: dict):
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             output_csv = out_dir / "portable_predictions.csv"
-            summary = module.predict_ultra(artifact, input_slice, output_csv)
-            series = _series_from_csv(output_csv)
-            expected = portable.get("validation_reference") or {}
-            comparison = {"task": task, "target_day": target.isoformat(), "mode": "portable_db_free",
+            summary = module.predict_artifact(artifact, input_slice, output_csv)
+            series = _series_from_csv(output_csv, task=task, live_issue=live_mode)
+            expected = ((live.get("validation_reference") or {}) if live_mode
+                        else (portable.get("validation_reference") or {}))
+            mode = "portable_db_free_simulated_live_issue" if live_mode else "portable_db_free"
+            comparison = {"task": task, "target_day": target.isoformat(), "mode": mode,
                           "samples": summary.get("rows"), "artifact": portable["artifact_rel"],
                           "database_required": False, "training_required": False,
+                          "comparison_source": "export_validation_reference",
+                          "max_abs_diff_kw": expected.get("max_abs_diff_kw"),
+                          "leads": summary.get("leads"),
+                          "by_lead": expected.get("by_lead"),
                           "validation_reference": expected}
+            if live_mode:
+                comparison.update(issue_at=live.get("issue_at"), no_live_site_feed=True,
+                                  future_steps=live.get("future_steps"))
             result = {"task": task, "target_day": target.isoformat(), "rows": summary.get("rows"),
-                      "series": series, "mode": "portable_db_free", "validation_reference": expected}
+                      "series": series, "mode": mode, "leads": summary.get("leads"),
+                      "comparison": comparison, "validation_reference": expected}
+            if live_mode:
+                result.update(issue_at=live.get("issue_at"), no_live_site_feed=True,
+                              future_steps=live.get("future_steps"))
             with _JOB_LOCK:
                 _JOBS[job_id].update(state="done", comparison=comparison, result=result)
         except Exception as exc:

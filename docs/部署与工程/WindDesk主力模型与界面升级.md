@@ -29,7 +29,7 @@
 - `scripts/champion_infer.py --task <ultra_short|day_ahead|medium_term> --target <YYYY-MM-DD> --out <dir>` 会生成只改验证目标日（保留原训练窗与原冻结测试切点）的临时配置，调用原实验入口实际训练并推理目标日，输出 `comparison.json`。已实跑 V7 `--target 2025-10-20`，结果为上述 0.000597 kW 单日对照。
 - **V7 原始输入与因果边界**：运行时输入可选 `target_day` 覆盖目标日，但必须晚于冻结验证基线日；特征构造仅对每个起报取 `lag≥1` 的历史功率/机舱风速与起报时刻已发布的气象/参考风，实测测试已验证把起报时刻之后的未来功率/机舱实测扰动为零后，该起报特征逐位不变。固定历史验证（2025-10-20 验证切片）与可输入的新日期预测在 UI/元数据中分别标注；实时新日期仍需外部原始 NWP→18 通道气象特征切片与逐机 SCADA 输入构建器，当前未接入全量实时采集，不能把固定验证切片当作实时预测。
 - **可携带权重推理（V7 已端到端打通）**：`scripts/export_champion_artifacts.py` 从原训练窗训练并导出 `weights.npz`（NumPy allow_pickle=False）+ `stats.npz`（wind/physical 标准化器、容量）+ `metadata.json`（结构、lags、horizons、alpha、时间/单位 schema）+ 输入切片，并写入 SHA-256 `manifest.json`。运行时 `windpower.fleet.champion_portable` 只加载经可信来源/校验和确认的制品，拒绝任意反序列化；在**未连接数据库、无训练流程、无 PyTorch** 的进程中，仅靠 NumPy 从带时间戳的合法输入切片完成 V7 推理（约 0.3–0.5 s），输出 34,560 个验证目标点；与冻结 `predictions.parquet` 逐点最大差 **0.000732 kW**（约 0.7 W，NumPy/Torch 浮点舍入），无缺失点。输入配方：连续十分钟北京时间 `power/nacelle/gfs_reference/ifs_reference` 历史（含最大 144 步滞后）与起报时刻 `weather` 特征切片；无需实时现场 SCADA 或训练库，但新业务日期仍需对应来源切片与权限。
-- **限制（如实记录）**：V38 日前与 V33 中期目前仅完成原配置验证复跑与逐点 0 kW 对齐，尚未导出可携带权重/变换与输入切片；未做 ONNX 转换。缺可携带制品时界面明确降级为后备并禁止宣称主力可用，不能把“完整复跑验证”当作在线可交付推理。Python sidecar 保持数值一致优先。
+- **2026-12-20 更新（详见第 9 节）**：V38 日前与 V33 中期均已实际完成 train-only 融合权重/模型参数/标准化/融合状态导出与 NumPy 无库推理；V38 目标验证日 2026-04-19 共 1,440 点最大差 0.0061 kW，V33 同目标日 D+1～D+7 共 10,080 点最大差 0.0317 kW（各提前日均 <0.032 kW），site wind 局部修正复算差 0.0；仍为单目标日固定验证切片，未做 ONNX 转换。
 - 输入状态会检查对应快照与本地数据库覆盖：本机验证窗输入齐备；当前 2026-12 七源气象缓存只有近期 NWP，且逐机 SCADA 归档止于 2026-10-19（测试期锁定），因此当前/次日真实场站新数据推理会明确提示缺输入，不能把冻结验证快照当作实时输入。
 - 缺输入/权重不可用时的降级：保留原 WindDesk 的轻量 GFS 梯度树/样条试算作为后备，界面明示“面板实际采用=轻量 GFS 后备试算（未调用主力）”“可携带权重未导出/覆盖日期”“降级原因/数据时间”；V7 可携带推理完成后才显示“可携带主力推理完成”。没有历史样本时不输出虚假概率。
 - 交付演示模式与截图脱敏：`atlas.js` 检测 `/api/workspace` 的 `demo=true` 时仅对页面文本做展示遮罩（真实站名→示范风电场，机号→机组01…，坐标→已隐藏），不改内部数据库/台账/API 数据；真实内部台账保持原值。
@@ -86,7 +86,7 @@ uv run python scripts/package_winddesk_champion.py
 
 ## 7. 已知未完成/阻塞
 
-1. V7 超短期已完成可携带权重/标准化变换/状态导出与无数据库/无训练/无 PyTorch 的 NumPy 端到端推理（34,560 点对冻结验证最大差 0.000732 kW）；V38 日前与 V33 中期仍仅完成验证复跑 0 kW 对齐，尚未导出可携带制品（受本轮工时限制仍未完成，UI 明确显示降级）；三套均未做 ONNX 转换。
+1. V7/V38/V33 均已导出可携带权重/标准化/融合状态并完成 NumPy 无数据库/无训练/无 PyTorch 独立推理（详见第 9 节）；V38/V33 当前固定验证目标日为 2026-04-19，V33 覆盖全部 7 个提前日，新目标日仍需运行导出脚本构建对应因果输入切片；三套均未做 ONNX 转换。
 2. 当前未授权新日期的实时逐机 SCADA 与多源历史对齐缓存缺失，实时路径只能给出可操作缺源提示并降级到原软件模型。
 3. Windows 兼容版 EXE 已用 .NET 编译器交叉构建并校验嵌入清单/资源，但未在 Windows 真机启动；Tauri 2 `cargo check --target x86_64-pc-windows-gnu` 已实际尝试（日志 `runs/winddesk15/tauri_check_online.log`），需 Windows WebView2 与系统链接库才能最终生成窗口程序。
 4. macOS/Linux 新版本与旧 WindAtlas 新包按最新范围不产出；旧包保持原样。
@@ -99,4 +99,31 @@ uv run python scripts/package_winddesk_champion.py
 - **网页风格 `WindDesk-Tauri-WebStyle-win-x64.zip`**：入口 `/atlas.html` 直接复用 `deploy/fleet-dashboard/screen.css` 与 `instruments.js` 的黑色航电三栏布局、顶栏、功率折线、细弧仪表、白色方块条、单色风速/误差热力矩阵与交互，直接调用本机 WindDesk `/api/atlas` 与 `/api/workspace`，并保留顶部“原版界面 ↗”返回完整原版工作台。`deploy/winddesk/ui-atlas/` 仅放布局适配与 API 绑定，不复制算法或数据。
 - 两个外壳统一读取 `WINDDESK_UI=atlas` 或同目录 `ui_mode_atlas` 标记切换入口；`WINDDESK_PROFILE=workspace` 时 sidecar 启动不传 `--demo` 以使用本机工作区，默认仍为独立历史示例库并仅对 DOM 显示做站名/机号/坐标脱敏（API/数据库/内部台账不改）。每个 ZIP 分别提供“历史示例”默认启动脚本与“（本机工作区）”可选启动脚本；两包共用同一内核，建议同一时间只启动一个入口以避免历史库写入竞争。
 - 复核（Linux Chrome/Playwright，最新构建 candidate）：1366×768、1093×614、911×512 三尺寸下控制台错误 0、失败请求 0、横向溢出 0；两版演示页面均不含真实站名/机号/坐标；原版导航（综合驾驶舱/功率预测/…/系统设置 12 项）与明暗主题切换通过；网页风格 V7 可携带推理实跑 34,560 点、最大差 0.0007 kW，显示“可携带主力推理完成”且明确区分固定验证切片与当前实时采集未接入。截图：`runs/winddesk15/screenshots/compare-original-*.png`、`compare-web-*.png`、`compare-original-forecast-1366x768.png`、`compare-original-dark-1366x768.png`、`compare-web-ultra-portable-1366x768.png`。
-- 当前交付包（本轮构建时）：`WindDesk-Tauri-OriginalStyle-win-x64.zip` SHA-256 `32e4cc128e9821d1c80a994c11ec00e1774844399b99678e199ffb967fb9c9c8`；`WindDesk-Tauri-WebStyle-win-x64.zip` SHA-256 `1cd8b026f169156f18206521d837c13a588a0d72ed9fc1d8763867a1cc9eabe4`；位于 `周进展/2026-W51（12-14～12-20）/归档/本地交付/`。仍为 Linux 交叉构建的 PE GUI，未在 Windows 真机启动验收、未签名；运行时依赖 WebView2 Runtime。
+- 两个 ZIP 位于 `周进展/2026-W51（12-14～12-20）/归档/本地交付/`；最终构建哈希以 `runs/winddesk15/champion_package/package-report.json` 及最终交付报告为准（后续加入 V38/V33/V7 模拟实时输入后已重新构建）。仍为 Linux 交叉构建的 PE GUI，未在 Windows 真机启动验收、未签名；运行时依赖 WebView2 Runtime。
+
+
+## 9. V38/V33 可携带融合推理与 V7 模拟实时起报（2026-12-20）
+
+### 9.1 V38 日前（目标验证日 2026-04-19）
+
+- 命令：`WINDPOWER_TORCH_PYTHON=$PWD/.venv-torch/bin/python OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run python scripts/export_champion_artifacts.py --task day_ahead --target 2026-04-19 --output runs/champion_portable/day_ahead`。
+- 导出内容（`format=numpy_fleet_npz_v1`，`test_unlocked=false`，`manifest` SHA-256 校验）：train-only OOF 融合权重（corrected `[0.4869,0.5131]`、reference `[0.9056,0.0944]`）、LightGBM 逐机树完整展开（corrected 40 维特征/10 机、reference 29 维/10 机）、每分支 5 seed DayTransformer PyTorch state_dict 转为 `allow_pickle=False` NumPy 权重、Transformer 训练窗 weather/history 标准化 center/scale、训练容量、局部风场 `site_wind` deviation-only LightGBM 权重与 36 小时特征切片、equal 0.5 局部融合状态、目标日输入切片。
+- 无库推理：`champion_portable.predict_artifact` 仅用 NumPy 树遍历、LayerNorm/MHA/Exogenous Cross-Attention 与融合状态；未连接 DB、未调用训练、未加载 PyTorch。与冻结 `runs/v38_d1_01_season_upwind_timexer/predictions.parquet` 目标日比较：**1,440 点，最大绝对差 0.006089 kW**（6.1 W；浮点舍入，非口径变化），无缺失点；site wind 单独 NumPy 复算与输入切片内嵌局部通道差 **0.0**。
+
+### 9.2 V33 中期（目标验证日 2026-04-19，D+1～D+7）
+
+- 命令：`uv run python scripts/export_champion_artifacts.py --task medium_term --target 2026-04-19 --output runs/champion_portable/medium_term`（同样需要 `WINDPOWER_TORCH_PYTHON` 与单线程 BLAS）。
+- 导出内容：7 个提前日各自的 train-only OOF 融合权重、LightGBM 逐机树、5 seed Transformer 权重与标准化、lead4 额外 reference 分支与局部 site-wind 修正/equal 融合状态；全部打包为 `numpy_fleet_npz_v1` 可信清单。
+- 独立推理对冻结 `runs/v33_med_01_d4_oof_weights/predictions.parquet` 目标日 10,080 点（7×144×10）：总体最大绝对差 **0.031667 kW**；各提前日最大差：D+1 0.016837、D+2 0.007530、D+3 0.015217、D+4 0.008126、D+5 0.023615、D+6 0.031667、D+7 0.014935 kW；lead4 site wind 差 **0.0**。
+
+### 9.3 V7 模拟实时起报（历史逐机 SCADA+NWP，无未来值）
+
+- 新增 `scripts/build_v7_live_input.py`：仅允许验证窗内目标日；从历史逐机 SCADA 与 seven-source/rolling NWP 归档按真实起报时刻构建输入，起报时刻之后的 `power`/`nacelle`/`gfs_reference`/`ifs_reference` 写入 NaN，气象特征保持 publication-causal（`public_at <= issue`）。示例：2025-10-21 12:00 生成 `runs/champion_portable/ultra_short/input_live_issue.npz`。
+- V7 无库推理该单次起报输出 **240 点**（24 步 × 10 机），与冻结 V7 验证集同 issued_at 12:00 行比较最大差 **0.000366 kW**；起报后数组全为 NaN。该切片已纳入 V7 可信 manifest 和兼容/原版目录，封装进 WinDesk Windows sidecar；UI 在超短期预测试算的日期选择中提供“2025-10-21（模拟实时起报 12:00）”，明确标注“历史逐机 SCADA+NWP 因果输入、未来 24 步、无未来实测、未接入现场实时 SCADA”，不等同生产实时预测。
+- WinDesk 打包 fallback（强制不导入 `windpower`、仅用兼容/原版 `atlas/champion_portable.py` 与 `champion_catalog.json`）已实跑 V7 固定验证（34,560 点，0.000732 kW）、V7 模拟实时起报（240 点，0.000366 kW）、V38（1,440 点，0.006089 kW）、V33（10,080 点，0.031667 kW）均完成并回传正确 series/mode；Tauri 外壳与两者共用该后端。
+
+### 9.4 测试与 UI 复核
+
+- `uv run pytest -q`：477 passed、36 skipped；`uv run python scripts/check_repository.py`：exit 0；`src/windpower/fleet/desktop`：`cargo fmt -- --check` 与 `cargo test --offline --locked` 10 passed。
+- Playwright 复核（打包 candidate + 模拟 packaged fallback）：WebStyle 的 V38/V33 预测试算均显示“可携带主力推理完成”，超短期 2025-10-21 模拟实时起报显示“未来 24 步、无未来实测”；OriginalStyle 原位面板完成 V7 模拟起报、V38 与 V33 运行并显示最大差；1366×768、1093×614、911×512 控制台错误 0、失败请求 0、横向溢出 0、脱敏文本无真实站名/机号/坐标。新增截图：`runs/winddesk15/screenshots/compare-web-dayahead-portable-1366x768.png`、`compare-web-medium-portable-1366x768.png`、`compare-web-ultra-live-1366x768.png`、`compare-original-ultra-live-1366x768.png`、`compare-original-dayahead-portable-1366x768.png`。
+- 边界：仍为 Linux 交叉构建/验证，未在 Windows 真机启动验收；未接入现场实时 SCADA 生产新日期；V38/V33 当前只导出目标验证日 2026-04-19 的固定切片（V33 含 7 个提前日），换目标日需重跑导出脚本；未生成 ONNX。

@@ -113,11 +113,38 @@ def portable_status(task: str) -> dict:
         input_name = metadata.get("input_slice", "input_validation_slice.npz")
         if not (folder / input_name).is_file():
             raise ValueError("缺少输入特征切片")
+        live = None
+        live_meta_path = folder / "input_live_issue.json"
+        live_input_path = folder / "input_live_issue.npz"
+        if task == "ultra_short" and live_meta_path.is_file() and live_input_path.is_file():
+            live_meta = json.loads(live_meta_path.read_text(encoding="utf-8"))
+            if live_meta.get("test_unlocked") is not False:
+                raise ValueError("模拟实时切片测试锁状态异常")
+            if live_meta.get("kind") != "simulated_live_issue_history_scada_nwp":
+                raise ValueError("模拟实时切片类型异常")
+            start, stop = validation_windows(task)
+            live_day = date.fromisoformat(str(live_meta.get("target_day")))
+            if not start <= live_day < stop:
+                raise ValueError("模拟实时切片目标日不在验证窗")
+            digests = manifest.get("sha256", {})
+            for name in ("input_live_issue.npz", "input_live_issue.json"):
+                if name not in digests or hashlib.sha256((folder / name).read_bytes()).hexdigest() != digests[name]:
+                    raise ValueError(f"模拟实时切片校验失败: {name}")
+            live = {
+                "target_day": live_meta["target_day"], "issue_at": live_meta["issue_at"],
+                "input_file": "input_live_issue.npz", "input_sha256": digests["input_live_issue.npz"],
+                "mode": live_meta["kind"], "future_steps": live_meta.get("future_steps"),
+                "leads_minutes": live_meta.get("leads_minutes"),
+                "no_live_site_feed": bool(live_meta.get("no_live_site_feed", True)),
+                "causal_policy": live_meta.get("causal_policy"),
+                "validation_reference": live_meta.get("validation_reference"),
+            }
         return {"available": True, "artifact": str(folder), "reason": "可携带权重与变换校验通过",
                 "target_day": metadata.get("validation_target_day"), "experiment_id": metadata.get("experiment_id"),
                 "format": manifest.get("format"), "input_slice": str(folder / input_name),
                 "input_sha256": manifest.get("sha256", {}).get(input_name),
-                "runtime": metadata.get("portable_runtime", "windpower.fleet.champion_portable")}
+                "runtime": metadata.get("portable_runtime", "windpower.fleet.champion_portable"),
+                "live_issue": live}
     except Exception as exc:
         return {"available": False, "artifact": str(folder), "reason": f"可携带制品校验失败: {exc}", "target_day": None}
 
@@ -325,13 +352,16 @@ def input_status(task: str, target: date | None = None) -> dict:
     ready = not missing and start <= target < stop and all(item["ok"] for item in checks)
     portable = portable_status(task)
     portable_ready = bool(portable["available"] and portable.get("target_day") == target.isoformat())
-    if not portable_ready and ready:
+    live = portable.get("live_issue") or {}
+    live_ready = bool(portable["available"] and live.get("target_day") == target.isoformat())
+    inference_ready = portable_ready or live_ready
+    if not inference_ready and ready:
         missing = [*missing, "该目标日缺少已导出的可携带权重/输入切片"]
         actions = [*actions, "在授权开发环境运行 scripts/export_champion_artifacts.py 导出该任务权重与变换；"
-                            "当前仅完成 V7 单日可携带制品，其余任务请使用验证复跑而非宣称在线主力可用"]
+                            "V7 另可用 scripts/build_v7_live_input.py 构建经验证窗因果模拟起报切片"]
     return {
         "task": task, "task_name": TASK_NAMES[task], "target_day": target.isoformat(),
-        "ready": ready, "inference_ready": portable_ready, "missing": missing, "actions": actions,
+        "ready": ready, "inference_ready": inference_ready, "missing": missing, "actions": actions,
         "portable": portable,
         "snapshots": checks, "nwp_sync": nwp,
         "data_time": {"validation_start": start.isoformat(), "validation_end_exclusive": stop.isoformat(),
@@ -504,13 +534,14 @@ def live_validation_config(task: str, target: date, out_dir: Path) -> Path:
 
 
 def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: int = 120) -> Path:
-    """Run DB-free portable inference in the isolated torch worker and compare with frozen day."""
+    """Run DB-free portable inference in the isolated torch-free worker and compare with frozen day."""
     status = input_status(task, target)
     if not status.get("inference_ready"):
         raise RuntimeError("可携带推理未就绪：" + "；".join(status["missing"] + status["actions"]))
     portable = status["portable"]
-    if task != "ultra_short":
-        raise RuntimeError("目前仅 V7 超短期完成可携带权重推理，其余任务尚未导出")
+    live = portable.get("live_issue") or {}
+    live_mode = bool(task == "ultra_short" and live.get("target_day") == target.isoformat())
+    input_slice = str(Path(portable["artifact"]) / live["input_file"]) if live_mode else portable["input_slice"]
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     output_path = out_dir / "portable_predictions.parquet"
@@ -523,40 +554,99 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
     env.setdefault("MKL_NUM_THREADS", "1")
     subprocess.run([
         portable_python, "-m", "windpower.fleet.champion_portable", "predict",
-        "--artifact", portable["artifact"], "--input", portable["input_slice"], "--output", str(output_path),
+        "--artifact", portable["artifact"], "--input", input_slice, "--output", str(output_path),
     ], cwd=ROOT, env=env, check=True, timeout=timeout)
     import polars as pl
     frozen_dir = RUNS / CHAMPIONS[task].frozen_run
-    frozen = pl.read_parquet(frozen_dir / "predictions.parquet").filter(
+    frozen_raw = pl.read_parquet(frozen_dir / "predictions.parquet").filter(
         (pl.col("split") == "validation") & (pl.col("valid_at").dt.date() == target)
-    ).select(["turbine", "valid_at", "lead", "prediction_kw"]).rename({"prediction_kw": "frozen_kw"})
-    portable_frame = pl.read_parquet(output_path).rename({"prediction_kw": "portable_kw"})
-    if portable_frame.schema["valid_at"].time_zone is None:
-        portable_frame = portable_frame.with_columns(
+    )
+    if live_mode:
+        issue_at = str(live["issue_at"])
+        issue_dt = datetime.fromisoformat(issue_at)
+        frozen_raw = frozen_raw.filter(
+            (pl.col("issued_at").dt.date() == issue_dt.date())
+            & (pl.col("issued_at").dt.hour() == issue_dt.hour)
+            & (pl.col("issued_at").dt.minute() == issue_dt.minute)
+        )
+    portable_raw = pl.read_parquet(output_path)
+    if portable_raw.schema["valid_at"].time_zone is None:
+        portable_raw = portable_raw.with_columns(
             pl.col("valid_at").cast(pl.Datetime).dt.replace_time_zone("Asia/Shanghai"))
-    portable_frame = portable_frame.with_columns(pl.col("lead").cast(pl.Int32))
-    joined = frozen.join(portable_frame, on=["turbine", "valid_at", "lead"], how="inner", validate="1:1")
-    if joined.height != frozen.height or joined.height != portable_frame.height:
-        raise ValueError(f"可携带推理样本未对齐：冻结 {frozen.height}，可携带 {portable_frame.height}，共同 {joined.height}")
+    if "lead" in portable_raw.columns:
+        portable_raw = portable_raw.with_columns(pl.col("lead").cast(pl.Int32))
+    if "lead" in frozen_raw.columns and "lead" in portable_raw.columns:
+        frozen = frozen_raw.select(["turbine", "valid_at", "lead", "prediction_kw"]).with_columns(
+            pl.col("lead").cast(pl.Int32)).rename({"prediction_kw": "frozen_kw"})
+        portable_view = portable_raw.select(["turbine", "valid_at", "lead", "prediction_kw"]).rename(
+            {"prediction_kw": "portable_kw"})
+        join_keys = ["turbine", "valid_at", "lead"]
+        by_lead_series = True
+    else:
+        frozen = frozen_raw.select(["turbine", "valid_at", "prediction_kw"]).rename(
+            {"prediction_kw": "frozen_kw"})
+        portable_view = portable_raw.select(["turbine", "valid_at", "prediction_kw"]).rename(
+            {"prediction_kw": "portable_kw"})
+        join_keys = ["turbine", "valid_at"]
+        by_lead_series = False
+    joined = frozen.join(portable_view, on=join_keys, how="inner", validate="1:1")
+    if joined.height != frozen.height or joined.height != portable_view.height:
+        raise ValueError(
+            f"可携带推理样本未对齐：冻结 {frozen.height}，可携带 {portable_view.height}，共同 {joined.height}")
     diff = joined.select((pl.col("portable_kw") - pl.col("frozen_kw")).abs().max()).item()
-    lead_series = 60 if 60 in portable_frame["lead"].unique().to_list() else int(portable_frame["lead"].min())
-    curve = (portable_frame.filter(pl.col("lead") == lead_series)
-             .group_by("valid_at").agg(pl.col("portable_kw").sum().alias("mw"))
-             .sort("valid_at"))
-    labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
-    values = [round(float(value) / 1000.0, 4) for value in curve["mw"].to_list()]
+    by_lead = None
+    if by_lead_series:
+        by_lead = {}
+        for lead_value in sorted(joined["lead"].unique().to_list()):
+            part = joined.filter(pl.col("lead") == lead_value)
+            lead_diff = part.select((pl.col("portable_kw") - pl.col("frozen_kw")).abs().max()).item()
+            by_lead[str(int(lead_value))] = {"samples": int(part.height),
+                                             "max_abs_diff_kw": float(lead_diff or 0.0)}
+    if task == "ultra_short" and live_mode:
+        curve = (portable_raw.group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("kw")).sort("valid_at"))
+        labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
+        values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
+        series_block = {"labels": labels, "values_mw": values, "unit": "MW",
+                        "aggregation": "future_24_steps",
+                        "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
+    elif task == "ultra_short":
+        lead_series = 60 if 60 in portable_raw["lead"].unique().to_list() else int(portable_raw["lead"].min())
+        curve = (portable_raw.filter(pl.col("lead") == lead_series)
+                 .group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("kw")).sort("valid_at"))
+        labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
+        values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
+        series_note = "十机合计，可携带权重在验证输入切片上的实际新推理"
+        series_block = {"lead_minutes": lead_series, "labels": labels, "values_mw": values,
+                        "unit": "MW", "note": series_note}
+    else:
+        lead_series = 4 if task == "medium_term" and 4 in portable_raw["lead"].unique().to_list() else int(
+            portable_raw["lead"].min())
+        fleet = (portable_raw.filter(pl.col("lead") == lead_series)
+                 .group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("fleet_kw")).sort("valid_at"))
+        hourly = (fleet.group_by(pl.col("valid_at").dt.truncate("1h").alias("hour"))
+                  .agg((pl.col("fleet_kw").mean() / 1000.0).alias("mw")).sort("hour"))
+        labels = [stamp.strftime("%H:%M") for stamp in hourly["hour"].to_list()]
+        values = [round(float(value), 4) for value in hourly["mw"].to_list()]
+        series_block = {"lead": lead_series, "labels": labels, "values_mw": values, "unit": "MW",
+                        "aggregation": "hourly_mean",
+                        "note": "十机合计小时均值，可携带权重在固定验证输入切片上的实际新推理"}
     report = {
-        "task": task, "target_day": target.isoformat(), "mode": "portable_db_free",
+        "task": task, "target_day": target.isoformat(),
+        "mode": "portable_db_free_simulated_live_issue" if live_mode else "portable_db_free",
         "samples": joined.height, "max_abs_diff_kw": float(diff or 0.0),
-        "artifact": portable["artifact"], "input_slice": portable["input_slice"],
+        "artifact": portable["artifact"], "input_slice": input_slice,
         "output": str(output_path), "database_required": False, "training_required": False,
-        "test_unlocked": False,
-        "series": {"lead_minutes": lead_series, "labels": labels, "values_mw": values,
-                   "unit": "MW", "note": "十机合计，可携带权重在验证输入切片上的实际新推理"},
+        "test_unlocked": False, "series": series_block,
     }
+    if live_mode:
+        report["issue_at"] = live["issue_at"]
+        report["no_live_site_feed"] = True
+        report["future_steps"] = live.get("future_steps")
+    if by_lead is not None:
+        report["by_lead"] = by_lead
+        report["leads"] = sorted(int(key) for key in by_lead)
     (out_dir / "comparison.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return output_path
-
 
 def run_live_validation(task: str, target: date, out_dir: Path) -> Path:
     """Run the registered champion on one validation target day (real model inference)."""

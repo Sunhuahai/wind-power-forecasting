@@ -311,8 +311,11 @@ def train_transformer(arrays, settings):
         seed_records = early_stop if early_stop is not None else [
             fit("train", seed, settings["epochs"], select_epoch=True)[1] for seed in settings["seeds"]
         ]
+        exported_states = []
         for record in seed_records:
             network, _ = fit("refit", record["seed"], record["best_epoch"])
+            if export_path := os.environ.get("WINDPOWER_EXPORT_TRANSFORMER_PATH"):
+                exported_states.append({k: v.detach().cpu() for k, v in network.state_dict().items()})
             with torch.no_grad():
                 for start in range(0, len(mean), settings["batch_size"]):
                     batch = slice(start, start + settings["batch_size"])
@@ -325,6 +328,8 @@ def train_transformer(arrays, settings):
                         mass[batch] += denominator
     finally:
         torch.use_deterministic_algorithms(old_determinism)
+    if export_path := os.environ.get("WINDPOWER_EXPORT_TRANSFORMER_PATH"):
+        torch.save({"state_dicts": exported_states}, export_path)
     predictions = (mean if mass is None else mean / mass).cpu().numpy()
     return predictions, {
         "torch": str(torch.__version__), "python": platform.python_version(),

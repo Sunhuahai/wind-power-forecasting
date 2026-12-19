@@ -297,6 +297,365 @@ def predict_ultra(artifact: Path, input_path: Path, output_path: Path) -> dict:
             "max_lag": int(max(meta["lags"])), "issues": len(issues), "leads": len(leads)}
 
 
+
+# ---------------------------------------------------------------------------
+# Day-ahead / medium-term fleet portable inference (NumPy only)
+# ---------------------------------------------------------------------------
+
+def _masked_stats(training: np.ndarray, axes: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    finite = np.isfinite(training)
+    counts = np.maximum(finite.sum(axis=axes, keepdims=True), 1)
+    center = np.where(finite, training, 0.0).sum(axis=axes, keepdims=True) / counts
+    variance = np.where(finite, (training - center) ** 2, 0.0).sum(axis=axes, keepdims=True) / counts
+    scale = np.where(variance > 1e-12, np.sqrt(variance), 1.0)
+    return center, scale
+
+
+def _tree_predict(weights, prefix: str, features: np.ndarray) -> np.ndarray:
+    feat = np.asarray(weights[prefix + "__feat"], dtype=np.int32)
+    threshold = np.asarray(weights[prefix + "__thr"], dtype=np.float64)
+    left = np.asarray(weights[prefix + "__left"], dtype=np.int32)
+    right = np.asarray(weights[prefix + "__right"], dtype=np.int32)
+    default_left = np.asarray(weights[prefix + "__default"], dtype=bool)
+    value = np.asarray(weights[prefix + "__value"], dtype=np.float64)
+    missing = np.asarray(weights[prefix + "__missing"], dtype=np.int8)
+    roots = np.asarray(weights[prefix + "__roots"], dtype=np.int32)
+    x = np.asarray(features, dtype=np.float64)
+    if x.ndim != 2:
+        raise ValueError("树模型输入特征必须是二维矩阵")
+    n = len(x)
+    out = np.zeros(n, dtype=np.float64)
+    rows = np.arange(n)
+    for root in roots.tolist():
+        node = np.full(n, root, dtype=np.int32)
+        while True:
+            f = feat[node]
+            active = f >= 0
+            if not active.any():
+                break
+            safe_f = np.where(active, f, 0)
+            xv = x[rows, safe_f]
+            node_missing = missing[node]
+            is_missing = np.where(node_missing == 0, ~np.isfinite(xv),
+                                  np.where(node_missing == 1, (xv == 0.0) | ~np.isfinite(xv), False))
+            go_left = np.where(is_missing, default_left[node], np.where(np.isfinite(xv), xv <= threshold[node], False))
+            nxt = np.where(go_left, left[node], right[node])
+            node = np.where(active, nxt, node)
+        out += value[node]
+    return out
+
+
+def _gelu_erf(x: np.ndarray) -> np.ndarray:
+    import math
+    flat = np.asarray(x, dtype=np.float32).ravel()
+    erf = np.fromiter((math.erf(float(v) / math.sqrt(2.0)) for v in flat),
+                      dtype=np.float32, count=flat.size)
+    return (np.float32(0.5) * flat * (np.float32(1.0) + erf)).reshape(np.shape(x)).astype(np.float32)
+
+
+def _linear(x: np.ndarray, weight: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    return (np.asarray(x, dtype=np.float32) @ np.asarray(weight, dtype=np.float32).T
+            + np.asarray(bias, dtype=np.float32)).astype(np.float32)
+
+
+def _layer_norm(x: np.ndarray, weight: np.ndarray, bias: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    mean = x.mean(axis=-1, keepdims=True)
+    variance = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
+    return ((x - mean) / np.sqrt(variance + np.float32(eps))
+            * np.asarray(weight, dtype=np.float32) + np.asarray(bias, dtype=np.float32)).astype(np.float32)
+
+
+def _mha(q: np.ndarray, k: np.ndarray, v: np.ndarray, in_w: np.ndarray, in_b: np.ndarray,
+         out_w: np.ndarray, out_b: np.ndarray, nhead: int, key_padding_mask: np.ndarray | None = None) -> np.ndarray:
+    import math
+    q = np.asarray(q, dtype=np.float32)
+    k = np.asarray(k, dtype=np.float32)
+    v = np.asarray(v, dtype=np.float32)
+    batch, len_q, embed = q.shape
+    len_k = k.shape[1]
+    head_dim = embed // nhead
+    wq, wk, wv = np.asarray(in_w, dtype=np.float32).reshape(3, embed, embed)
+    bq, bk, bv = np.asarray(in_b, dtype=np.float32).reshape(3, embed)
+    Q = _linear(q, wq, bq).reshape(batch, len_q, nhead, head_dim).transpose(0, 2, 1, 3)
+    K = _linear(k, wk, bk).reshape(batch, len_k, nhead, head_dim).transpose(0, 2, 1, 3)
+    V = _linear(v, wv, bv).reshape(batch, len_k, nhead, head_dim).transpose(0, 2, 1, 3)
+    scores = (Q @ K.transpose(0, 1, 3, 2)) / np.float32(math.sqrt(head_dim))
+    if key_padding_mask is not None:
+        mask = np.asarray(key_padding_mask, dtype=bool)
+        scores = np.where(mask[:, None, None, :], np.float32(-np.inf), scores)
+    maximum = scores.max(axis=-1, keepdims=True)
+    exp = np.exp((scores - maximum).astype(np.float32))
+    denom = exp.sum(axis=-1, keepdims=True)
+    attn = np.divide(exp, denom, out=np.zeros_like(exp), where=np.isfinite(denom) & (denom > 0))
+    out = (attn @ V).transpose(0, 2, 1, 3).reshape(batch, len_q, embed)
+    return _linear(out, out_w, out_b)
+
+
+def _masked_standardize(raw: np.ndarray, center: np.ndarray, scale: np.ndarray, *,
+                        broadcast: tuple[int, ...] = ()) -> np.ndarray:
+    raw = np.asarray(raw, dtype=np.float64)
+    center = np.asarray(center, dtype=np.float64).reshape(broadcast) if broadcast else np.asarray(center, dtype=np.float64)
+    scale = np.asarray(scale, dtype=np.float64).reshape(broadcast) if broadcast else np.asarray(scale, dtype=np.float64)
+    finite = np.isfinite(raw)
+    standardized = np.where(finite, (raw - center) / scale, 0.0)
+    return np.concatenate((standardized, finite.astype(standardized.dtype)), axis=-1).astype(np.float32)
+
+
+def _transformer_seed_forward(weights, prefix: str, raw_weather: np.ndarray, raw_history: np.ndarray,
+                              padding: np.ndarray, weather_center: np.ndarray, weather_scale: np.ndarray,
+                              history_center: np.ndarray, history_scale: np.ndarray,
+                              architecture: dict, capacity: np.ndarray) -> np.ndarray:
+    def tensor(name: str) -> np.ndarray:
+        return np.asarray(weights[prefix + name.replace(".", "__")], dtype=np.float32)
+
+    turbines = int(architecture["turbines"])
+    weather = _masked_standardize(raw_weather, weather_center, weather_scale)
+    # History standardization uses axes (days, hours, feature slots), i.e. one
+    # mean/std per turbine across the six ten-minute slots; for one target day
+    # the parameter broadcasts over hours and slots.
+    history = _masked_standardize(
+        raw_history, history_center, history_scale, broadcast=(1, turbines, 1),
+    )
+    tokens = _linear(weather[None, :, :], tensor("weather.weight"), tensor("weather.bias")) \
+        + tensor("position")[None, :, :]
+    pad = np.asarray(padding, dtype=bool)[None, :].copy()
+    pad[:, :1] = pad[:, :1] & ~pad.all(axis=1, keepdims=True)
+    nhead = int(architecture["nhead"])
+    for index in range(int(architecture["num_layers"])):
+        pre = f"encoder.{index}."
+        normed = _layer_norm(tokens, tensor(pre + "norm1.weight"), tensor(pre + "norm1.bias"))
+        attention = _mha(normed, normed, normed,
+                         tensor(pre + "self_attn.in_proj_weight"), tensor(pre + "self_attn.in_proj_bias"),
+                         tensor(pre + "self_attn.out_proj.weight"), tensor(pre + "self_attn.out_proj.bias"),
+                         nhead, key_padding_mask=pad)
+        tokens = (tokens + attention).astype(np.float32)
+        normed = _layer_norm(tokens, tensor(pre + "norm2.weight"), tensor(pre + "norm2.bias"))
+        feed_forward = _linear(
+            _gelu_erf(_linear(normed, tensor(pre + "linear1.weight"), tensor(pre + "linear1.bias"))),
+            tensor(pre + "linear2.weight"), tensor(pre + "linear2.bias"),
+        )
+        tokens = (tokens + feed_forward).astype(np.float32)
+    target_weather = _layer_norm(tokens[:, 6:30], tensor("norm.weight"), tensor("norm.bias"))
+    target_hours = target_weather[:, :, None, :]
+    history_embedding = _linear(history[None, :, :, :].astype(np.float32),
+                                tensor("history.weight"), tensor("history.bias"))
+    if architecture.get("exogenous_cross_attention"):
+        count = int(architecture["turbines"])
+        embed = int(architecture["d_model"])
+        keys = target_weather[0][None, :, :].repeat(count, axis=0)
+        keys = _layer_norm(keys, tensor("exogenous_key_norm.weight"), tensor("exogenous_key_norm.bias"))
+        queries = history_embedding[0].transpose(1, 0, 2)
+        queries = _layer_norm(queries, tensor("exogenous_query_norm.weight"),
+                              tensor("exogenous_query_norm.bias"))
+        target_padding = pad[:, 6:30].copy()
+        target_padding[:, :1] = target_padding[:, :1] & ~target_padding.all(axis=1, keepdims=True)
+        mask = np.broadcast_to(target_padding, (count, target_padding.shape[1]))
+        context = _mha(queries, keys, keys,
+                       tensor("exogenous_cross.in_proj_weight"), tensor("exogenous_cross.in_proj_bias"),
+                       tensor("exogenous_cross.out_proj.weight"), tensor("exogenous_cross.out_proj.bias"),
+                       nhead, key_padding_mask=mask)
+        context = _layer_norm(context, tensor("exogenous_norm.weight"), tensor("exogenous_norm.bias"))
+        context = context.reshape(1, count, 24, embed).transpose(0, 2, 1, 3)
+        target_hours = (target_hours + tensor("exogenous_gate") * context).astype(np.float32)
+    joint = (target_hours + tensor("turbine.weight")[None, None, :, :]
+             + history_embedding).astype(np.float32)
+    head = _linear(_gelu_erf(_linear(joint, tensor("head.0.weight"), tensor("head.0.bias"))),
+                   tensor("head.2.weight"), tensor("head.2.bias"))
+    normalized = (np.float32(1.0) / (np.float32(1.0) + np.exp(-head.astype(np.float32)))).astype(np.float32)
+    power = normalized[0].transpose(1, 0, 2).reshape(normalized.shape[2], 144)
+    return (power * np.asarray(capacity, dtype=np.float32)[:, None]).astype(np.float32)
+
+
+def _predict_branch(weights, stats, inputs, branch: dict, turbines: int) -> np.ndarray:
+    token = branch["token"]
+    lgbm = np.stack([
+        _tree_predict(weights, f"lgbm_{token}_{t}", inputs[f"{token}__lgbm_{t}"])
+        for t in range(turbines)
+    ], axis=1)
+    transformer = branch["transformer"]
+    raw_weather = inputs[f"{token}__transformer_weather"]
+    raw_history = inputs[f"{token}__transformer_history"]
+    padding = inputs[f"{token}__transformer_padding"]
+    wc = stats[f"{token}__weather_center"]
+    ws = stats[f"{token}__weather_scale"]
+    hc = stats[f"{token}__history_center"]
+    hs = stats[f"{token}__history_scale"]
+    capacity = stats[f"{token}__capacity"]
+    architecture = transformer["architecture"]
+    seed_count = int(transformer["seed_count"])
+    total = np.zeros((turbines, 144), dtype=np.float64)
+    for seed in range(seed_count):
+        total += _transformer_seed_forward(
+            weights, f"tr_{token}_s{seed}__", raw_weather, raw_history, padding,
+            wc, ws, hc, hs, architecture, capacity,
+        )
+    transformer_prediction = (total / max(1, seed_count)).T
+    weights_ensemble = np.asarray(branch["ensemble_weights"], dtype=np.float64)
+    if weights_ensemble.shape != (2,):
+        raise ValueError("主力/对照成员融合权重必须为两项")
+    predictions = np.stack((lgbm, transformer_prediction), axis=-1)
+    available = np.isfinite(predictions)
+    total_weight = available @ weights_ensemble
+    combined = np.where(available, predictions, 0.0) @ weights_ensemble
+    blended = np.divide(combined, total_weight, out=lgbm.copy(),
+                        where=np.isfinite(lgbm) & (total_weight > 0))
+    return blended
+
+
+def _predict_site_wind(weights, inputs, group: dict, turbines: int) -> np.ndarray | None:
+    site = group.get("site_wind")
+    if not site:
+        return None
+    token = site["token"]
+    features = np.asarray(inputs[f"{token}__features"], dtype=np.float64)
+    base = np.asarray(inputs[f"{token}__base"], dtype=np.float64).reshape(-1)
+    seed_count = int(site.get("seed_count", 1))
+    predictions = np.zeros((len(features), turbines), dtype=np.float64)
+    for turbine in range(turbines):
+        for seed in range(seed_count):
+            predictions[:, turbine] += _tree_predict(
+                weights, f"site_{token}_{turbine}_s{seed}", features,
+            )
+    predictions /= max(1, seed_count)
+    predictions -= predictions.mean(axis=1, keepdims=True)
+    if gate := site.get("gate"):
+        threshold = float(gate["threshold_ms"])
+        scale = float(gate["scale"])
+        low = np.isfinite(base) & (base < threshold)
+        predictions *= np.where(low, scale, 1.0)[:, None]
+    output = np.empty((len(base), turbines + 1), dtype=np.float64)
+    output[:, 0] = np.maximum(0.0, base)
+    output[:, 1:] = np.maximum(0.0, base[:, None] + predictions)
+    return output
+
+
+def _blend_members(predictions: list[np.ndarray], weights: np.ndarray) -> np.ndarray:
+    stack = np.stack(predictions, axis=-1)
+    available = np.isfinite(stack)
+    total = available @ weights
+    combined = np.where(available, stack, 0.0) @ weights
+    incumbent = predictions[0]
+    return np.divide(combined, total, out=incumbent.copy(),
+                     where=np.isfinite(incumbent) & (total > 0))
+
+
+def predict_fleet(artifact: Path, input_path: Path, output_path: Path) -> dict:
+    artifact = Path(artifact)
+    meta, stats = verify_artifact(artifact)
+    if meta.get("task") not in ("day_ahead", "medium_term"):
+        raise ValueError("预测制品不是日前/中期可携带模型")
+    if meta.get("format") != "numpy_fleet_npz_v1":
+        raise ValueError("不支持的可携带舰队制品格式")
+    input_path = Path(input_path)
+    weights_path = artifact / meta.get("weights_file", "weights.npz")
+    input_slice_name = meta.get("input_slice", "input_validation_slice.npz")
+    if input_path.resolve() != (artifact / input_slice_name).resolve() and not input_path.is_file():
+        raise ValueError("缺少输入切片")
+    weights = np.load(weights_path, allow_pickle=False)
+    inputs = np.load(input_path, allow_pickle=False)
+    target_day = meta["validation_target_day"]
+    if "target_day" in inputs.files:
+        supplied = str(inputs["target_day"].item())
+        if supplied != target_day:
+            raise ValueError("输入目标日与制品固定验证切片不一致；新日期需重新构建并导出因果输入切片")
+    turbines = list(meta["turbines"])
+    turbine_count = len(turbines)
+    target_start = datetime.strptime(target_day + " 00:00", "%Y-%m-%d %H:%M")
+    valid_times = [target_start + timedelta(minutes=STEP_MINUTES * i) for i in range(STEPS_PER_DAY)]
+    groups = meta.get("groups") or {}
+    if not groups:
+        raise ValueError("制品缺少推理分组")
+    rows_turbine, rows_valid, rows_lead, rows_pred = [], [], [], []
+    site_diffs = {}
+    for group_name, group in groups.items():
+        branches = group.get("branches") or {}
+        if "corrected" not in branches:
+            raise ValueError("制品缺少主力分支")
+        outputs = {}
+        for branch_name, branch in branches.items():
+            outputs[branch_name] = _predict_branch(weights, stats, inputs, branch, turbine_count)
+        local = group.get("local_blend")
+        if local:
+            if "reference" not in outputs:
+                raise ValueError("融合制品缺少参照分支")
+            mode = local.get("mode")
+            reference = outputs["reference"]
+            corrected = outputs["corrected"]
+            if mode == "equal":
+                final = reference + 0.5 * (corrected - reference)
+            elif mode == "oof":
+                share = float(local["oof_share"])
+                final = reference + share * (corrected - reference)
+            else:
+                raise ValueError(f"不支持的融合模式: {mode}")
+        else:
+            final = outputs["corrected"]
+        site_output = _predict_site_wind(weights, inputs, group, turbine_count)
+        if site_output is not None and "corrected" in branches:
+            token = branches["corrected"]["token"]
+            raw_weather = np.asarray(inputs[f"{token}__transformer_weather"], dtype=np.float64)
+            local_width = site_output.shape[1]
+            if raw_weather.ndim == 2 and raw_weather.shape[1] >= local_width:
+                embedded = raw_weather[:, -local_width:]
+                if embedded.shape == site_output.shape:
+                    site_diffs[group_name] = float(np.max(np.abs(embedded - site_output)))
+        lead = int(group.get("lead", 0))
+        if not np.isfinite(final).any():
+            raise ValueError(f"{group_name} 预测含非有限值")
+        for time_index, valid_at in enumerate(valid_times):
+            for turbine_index, turbine in enumerate(turbines):
+                value = float(final[time_index, turbine_index])
+                if not np.isfinite(value):
+                    continue
+                rows_turbine.append(turbine)
+                rows_valid.append(valid_at)
+                rows_lead.append(lead)
+                rows_pred.append(value)
+    if not rows_pred:
+        raise ValueError("没有可输出的目标日预测点")
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.suffix.lower() == ".csv":
+        import csv
+        with output_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["turbine", "valid_at", "lead", "prediction_kw"])
+            for turbine, valid_at, lead, value in zip(rows_turbine, rows_valid, rows_lead, rows_pred):
+                writer.writerow([turbine, valid_at.strftime("%Y-%m-%d %H:%M:%S"), lead, f"{value:.6f}"])
+    else:
+        try:
+            import polars as pl
+        except ModuleNotFoundError:
+            output_path = output_path.with_suffix(".csv")
+            return predict_fleet(artifact, input_path, output_path)
+        frame = pl.DataFrame({
+            "turbine": rows_turbine,
+            "valid_at": rows_valid,
+            "lead": rows_lead,
+            "prediction_kw": rows_pred,
+        }).with_columns(
+            pl.col("valid_at").cast(pl.Datetime).dt.replace_time_zone("Asia/Shanghai"),
+            pl.col("lead").cast(pl.Int32),
+        )
+        frame.write_parquet(output_path)
+    return {
+        "task": meta["task"], "rows": len(rows_pred), "target_day": target_day,
+        "artifact": str(artifact), "output": str(output_path),
+        "leads": sorted({int(group.get("lead", 0)) for group in groups.values()}),
+        "groups": list(groups.keys()),
+        "site_wind_local_max_diff": site_diffs,
+        "database_required": False, "training_required": False, "test_unlocked": False,
+    }
+
+
+def predict_artifact(artifact: Path, input_path: Path, output_path: Path) -> dict:
+    meta, _ = verify_artifact(artifact)
+    if meta.get("task") == "ultra_short":
+        return predict_ultra(artifact, input_path, output_path)
+    return predict_fleet(artifact, input_path, output_path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["predict", "verify"])
@@ -311,7 +670,7 @@ def main() -> int:
         return 0
     if args.input is None or args.output is None:
         parser.error("predict 需要 --input 和 --output")
-    result = predict_ultra(args.artifact, args.input, args.output)
+    result = predict_artifact(args.artifact, args.input, args.output)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
