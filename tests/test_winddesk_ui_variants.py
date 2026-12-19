@@ -14,6 +14,9 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
         assert (web / name).is_file()
     original_html = (original / "index.html").read_text(encoding="utf-8")
     original_js = (original / "champion-inline.js").read_text(encoding="utf-8")
+    original_ui = (original / "ui.js").read_text(encoding="utf-8")
+    original_records = (original / "records.js").read_text(encoding="utf-8")
+    original_app = (original / "app.js").read_text(encoding="utf-8")
     web_js = (web / "atlas-app.js").read_text(encoding="utf-8")
     web_html = (web / "atlas.html").read_text(encoding="utf-8")
     web_css = (web / "atlas-full.css").read_text(encoding="utf-8")
@@ -30,7 +33,15 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     for token in ("--canvas: #000", "--surface: #030508", "--primary: #38bdf8",
                   "--normal: #10b981", "--text: #fff"):
         assert token in web_css
-    assert "示范风电场" in web_js and "24\\.75" in web_js and "109\\.75" in web_js
+    # Shared champion panel owns display-only dirty-node masking and isolated
+    # submission contexts; WebStyle no longer rescans the page from its shell.
+    assert "示范风电场" in original_js and "24\\.75" in original_js and "109\\.75" in original_js
+    assert "record.addedNodes" in original_js and "record.type === 'characterData'" in original_js
+    assert "state.mask.observer" in original_js
+    assert "state.contexts" in original_js and "job.job_id !== submission.jobId" in original_js
+    assert "const ctx = contextFor()" in original_js
+    assert "maskText" not in web_js and "applyShellMask" not in web_js
+    assert "clockDate.nodeValue" in web_js
     assert "/api/atlas" in web_js
     # WebStyle embeds every WindDesk 1.5 feature in-place; it must not depend on
     # or link out to the separate original-style index page.
@@ -47,12 +58,24 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
                    "atlas-instruments.js", "atlas-app.js"):
         assert f'src="{script}"' in web_html
     # WebStyle masks unit archive searches that use the displayed alias as well as raw ids.
-    assert "webstyleShowUnits" in web_js and "maskState.aliases" in web_js
+    assert "webstyleShowUnits" in web_js and "shellState.aliases" in web_js
+    # Request/mode sequences and stale error guards protect replay, switching and lazy pages.
+    assert "modeNo=0" in original_ui and "const seq=++modeNo" in original_ui
+    assert "if(seq!==modeNo)return" in original_ui
+    assert "const seq=++requestNo" in original_records and "if(seq!==requestNo)return" in original_records
+    assert "if(seq!==requestNo)return\n  sourceTagUpdate();notice" in original_records
+    assert "if(document.body.dataset.page===k)notice(e.message)" in original_app
+    # Rust shell bounds the sidecar startup handshake and cleans up the child on failure.
+    sidecar_rs = (ROOT / "deploy/winddesk/tauri/src/sidecar.rs").read_text(encoding="utf-8")
+    tauri_main = (ROOT / "deploy/winddesk/tauri/src/main.rs").read_text(encoding="utf-8")
+    assert "recv_timeout" in sidecar_rs and "pub fn stop_child" in sidecar_rs
+    assert "read_first_line(stdout, startup_timeout())" in tauri_main
+    assert "stop_child(&mut child)" in tauri_main and "MIN_STARTUP_TIMEOUT" in sidecar_rs
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
     assert "WindDesk-Tauri-OriginalStyle-win-x64-Perf" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-Full" in package
-    assert 'WindDesk-Tauri-WebStyle-win-x64-Full": ("WindDesk-Tauri-WebStyle"' in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-FullFix" in package
+    assert 'WindDesk-Tauri-WebStyle-win-x64-FullFix": ("WindDesk-Tauri-WebStyle"' in package
     assert 'WindDesk-Tauri-WebStyle-win-x64-Perf":' not in package
     assert "--only" in package and "webstyle" in package
     assert "WINDDESK_PROFILE=workspace" in package
@@ -72,7 +95,8 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
     for token in ("1366", "1093", "911", "champion", "V7_simulated_live",
                   "V38_day_ahead", "V33_medium_term", "backup", "restore",
                   "shutdown", "new_run", "quick_run", "analysis", "stage15",
-                  "month14", "lab", "gx", "units", "data", "models", "settings"):
+                  "month14", "lab", "gx", "units", "data", "models", "settings",
+                  "record_race", "mode_race", "champion_cross_task"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",

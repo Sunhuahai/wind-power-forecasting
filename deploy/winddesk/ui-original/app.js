@@ -88,7 +88,7 @@ function route(){
  }
  if(lazy[k]){
   const [scripts,run]=lazy[k]
-  ensureScripts(scripts).then(()=>{if(document.body.dataset.page===k)run()}).catch(e=>notice(e.message))
+  ensureScripts(scripts).then(()=>{if(document.body.dataset.page===k)run()}).catch(e=>{if(document.body.dataset.page===k)notice(e.message)})
  }else if(k==='gx')loadGX()
  else if(k==='analysis')openAnalysis()
  else if(k==='units')showUnits()

@@ -5,62 +5,37 @@
 (() => {
   const $ = id => document.getElementById(id)
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-  const maskState = { active: false, station: '', aliases: {}, timer: 0 }
+  const shellState = { aliases: {} }
+  let clockEl = null, clockDate = null, clockTime = null
 
-  function maskText(text) {
-    if (!maskState.active || !text) return text
-    let out = maskState.station ? String(text).split(maskState.station).join('示范风电场') : String(text)
-    for (const [id, alias] of Object.entries(maskState.aliases)) {
-      const pattern = new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g')
-      out = out.replace(pattern, alias)
-    }
-    return out.replace(/\b24\.75\b/g, '已隐藏').replace(/\b109\.75\b/g, '已隐藏')
-  }
-
-  function applyShellMask() {
-    if (!maskState.active) return
-    document.title = maskText(document.title)
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-    const nodes = []
-    while (walker.nextNode()) nodes.push(walker.currentNode)
-    for (const node of nodes) {
-      const parent = node.parentElement
-      if (!parent || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) continue
-      const masked = maskText(node.nodeValue)
-      if (masked !== node.nodeValue) node.nodeValue = masked
-    }
-    for (const el of document.querySelectorAll('[title],[aria-label],[placeholder]')) {
-      for (const attr of ['title', 'aria-label', 'placeholder']) {
-        const value = el.getAttribute(attr)
-        if (value) {
-          const masked = maskText(value)
-          if (masked !== value) el.setAttribute(attr, masked)
-        }
-      }
-    }
-  }
-
-  function scheduleMask(delay = 25) {
-    if (!maskState.active || maskState.timer) return
-    maskState.timer = setTimeout(() => { maskState.timer = 0; applyShellMask() }, delay)
-  }
-
-  function setupShellMask(workspace) {
+  function populateAliases(workspace) {
     if (!workspace?.demo) return
-    maskState.active = true
-    maskState.station = workspace.station || ''
+    shellState.aliases = {}
     Object.keys(workspace.turbines || {}).sort().forEach((id, index) => {
-      maskState.aliases[id] = '机组' + String(index + 1).padStart(2, '0')
+      shellState.aliases[id] = '机组' + String(index + 1).padStart(2, '0')
     })
-    applyShellMask()
-    new MutationObserver(scheduleMask).observe(document.body, { childList: true, subtree: true, characterData: true })
   }
 
   function tickClock() {
     if (document.hidden) return
     const d = new Date(Date.now() + 28800000)
     const el = $('clock')
-    if (el) el.innerHTML = '<span>' + d.toISOString().slice(0, 10) + '</span> ' + d.toISOString().slice(11, 19) + ' <small>CST</small>'
+    if (!el) return
+    if (clockEl !== el || !el.contains(clockDate) || !el.contains(clockTime)) {
+      clockEl = el
+      clockDate = document.createTextNode('')
+      clockTime = document.createTextNode('')
+      const span = document.createElement('span')
+      span.appendChild(clockDate)
+      const small = document.createElement('small')
+      small.textContent = 'CST'
+      el.replaceChildren(span, clockTime, small)
+    }
+    const iso = d.toISOString()
+    const dateText = iso.slice(0, 10)
+    const timeText = ' ' + iso.slice(11, 19) + ' '
+    if (clockDate.nodeValue !== dateText) clockDate.nodeValue = dateText
+    if (clockTime.nodeValue !== timeText) clockTime.nodeValue = timeText
   }
   tickClock()
   setInterval(tickClock, 1000)
@@ -76,7 +51,6 @@
         link.setAttribute('aria-current', link.classList.contains('selected') ? 'page' : 'false')
       }
     }
-    if (maskState.active) scheduleMask(30)
   }
 
   // Displayed machine ids are masked (F01 -> 机组01) in demo workspaces; let
@@ -85,7 +59,7 @@
     const query = $('query').value.trim().toUpperCase()
     const rating = $('rating').value
     const matches = ids.filter(t =>
-      (!query || t.toUpperCase().includes(query) || (maskState.aliases[t] || '').toUpperCase().includes(query)) &&
+      (!query || t.toUpperCase().includes(query) || (shellState.aliases[t] || '').toUpperCase().includes(query)) &&
       (!rating || cap(t) === Number(rating)))
     $('unitList').innerHTML = '<p>' + matches.length + ' 台　·　合计 ' + fmt(matches.reduce((s, t) => s + cap(t), 0)) +
       ' MW　·　' + view.stamps[0] + ' 首点　·　' + (savedRun ? savedRun.manifest.version + ' · 批次 #' + savedRun.id : versions[u]) + '</p>' +
@@ -171,10 +145,10 @@
         else await document.documentElement.requestFullscreen()
       } catch {}
     }
-    window.addEventListener('hashchange', () => { setTimeout(syncChrome, 20); scheduleMask(40) })
+    window.addEventListener('hashchange', () => { setTimeout(syncChrome, 20) })
     const nav = $('nav')
     if (nav) {
-      const observer = new MutationObserver(() => { syncChrome(); scheduleMask(40) })
+      const observer = new MutationObserver(() => { syncChrome() })
       observer.observe(nav, { childList: true })
     }
   }
@@ -184,7 +158,7 @@
     syncChrome()
     try {
       const response = await fetch('/api/workspace')
-      if (response.ok) setupShellMask(await response.json())
+      if (response.ok) populateAliases(await response.json())
     } catch {}
     try {
       const response = await fetch('/api/atlas', {

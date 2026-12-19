@@ -1,5 +1,5 @@
 // Local engine and immutable forecast records. Browser replay stays independent.
-let savedRun=null,registry={packages:[],history:[]},requestNo=0
+let savedRun=null,registry={packages:[],history:[]},requestNo=0,registryNo=0
 const taskText=t=>t==='ultra'?'超短期':'日前'
 async function engineAPI(action,data){
  const res=await fetch('/api/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:typeof data==='string'?data:JSON.stringify(data)}:{})
@@ -12,7 +12,12 @@ function notice(text=''){
  $('alert').hidden=!text;$('alert').textContent=text
 }
 async function refreshRegistry(){
- registry=await engineAPI('registry')
+ const seq=++registryNo
+ try{
+  const next=await engineAPI('registry')
+  if(seq!==registryNo)return registry
+  registry=next
+ }catch(e){if(seq!==registryNo)return registry;throw e}
  quickHint()
  $('recordsPick').innerHTML=registry.history.map(r=>opt(r.id,'#'+r.id+'　'+taskText(r.task)+'　'+r.when+'　/　'+r.version)).join('')
  $('source').options[1].disabled=!registry.history.length
@@ -50,7 +55,10 @@ async function openRecord(id,home=false){
   if(home)$('target').value='cluster'
   sourceTagUpdate();methods();notice()
   if(home)go('dashboard')
- }catch(e){sourceTagUpdate();notice('无法读取批次：'+e.message)}
+ }catch(e){
+  if(seq!==requestNo)return
+  sourceTagUpdate();notice('无法读取批次：'+e.message)
+ }
 }
 function renderRecord(){
  const {series,actuals,stamps,manifest,when}=savedRun

@@ -377,13 +377,13 @@ def build(args) -> dict:
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64-Full": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-FullFix": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包
+                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（FullFix）
 与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
-所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；原版独立风格包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
+所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；FullFix 包含延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
 “启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),

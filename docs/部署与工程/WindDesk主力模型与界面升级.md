@@ -142,3 +142,14 @@ uv run python scripts/package_winddesk_champion.py
 - 功能盘点与逐项映射见 `docs/部署与工程/WindDesk界面功能一致性.md`。新增 `scripts/verify_winddesk_webstyle.py`，在隔离临时工作区实际启动 candidate sidecar 并用 Linux Chromium/Playwright 对 1366×768、1093×614、911×512 三视口遍历 12 个导航入口，检查导航/控件不截断、无横向溢出、无浅色背景残留、无控制台/失败请求/HTTP≥400、正文脱敏；并实点帮助弹窗、机组跳转、一键预测、自选时间新建批次、历史回放/逐点/CSV/对照/新样本试算、批次对比与 Excel、自动运行启动/暂停、广西考核修正计算、双目标/整月/模型评估筛选与导出、逐机别名/容量搜索、SCADA+GFS 导入/质检/特征/试算/保存、模型包导出/改版导入/评分/应用、冠军 V7 固定与模拟实时/V38/V33 推理、设置保存/备份/还原/退出。
 - 本次回归实跑（临时隔离 demo candidate，Linux 等效）：`passed=true`；下载 11 个文件均非空；V7 固定 34,560 点最大差 0.0007 kW、V7 模拟实时 240 点 0.0004 kW、V38 1,440 点 0.0061 kW、V33 10,080 点 0.0317 kW；三视口 12 页全部通过，控制台错误 0、失败请求 0、HTTP≥400 0；脱敏截图位于 `runs/winddesk15/screenshots/webstyle-full-*.png`（如 `webstyle-full-dashboard-1366x768.png`、`forecast-1366x768.png`、`data-1366x768.png`、`settings-1366x768.png`），完整记录在 `runs/winddesk15/bench/webstyle_full_verify.json`。
 - 仍为 Linux 交叉构建与 Linux Chromium 等效验证，**未在 Windows 真机/WebView2 启动验收、未签名**；V38/V33 仍仅覆盖固定验证目标日 2026-04-19，V7 模拟实时仅验证窗历史切片，未接入生产实时 SCADA、未生成 ONNX；仅 validation、`test_unlocked=false`、`official_site_accuracy=null`。Windows WebStyle 重新打包文件名/哈希/`SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json` 与最终提交为准。
+
+
+## 12. 主审 54baed3 修复清单合并（2026-12-20 追加）
+
+- **P1 延迟/错序回放与数据加载**：当前风迹全功能版不再包含旧独立 `atlas-app.js` 回放实现，统一复用并加强共享脚本：`records.js` 增加请求序号、注册表刷新序号与过期错误丢弃；`ui.js` 的 `mode()` 增加序号防止慢资源覆盖后选任务；`app.js` 按需脚本失败仅在当前页面提示。`scripts/verify_winddesk_webstyle.py` 新增真实浏览器 JS 竞态回归：90 ms 旧批次 vs 5 ms 新选择、旧请求失败不覆盖新结果、慢 80 ms 日前模式 vs 快 15 ms 超短期模式，全部通过。
+- **P1 冠军面板跨任务/日期/模型隔离**：`deploy/winddesk/ui-original/champion-inline.js` 以提交时 `task + model + target_day + fixed/live` 上下文保存 job_id、轮询、结果与错误；轮询校验返回 job_id，仅更新提交上下文，当前面板只显示匹配上下文的任务/结果/错误。真实浏览器回归覆盖 V7 提交后切日前、V7 模拟实时提交后切固定验证日、V38 提交后切基线模型，切走期间不串结果、切回原上下文可恢复；共享原版风格页同代码复核通过。
+- **P2 脱敏与时钟**：显示遮罩改为脏节点处理（仅新增子树、变更文本节点、相关属性；预编译机号模式），移除 `atlas-app.js` 重复整页扫描；时钟只更新两个文本节点。2.3 s 时钟 tick 回归记录 `walks=0`（约 960 元素页面），动态插入真实站名/机号仍被正确遮罩。
+- **P2 回放 JSON 缓存复测**：f8801a5 已实现按文件 stat 缓存（LRU 4）取代每次解析；本次补充文件更新失效与超过 4 文件淘汰测试并通过。实测 `ultra.json` 冷解析 `21.64 ms`，热身 2 次后 30 次 `dispatch` 中位 `0.0137 ms`（均值 `0.0143 ms`、最大 `0.0233 ms`），对比主审 54baed3 的 `21.55 ms`。
+- **Rust sidecar 有界启动与清理**：新增 `deploy/winddesk/tauri/src/sidecar.rs`，首行读取 `recv_timeout` 默认 15 s（`WINDDESK_STARTUP_TIMEOUT_MS`，0.5–120 s 限幅）；超时、空行/无回环地址、URL 解析失败及窗口创建失败均调用 `stop_child` 终止并回收子进程。`rustc --test sidecar.rs` 2 项通过（120 ms 超时 <2 s 且子进程已回收）；`scripts/build_winddesk_tauri_windows.sh` 交叉构建成功产出 PE32+ x86-64 GUI。
+- 交付包：新命名 `WindDesk-Tauri-WebStyle-win-x64-FullFix.zip`；旧 `WindDesk-Tauri-WebStyle-win-x64-Perf.zip`、`WindDesk-Tauri-WebStyle-win-x64-Full.zip` 及原版包均保留不覆盖。SHA-256、文件大小与 `SOURCE_COMMIT` 以最终 `runs/winddesk15/champion_package/package-report.json` 与汇报为准。
+- 仍为 Linux Chromium/Playwright 等效与 Windows 交叉构建验证，未在 Windows 真机/WebView2 启动验收；数据边界（仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX）不变。

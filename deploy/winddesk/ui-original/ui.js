@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id),fmt=(v,k=2)=>Number.isFinite(v)?v.toFixed(k):'—',opt=(k,v)=>'<option value="'+k+'">'+v+'</option>'
-let u=true,view,active={true:boost},versions={true:'XGB-B',false:'ET-1'},candidate
+let u=true,view,active={true:boost},versions={true:'XGB-B',false:'ET-1'},candidate,modeNo=0
 const names={direct:'XGBoost B · 整体',sum:'逐机求和',one:'XGBoost B · 单机',et:'ExtraTrees · 单机',v0:'V1 · 历史结果',v1:'V2 · 历史结果',v2:'V3 · 历史结果',v3:'V4 · 历史结果'}
 const times=samples.cluster.times,dates=[...new Set(times.map(s=>s.slice(0,10)))]
 $('target').innerHTML=opt('cluster','全场集群')+ids.map(t=>opt(t,t+' 号机组')).join('')
@@ -9,10 +9,12 @@ function hours(){
  if([...$('hour').options].some(o=>o.value===last))$('hour').value=last
 }
 async function mode(flag){
+ const seq=++modeNo
  try{
   if(flag)await ensureUltraInputs()
   else await ensureDayAssets()
- }catch(e){notice('资源加载失败：'+e.message);return}
+ }catch(e){if(seq===modeNo)notice('资源加载失败：'+e.message);return}
+ if(seq!==modeNo)return
  if(!active[flag]&&!savedRun)active[flag]=flag?boost:forest
  requestNo++;savedRun=null;sourceTagUpdate()
  const last=$('date').value

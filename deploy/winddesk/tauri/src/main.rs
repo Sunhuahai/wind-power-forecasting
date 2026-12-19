@@ -2,10 +2,12 @@
 //! Windows Tauri 2 shell: reuse the existing WindDesk 1.5 web UI and Python sidecar.
 //! The compatibility EXE is built from the existing host launcher; this binary is
 //! only produced on Windows with WebView2 + Rust after `cargo tauri build`.
-use std::io::{BufRead, BufReader};
+mod sidecar;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 struct Sidecar(Mutex<Option<Child>>);
@@ -32,6 +34,15 @@ fn packaged_sidecar(root: &std::path::Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn startup_timeout() -> Duration {
+    let parsed = std::env::var("WINDDESK_STARTUP_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(sidecar::DEFAULT_STARTUP_TIMEOUT);
+    parsed.clamp(sidecar::MIN_STARTUP_TIMEOUT, sidecar::MAX_STARTUP_TIMEOUT)
 }
 
 fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
@@ -75,21 +86,37 @@ fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let stdout = child.stdout.take().ok_or("无法读取本地服务输出")?;
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let url = line
-        .split_whitespace()
-        .find(|part| part.starts_with("http://127.0.0.1:"))
-        .ok_or_else(|| format!("本地服务未返回回环地址：{line}"))?;
-    Ok((Url::parse(url)?, child))
+    let Some(stdout) = child.stdout.take() else {
+        sidecar::stop_child(&mut child);
+        return Err("无法读取本地服务输出".into());
+    };
+    let line = match sidecar::read_first_line(stdout, startup_timeout()) {
+        Ok(line) => line,
+        Err(error) => {
+            sidecar::stop_child(&mut child);
+            return Err(error.into());
+        }
+    };
+    let url = match sidecar::parse_startup_url(&line) {
+        Ok(url) => url,
+        Err(error) => {
+            sidecar::stop_child(&mut child);
+            return Err(error.into());
+        }
+    };
+    match Url::parse(url) {
+        Ok(parsed) => Ok((parsed, child)),
+        Err(error) => {
+            sidecar::stop_child(&mut child);
+            Err(format!("本地服务回环地址无效：{error}").into())
+        }
+    }
 }
 
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let (mut url, child) = start_sidecar().map_err(|e| e.to_string())?;
+            let (mut url, mut child) = start_sidecar().map_err(|e| e.to_string())?;
             let atlas_style = std::env::var("WINDDESK_UI").ok().as_deref() == Some("atlas")
                 || sidecar_root().join("ui_mode_atlas").is_file();
             let window_title = if atlas_style {
@@ -98,12 +125,16 @@ fn main() {
             } else {
                 "WindDesk 增强版 · 原版风格"
             };
-            app.manage(Sidecar(Mutex::new(Some(child))));
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            if let Err(error) = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title(window_title)
                 .inner_size(1366.0, 768.0)
                 .min_inner_size(1180.0, 700.0)
-                .build()?;
+                .build()
+            {
+                sidecar::stop_child(&mut child);
+                return Err(error.into());
+            }
+            app.manage(Sidecar(Mutex::new(Some(child))));
             Ok(())
         })
         .build(tauri::generate_context!())

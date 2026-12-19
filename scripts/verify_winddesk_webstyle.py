@@ -141,14 +141,15 @@ def start_server(candidate: Path, work: Path):
 
 
 class Recorder:
-    def __init__(self, page):
+    def __init__(self, page, ignore_aborted=False):
         self.console = []
         self.failed = []
         self.http_errors = []
         page.on("console", lambda m: self.console.append((m.type, m.text))
                 if m.type in ("error", "warning") else None)
         page.on("pageerror", lambda e: self.console.append(("pageerror", str(e))))
-        page.on("requestfailed", lambda r: self.failed.append((r.url, r.failure)))
+        page.on("requestfailed", lambda r: self.failed.append((r.url, r.failure))
+                if not (ignore_aborted and r.failure == "net::ERR_ABORTED") else None)
         page.on("response", lambda r: self.http_errors.append((r.status, r.url))
                 if r.status >= 400 else None)
 
@@ -674,6 +675,270 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
     context.close()
 
 
+
+def install_fetch_wrapper(page):
+    page.evaluate(
+        """() => {
+          if (window.__origFetch) return;
+          window.__origFetch = window.fetch;
+          window.__delayRules = [];
+          window.__championDone = 0;
+          window.fetch = async (input, init) => {
+            const url = typeof input === 'string' ? input : input.url;
+            let body = null;
+            try { body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null; } catch (e) {}
+            for (const rule of (window.__delayRules || [])) {
+              const matchesPath = url.includes(rule.path || '');
+              const matchesId = rule.bodyId === undefined || (body && body.id === rule.bodyId);
+              const matchesAction = rule.action === undefined || (body && body.action === rule.action);
+              if (matchesPath && matchesId && matchesAction) {
+                if (rule.delay) await new Promise(resolve => setTimeout(resolve, rule.delay));
+                if (rule.fail) throw new TypeError('simulated network error');
+              }
+            }
+            const response = await window.__origFetch(input, init);
+            if (url.includes('/api/atlas') && body && body.action === 'champion_job') {
+              response.clone().json().then(data => {
+                if (data && (data.state === 'done' || data.state === 'error')) {
+                  window.__championDone = (window.__championDone || 0) + 1;
+                }
+              }).catch(() => {});
+            }
+            return response;
+          };
+        }"""
+    )
+
+
+def set_fetch_rules(page, rules):
+    page.evaluate("rules => { window.__delayRules = rules; }", rules)
+
+
+def race_suite(browser, base_url, workspace, report):
+    """Real browser JS behavior for delayed replay/records, task switching and dirty masking."""
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page, ignore_aborted=True)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_timeout(500)
+    page.wait_for_function("() => document.querySelectorAll('#recordsPick option').length>=2", timeout=10000)
+    assert_masked(page, workspace)
+    result = {}
+
+    # 1) Delayed record responses: older 90 ms request must not overwrite newer 5 ms selection.
+    registry = http_json(base_url + "/api/registry")
+    day_ids = [row["id"] for row in registry["history"] if row["task"] == "day"]
+    ultra_ids = [row["id"] for row in registry["history"] if row["task"] == "ultra"]
+    check(day_ids and ultra_ids, "record race needs day and ultra history")
+    older, newer = day_ids[0], ultra_ids[0]
+    install_fetch_wrapper(page)
+    set_fetch_rules(page, [
+        {"path": "/api/result", "bodyId": older, "delay": 90},
+        {"path": "/api/result", "bodyId": newer, "delay": 5},
+    ])
+    page.evaluate(
+        """([a, b]) => {
+          const pick = document.getElementById('recordsPick');
+          pick.value = String(a); pick.dispatchEvent(new Event('change'));
+          pick.value = String(b); pick.dispatchEvent(new Event('change'));
+        }""", [older, newer],
+    )
+    page.wait_for_timeout(250)
+    tag = page.locator("#sourceTag").inner_text()
+    check(page.locator("#recordsPick").input_value() == str(newer),
+          f"record_race: stale record selection won ({page.locator('#recordsPick').input_value()} != {newer})")
+    check(f"#{newer}" in tag, f"record_race: tag shows stale batch {tag}")
+    check("on" in (page.locator("#us").get_attribute("class") or ""), "record_race: task tab did not follow newer record")
+    result["record_race"] = {"older": older, "newer": newer, "final_tag": tag, "stale_selection_ignored": True}
+
+    # Stale request failure must not surface an error over the newer successful record.
+    set_fetch_rules(page, [
+        {"path": "/api/result", "bodyId": older, "delay": 90, "fail": True},
+        {"path": "/api/result", "bodyId": newer, "delay": 5},
+    ])
+    page.evaluate(
+        """([a, b]) => {
+          const pick = document.getElementById('recordsPick');
+          window.__lastRecordError = '';
+          pick.value = String(a); pick.dispatchEvent(new Event('change'));
+          pick.value = String(b); pick.dispatchEvent(new Event('change'));
+        }""", [older, newer],
+    )
+    page.wait_for_timeout(250)
+    alert_text = page.locator("#alert").inner_text()
+    check(page.locator("#recordsPick").input_value() == str(newer), "record_race: stale error changed selection")
+    check(not alert_text, f"record_race: stale request error leaked: {alert_text}")
+    result["record_race"]["stale_error_ignored"] = True
+
+    # 2) Mode switch race: a slower day-mode load must not override a newer ultra switch.
+    mode_state = page.evaluate(
+        """async () => {
+          await ensureDayAssets();
+          const originalUltra = ensureUltraInputs, originalDay = ensureDayAssets;
+          window.ensureUltraInputs = () => new Promise(resolve => setTimeout(resolve, 15));
+          window.ensureDayAssets = () => new Promise(resolve => setTimeout(resolve, 80));
+          const slowDay = mode(false);
+          const fastUltra = mode(true);
+          await Promise.all([slowDay, fastUltra]);
+          window.ensureUltraInputs = originalUltra;
+          window.ensureDayAssets = originalDay;
+          return {
+            ultraOn: document.getElementById('us').className,
+            dayOn: document.getElementById('da').className,
+            label: document.getElementById('dateLabel').textContent,
+            hourHidden: document.getElementById('hour').hidden,
+          };
+        }"""
+    )
+    check("on" in mode_state["ultraOn"] and "on" not in mode_state["dayOn"],
+          f"mode_race: slower day mode overrode ultra: {mode_state}")
+    check(mode_state["label"] == "起报日期" and mode_state["hourHidden"] is False,
+          f"mode_race: final controls not ultra: {mode_state}")
+    result["mode_race"] = mode_state
+
+    def fresh_forecast():
+        page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        page.wait_for_timeout(400)
+        page.click('#nav a[href="#forecast"]')
+        wait_page(page, "forecast")
+        page.wait_for_function("() => document.querySelectorAll('#ciTasks button').length===3", timeout=15000)
+        install_fetch_wrapper(page)
+        set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "delay": 80}])
+
+    def wait_submission_processed():
+        page.wait_for_function("() => (window.__championDone || 0) >= 1", timeout=30000)
+        page.wait_for_timeout(220)
+
+    # 3) V7 submission switched to day_ahead must stay in the ultra_short context.
+    fresh_forecast()
+    page.wait_for_function("() => !document.querySelector('#ciRun').disabled", timeout=10000)
+    page.click("#ciRun")
+    page.locator('#ciTasks button[data-task="day_ahead"]').click()
+    wait_submission_processed()
+    check("日前" in page.locator("#ciTasks button.on").inner_text(), "champion_cross_task: not on day_ahead")
+    day_ok = page.locator("#championInline .ci-actions .ci-tag.ok").count()
+    day_job = page.locator("#championInline .ci-job").all_text_contents()
+    day_error = page.locator("#championInline .ci-error").all_text_contents()
+    check(day_ok == 0, "champion_cross_task: ultra result leaked into day_ahead panel")
+    check(not any("34560" in text for text in day_job), f"champion_cross_task: ultra job leaked: {day_job}")
+    check(not day_error, f"champion_cross_task: unexpected error: {day_error}")
+    page.locator('#ciTasks button[data-task="ultra_short"]').click()
+    page.wait_for_function(
+        "() => { const panel=document.querySelector('#championInline'); "
+        "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('最大差') && panel.textContent.includes('34560 点'); }",
+        timeout=15000,
+    )
+    result["champion_cross_task"] = {
+        "day_panel_clean": True,
+        "restored_points": "34560",
+        "restored_tag": page.locator("#championInline .ci-actions .ci-tag.ok").inner_text(),
+    }
+
+    # 4) Live-issue submission switched to fixed validation day must not share the result.
+    fresh_forecast()
+    page.wait_for_function("() => !document.querySelector('#ciRun').disabled", timeout=10000)
+    page.click("#ciLiveMode")
+    page.wait_for_timeout(100)
+    page.click("#ciRun")
+    page.locator("#ciFixedMode").click()
+    wait_submission_processed()
+    fixed_ok = page.locator("#championInline .ci-actions .ci-tag.ok").count()
+    check(fixed_ok == 0, "champion_cross_date: live result leaked into fixed validation context")
+    page.locator("#ciLiveMode").click()
+    page.wait_for_function(
+        "() => { const panel=document.querySelector('#championInline'); "
+        "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('模拟起报') && panel.textContent.includes('240 点'); }",
+        timeout=15000,
+    )
+    result["champion_cross_date"] = {
+        "fixed_panel_clean": True,
+        "restored_points": "240",
+        "restored_tag": page.locator("#championInline .ci-actions .ci-tag.ok").inner_text(),
+    }
+
+    # 5) Day-ahead champion submission switched to baseline model must not show under baseline.
+    fresh_forecast()
+    page.locator('#ciTasks button[data-task="day_ahead"]').click()
+    page.wait_for_timeout(200)
+    page.wait_for_function("() => !document.querySelector('#ciRun').disabled", timeout=10000)
+    page.click("#ciRun")
+    page.locator("#ciModels button").nth(1).click()
+    wait_submission_processed()
+    baseline_ok = page.locator("#championInline .ci-actions .ci-tag.ok").count()
+    check(baseline_ok == 0, "champion_cross_model: champion result leaked into baseline model context")
+    page.locator("#ciModels button").nth(0).click()
+    page.wait_for_function(
+        "() => { const panel=document.querySelector('#championInline'); "
+        "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('最大差') && panel.textContent.includes('1440 点'); }",
+        timeout=15000,
+    )
+    result["champion_cross_model"] = {
+        "baseline_panel_clean": True,
+        "restored_points": "1440",
+        "restored_tag": page.locator("#championInline .ci-actions .ci-tag.ok").inner_text(),
+    }
+
+    # 6) Clock ticks and dynamic renders must not trigger full-body mask rescans.
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    page.add_init_script(
+        """() => {
+          window.__maskWalk = { walks: 0, nodes: 0, maxNodes: 0 };
+          const original = Document.prototype.createTreeWalker;
+          Document.prototype.createTreeWalker = function(...args) {
+            const walker = original.apply(this, args);
+            const next = walker.nextNode.bind(walker);
+            let count = 0;
+            walker.nextNode = function() {
+              const node = next();
+              if (node) {
+                count += 1; window.__maskWalk.nodes += 1;
+                if (count > window.__maskWalk.maxNodes) window.__maskWalk.maxNodes = count;
+              }
+              return node;
+            };
+            window.__maskWalk.walks += 1;
+            return walker;
+          };
+        }"""
+    )
+    page.reload(wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_timeout(300)
+    page.evaluate("() => { window.__maskWalk = { walks: 0, nodes: 0, maxNodes: 0 }; }")
+    page.wait_for_timeout(2300)
+    walk = page.evaluate("() => window.__maskWalk")
+    body_nodes = page.evaluate("() => document.querySelectorAll('body *').length")
+    check(walk["maxNodes"] < 80, f"dirty mask walked too many nodes: {walk}")
+    check(walk["nodes"] < 200, f"dirty mask rescanned on clock ticks: {walk}")
+    first_id = sorted(workspace["turbines"])[0]
+    page.evaluate(
+        """([station, unit]) => {
+          const probe = document.createElement('div');
+          probe.id = 'maskProbe';
+          probe.textContent = station + ' / ' + unit;
+          document.body.appendChild(probe);
+        }""", [workspace["station"], first_id],
+    )
+    page.wait_for_timeout(120)
+    probe_text = page.locator("#maskProbe").inner_text()
+    check(workspace["station"] not in probe_text and first_id not in probe_text,
+          f"dirty mask did not mask dynamic text: {probe_text}")
+    check("示范风电场" in probe_text and "机组01" in probe_text,
+          f"dirty mask dynamic alias mismatch: {probe_text}")
+    assert_masked(page, workspace)
+    result["dirty_mask"] = {"walks": walk["walks"], "nodes": walk["nodes"],
+                            "max_nodes_per_walk": walk["maxNodes"], "body_elements": body_nodes,
+                            "dynamic_masked": True}
+    recorder.assert_clean("race suite")
+    report["race_regressions"] = result
+    report["race_console_errors"] = recorder.console
+    context.close()
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
@@ -711,6 +976,7 @@ def main() -> int:
             try:
                 for vw, vh in VIEWPORTS:
                     audit_viewport(browser, base_url, workspace, vw, vh, args.screenshots, report)
+                race_suite(browser, base_url, workspace, report)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()
@@ -721,6 +987,7 @@ def main() -> int:
             "viewports": list(report["viewports"]),
             "downloads": len(report["downloads"]),
             "operations": sorted(report["operations"]),
+            "race_regressions": sorted(report["race_regressions"]),
             "champion": {k: v["max_abs_diff_kw"] for k, v in report["operations"]["champion"].items()},
             "output": str(args.output),
         }, ensure_ascii=False, indent=2))

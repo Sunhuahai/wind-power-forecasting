@@ -100,3 +100,44 @@ def test_series_from_csv_lead_filter_and_live_aggregation(tmp_path):
     assert hourly["lead"] == 4 and hourly["aggregation"] == "hourly_mean"
     assert hourly["labels"] == ["00:00", "01:00"]
     assert hourly["values_mw"] == [4.0, 2.0]
+
+
+def test_replay_cache_invalidates_on_file_change_and_is_bounded(tmp_path):
+    import os
+    from windpower.fleet import winddesk_extension as ext
+
+    previous = dict(ext._REPLAY_CACHE)
+    ext._REPLAY_CACHE.clear()
+    try:
+        replay_dir = tmp_path / "atlas"
+        replay_dir.mkdir()
+        path = replay_dir / "ultra.json"
+        path.write_text(json.dumps({"60": {"values_mw": [1.0]}}), encoding="utf-8")
+        first = ext.dispatch(replay_dir, tmp_path, {"action": "replay", "task": "ultra", "lead": 60})
+        assert first == {"values_mw": [1.0]}
+        cached = list(ext._REPLAY_CACHE.values())
+        assert len(cached) == 1
+
+        # Same path but a new mtime/signature must invalidate the cached payload.
+        path.write_text(json.dumps({"60": {"values_mw": [2.0]}}), encoding="utf-8")
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        second = ext.dispatch(replay_dir, tmp_path, {"action": "replay", "task": "ultra", "lead": 60})
+        assert second == {"values_mw": [2.0]}
+        assert len(list(ext._REPLAY_CACHE.values())) == 1
+
+        # Only the four most recently used replay files are retained.
+        for index in range(5):
+            folder = tmp_path / f"atlas-{index}"
+            folder.mkdir()
+            (folder / "ultra.json").write_text(
+                json.dumps({"60": {"values_mw": [float(index)]}}), encoding="utf-8")
+            assert ext.dispatch(folder, tmp_path, {"action": "replay", "task": "ultra", "lead": 60}) == {
+                "values_mw": [float(index)]}
+        assert len(ext._REPLAY_CACHE) == ext._MAX_REPLAY_FILES == 4
+        assert str((tmp_path / "atlas-0" / "ultra.json").resolve()) not in ext._REPLAY_CACHE
+        with pytest.raises(ValueError, match="提前量"):
+            ext.dispatch(replay_dir, tmp_path, {"action": "replay", "task": "ultra", "lead": 120})
+    finally:
+        ext._REPLAY_CACHE.clear()
+        ext._REPLAY_CACHE.update(previous)

@@ -141,3 +141,11 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
    - `WindDesk-Tauri-WebStyle-win-x64-Perf.zip`
    - `WindDesk-Champion-compat-win-x64-Perf.zip`
    - `WindDesk-Champion-source-Perf.zip`
+
+
+## 7. 主审 54baed3 复测补充（2026-12-20）
+
+- **回放缓存**：`winddesk_extension.py` 的按文件 stat 缓存（LRU 4）实测 `ultra.json` 冷解析 `21.64 ms`，热身 2 次 + 30 次 `dispatch(replay,ultra,60)` 中位 **0.0137 ms**（均值 0.0143 ms、最大 0.0233 ms）；较主审 54baed3 每次解析约 21.55 ms 显著下降。新增测试覆盖文件修改后失效重读、最多保留 4 个文件与越界提前量报错。
+- **风迹时钟/脱敏**：遮罩改为脏节点 MutationObserver；2.3 s 时钟 tick 窗口内回归统计 `createTreeWalker` 调用 0 次（页面约 960 个元素），动态插入敏感文本仍被遮罩。时钟由 `innerHTML` 全替换改为复用 span/文本节点/CST 节点。
+- **共享脚本竞态保护**：`records.js`/`ui.js`/`app.js` 增加请求与模式序号及过期错误过滤；`champion-inline.js` 每个提交按任务/模型/目标日/固定或实时上下文隔离并用 `job_id` 校验轮询。真实浏览器回归见 `scripts/verify_winddesk_webstyle.py` 的 `race_regressions`。
+- **Tauri 启动**：Rust sidecar 首行等待改为带超时通道读取并统一清理子进程；`sidecar.rs` 2 项 rustc 测试通过，Windows x64 交叉构建成功。

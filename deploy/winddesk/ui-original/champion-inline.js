@@ -1,5 +1,10 @@
 /* Original-style WindDesk 1.5 in-place additions: algorithm selection, trust,
- * recommendation, validation-input readiness and demo display masking. */
+ * recommendation, validation-input readiness and demo display masking.
+ *
+ * Rendering is isolated per submission context (task + model + target day +
+ * fixed/simulated-live mode) and polls verify the submitted job_id, so delayed
+ * responses cannot leak into another task, date or model panel. Demo masking
+ * only visits mutated nodes instead of rescanning the whole document. */
 (() => {
   const panel = document.getElementById('championInline')
   if (!panel) return
@@ -13,8 +18,8 @@
   const role = {champion:'主力', baseline:'基线', comparison:'对照', fallback:'后备'}
   const state = {
     task: 'ultra_short', model: '', catalog: null, workspace: null, liveMode: false,
-    job: null, timer: 0, error: '', notice: '', results: {},
-    mask: {active:false, station:'', map:{}, scheduled:false},
+    catalogError: '', contexts: new Map(),
+    mask: {active:false, station:'', map:{}, patterns:[], observer:null},
   }
 
   async function call(params, timeout = 30000) {
@@ -34,38 +39,52 @@
     } finally { clearTimeout(timer) }
   }
 
-  // ---- display-only masking for demo workspaces ----
+  // ---- display-only masking for demo workspaces (dirty-node processing) ----
+  const MASK_ATTRS = ['title', 'aria-label', 'placeholder']
+  const MASK_SELECTOR = '[title],[aria-label],[placeholder]'
+
   function maskText(text) {
     if (!state.mask.active || !text) return text
-    let out = state.mask.station ? text.split(state.mask.station).join('示范风电场') : text
-    for (const [id, alias] of Object.entries(state.mask.map)) {
-      const pattern = new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g')
-      out = out.replace(pattern, alias)
-    }
+    let out = state.mask.station ? String(text).split(state.mask.station).join('示范风电场') : String(text)
+    for (const [pattern, alias] of state.mask.patterns) out = out.replace(pattern, alias)
     return out.replace(/\b24\.75\b/g, '已隐藏').replace(/\b109\.75\b/g, '已隐藏')
   }
-  function applyMask() {
-    if (!state.mask.active) return
-    document.title = maskText(document.title)
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-    const nodes = []
-    while (walker.nextNode()) nodes.push(walker.currentNode)
-    for (const node of nodes) {
-      const parent = node.parentElement
-      if (!parent || ['SCRIPT','STYLE','NOSCRIPT'].includes(parent.tagName)) continue
-      const masked = maskText(node.nodeValue)
-      if (masked !== node.nodeValue) node.nodeValue = masked
-    }
-    for (const el of document.querySelectorAll('[title],[aria-label],[placeholder]')) {
-      for (const attr of ['title','aria-label','placeholder']) {
-        const value = el.getAttribute(attr)
-        if (value) {
-          const masked = maskText(value)
-          if (masked !== value) el.setAttribute(attr, masked)
-        }
-      }
+
+  function maskTextNode(node) {
+    if (!state.mask.active || !node || node.nodeType !== 3) return
+    const parent = node.parentElement
+    if (!parent || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) return
+    const masked = maskText(node.nodeValue)
+    if (masked !== node.nodeValue) node.nodeValue = masked
+  }
+
+  function maskAttributes(el) {
+    if (!state.mask.active || !el || el.nodeType !== 1) return
+    for (const attr of MASK_ATTRS) {
+      const value = el.getAttribute(attr)
+      if (!value) continue
+      const masked = maskText(value)
+      if (masked !== value) el.setAttribute(attr, masked)
     }
   }
+
+  // Walk only an added/rendered subtree, never the whole document body.
+  function maskSubtree(node) {
+    if (!state.mask.active || !node) return
+    if (node.nodeType === 3) { maskTextNode(node); return }
+    if (node.nodeType !== 1) return
+    if (node.matches?.(MASK_SELECTOR)) maskAttributes(node)
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) maskTextNode(walker.currentNode)
+    for (const el of node.querySelectorAll(MASK_SELECTOR)) maskAttributes(el)
+  }
+
+  function applyInitialMask() {
+    if (!state.mask.active) return
+    document.title = maskText(document.title)
+    maskSubtree(document.body)
+  }
+
   function setupMask(workspace) {
     if (!workspace?.demo) {
       const name = workspace?.station || '示范风电场'
@@ -80,12 +99,26 @@
     Object.keys(workspace.turbines || {}).sort().forEach((id, i) => {
       state.mask.map[id] = '机组' + String(i + 1).padStart(2, '0')
     })
-    applyMask()
-    new MutationObserver(() => {
-      if (state.mask.scheduled) return
-      state.mask.scheduled = true
-      setTimeout(() => { state.mask.scheduled = false; applyMask() }, 30)
-    }).observe(document.body, {childList:true, subtree:true, characterData:true})
+    state.mask.patterns = Object.entries(state.mask.map).map(([id, alias]) => [
+      new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), alias,
+    ])
+    applyInitialMask()
+    state.mask.observer = new MutationObserver(records => {
+      if (!state.mask.active) return
+      for (const record of records) {
+        if (record.type === 'characterData') {
+          maskTextNode(record.target)
+        } else if (record.type === 'attributes') {
+          maskAttributes(record.target)
+        } else if (record.type === 'childList') {
+          for (const node of record.addedNodes) maskSubtree(node)
+        }
+      }
+    })
+    state.mask.observer.observe(document.body, {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: MASK_ATTRS,
+    })
   }
 
   function models() { return state.catalog?.models?.[state.task]?.models || [] }
@@ -96,16 +129,38 @@
   function inputFor() { return state.catalog?.inputs?.[state.task] || {} }
   function recFor() { return state.catalog?.recommendations?.[state.task] || null }
 
-  function decision(model) {
+  function contextFor() {
+    const model = selected()
+    const p = portableFor()
+    const live = p.live_issue || null
+    const liveMode = Boolean(state.task === 'ultra_short' && state.liveMode && live)
+    const input = inputFor()
+    let fallbackDay = '—'
+    if (input.data_time?.validation_end_exclusive) {
+      const d = new Date(input.data_time.validation_end_exclusive + 'T00:00:00Z')
+      d.setUTCDate(d.getUTCDate() - 1)
+      fallbackDay = d.toISOString().slice(0, 10)
+    }
+    const targetDay = liveMode ? live.target_day
+      : (model?.portable_target_day || p.target_day || fallbackDay)
+    const modelId = model?.id || ''
+    const key = [state.task, modelId, targetDay || '', liveMode ? 'live' : 'fixed'].join('|')
+    return {
+      key, task: state.task, model, modelId, p, live, liveMode, input,
+      targetDay, rec: recFor(),
+    }
+  }
+
+  function decision(ctx) {
+    const {model, p, live, liveMode, targetDay} = ctx
     if (!model) return {degraded:true, reason:'模型目录未加载'}
-    const p = portableFor(), live = p.live_issue || null
     if (model.role === 'fallback') return {degraded:true, reason:'轻量后备：缺少主力可携带权重或输入时可用，不输出历史概率'}
     if (model.role !== 'champion') return {degraded:true, reason:'对照/基线算法仅用于验证回放，不参与在线主力推理'}
-    if (live && live.target_day === state.targetDay) {
+    if (liveMode && live && live.target_day === targetDay) {
       return {degraded:false, simulated_live:true,
         reason:'模拟实时起报切片校验通过（历史逐机SCADA+NWP，无未来实测，未来 24 步），无需训练库/数据库'}
     }
-    if (p.available && p.target_day === (state.targetDay || p.target_day)) {
+    if (p.available && p.target_day === targetDay) {
       return {degraded:false, reason:'可携带权重、变换与固定验证输入切片校验通过，无需训练库/数据库'}
     }
     return {degraded:true, reason:p.available ? `可携带制品仅覆盖 ${p.target_day || '未知日期'}` : (p.reason || '尚未导出可携带权重/变换制品')}
@@ -118,28 +173,19 @@
   }
 
   function render() {
-    if (state.mask.active) setTimeout(applyMask, 0)
     panel.hidden = false
-    const model = selected()
-    const p = portableFor()
-    const live = p.live_issue || null
-    const liveMode = Boolean(state.task === 'ultra_short' && state.liveMode && live)
-    const input = inputFor()
-    const rec = recFor()
+    const ctx = contextFor()
+    const {model, p, live, liveMode, input, targetDay, rec} = ctx
     const cal = model?.calibration
-    let fallbackDay = '—'
-    if (input.data_time?.validation_end_exclusive) {
-      const d = new Date(input.data_time.validation_end_exclusive + 'T00:00:00Z')
-      d.setUTCDate(d.getUTCDate() - 1)
-      fallbackDay = d.toISOString().slice(0, 10)
-    }
-    const targetDay = liveMode ? live.target_day
-      : (model?.portable_target_day || p.target_day || state.targetDay || fallbackDay)
-    state.targetDay = targetDay
-    const dec = decision(model)
+    const dec = decision(ctx)
     const canRun = model?.role === 'champion' && p.available
       && (p.target_day === targetDay || (live && live.target_day === targetDay))
-    const result = state.results[state.task]
+    // Only the submission matching the currently displayed context is shown.
+    const submission = state.contexts.get(ctx.key)
+    const result = submission?.result || null
+    const job = submission?.job || null
+    const notice = submission?.notice || ''
+    const error = submission?.error || state.catalogError || ''
     const taskModels = models()
     panel.innerHTML = `
       <div class="ci-head">
@@ -183,78 +229,103 @@
             <button type="button" class="primary" id="ciRun" ${canRun ? '' : 'disabled'}>${model?.role === 'champion' ? (liveMode ? '运行模拟实时起报推理（24步）' : '运行可携带主力推理') : '选择主力模型后可运行'}</button>
             ${result ? `<span class="ci-tag ok">${result.mode === 'portable_db_free_simulated_live_issue' ? '已运行模拟起报 · 未来24步 · ' : '已运行 · '}最大差 ${fmt(result.comparison?.max_abs_diff_kw, 4)} kW</span>` : ''}
           </div>
-          ${state.notice ? `<div class="ci-job">${esc(state.notice)}</div>` : ''}
-          ${state.job ? `<div class="ci-job">任务 ${esc(state.job.state)}${state.job.comparison ? ' · ' + state.job.comparison.samples + ' 点' : ''}${state.job.error ? ' · ' + esc(state.job.error) : ''}</div>` : ''}
-          ${state.error ? `<div class="ci-error" role="alert">${esc(state.error)}</div>` : ''}
+          ${notice ? `<div class="ci-job">${esc(notice)}</div>` : ''}
+          ${job ? `<div class="ci-job">任务 ${esc(job.state)}${job.comparison ? ' · ' + job.comparison.samples + ' 点' : ''}${job.error ? ' · ' + esc(job.error) : ''}</div>` : ''}
+          ${error ? `<div class="ci-error" role="alert">${esc(error)}</div>` : ''}
         </div>
       </div>`
     panel.querySelectorAll('#ciTasks button').forEach(button => {
       button.onclick = () => {
         state.task = button.dataset.task
         state.model = ''
-        state.error = ''
-        state.notice = ''
-        state.targetDay = ''
         state.liveMode = false
         render()
       }
     })
     panel.querySelectorAll('#ciModels button').forEach(button => {
-      button.onclick = () => { state.model = button.dataset.model; state.error = ''; render() }
+      button.onclick = () => { state.model = button.dataset.model; render() }
     })
     const liveChip = document.getElementById('ciLiveMode')
-    if (liveChip) liveChip.onclick = () => {
-      state.liveMode = true; state.targetDay = p.live_issue.target_day; state.error = ''; state.notice = ''; render()
-    }
+    if (liveChip) liveChip.onclick = () => { state.liveMode = true; render() }
     const fixedChip = document.getElementById('ciFixedMode')
-    if (fixedChip) fixedChip.onclick = () => {
-      state.liveMode = false; state.targetDay = p.target_day || ''; state.error = ''; state.notice = ''; render()
-    }
+    if (fixedChip) fixedChip.onclick = () => { state.liveMode = false; render() }
     const run = document.getElementById('ciRun')
     if (run) run.onclick = startInfer
   }
 
   async function startInfer() {
-    const model = selected(), p = portableFor(), live = p.live_issue || null
-    const liveReady = Boolean(live && live.target_day === state.targetDay)
-    if (!model || model.role !== 'champion' || !p.available
-        || (p.target_day !== state.targetDay && !liveReady)) {
-      state.error = '当前选择不是已就绪的可携带主力模型'
-      render(); return
+    const ctx = contextFor()
+    const {model, p, live} = ctx
+    const liveReady = Boolean(live && ctx.liveMode && live.target_day === ctx.targetDay)
+    const canRun = Boolean(model && model.role === 'champion' && p.available
+      && (p.target_day === ctx.targetDay || liveReady))
+    const previous = state.contexts.get(ctx.key)
+    if (!canRun) {
+      if (previous?.timer) clearTimeout(previous.timer)
+      state.contexts.set(ctx.key, {
+        ...(previous || {}), key: ctx.key, task: ctx.task, modelId: ctx.modelId,
+        targetDay: ctx.targetDay, liveMode: ctx.liveMode,
+        jobId: null, job: null, timer: null, result: previous?.result || null,
+        notice: '', error: '当前选择不是已就绪的可携带主力模型',
+      })
+      render()
+      return
     }
-    state.error = ''
-    state.notice = '正在提交可携带主力推理任务（无训练库/数据库）…'
+    if (previous?.timer) clearTimeout(previous.timer)
+    const submission = {
+      key: ctx.key, task: ctx.task, modelId: ctx.modelId,
+      targetDay: ctx.targetDay, liveMode: ctx.liveMode,
+      jobId: null, job: null, timer: null, result: null,
+      notice: '正在提交可携带主力推理任务（无训练库/数据库）…', error: '',
+    }
+    state.contexts.set(ctx.key, submission)
     render()
     try {
-      state.job = await call({action:'champion_infer', task:state.task, target_day:state.targetDay})
-      state.notice = '推理任务已启动，正在后台校验固定验证输入切片…'
-      poll()
-    } catch (e) { state.error = e.message; state.notice = '' }
-    render()
+      const started = await call({action:'champion_infer', task:ctx.task, target_day:ctx.targetDay})
+      if (state.contexts.get(ctx.key) !== submission) return
+      if (!started?.job_id) throw Error('本地服务未返回推理任务编号')
+      submission.jobId = started.job_id
+      submission.job = started
+      submission.notice = '推理任务已启动，正在后台校验固定验证输入切片…'
+      render()
+      poll(submission, 60)
+    } catch (e) {
+      if (state.contexts.get(ctx.key) !== submission) return
+      submission.error = e.message
+      submission.notice = ''
+      render()
+    }
   }
 
-  function poll(delay = 60) {
-    clearTimeout(state.timer)
-    if (!state.job?.job_id) return
-    state.timer = setTimeout(async () => {
+  function poll(submission, delay = 60) {
+    if (state.contexts.get(submission.key) !== submission || !submission.jobId) return
+    submission.timer = setTimeout(async () => {
+      submission.timer = null
+      if (state.contexts.get(submission.key) !== submission) return
       let retry = false
       try {
-        state.job = await call({action:'champion_job', job_id:state.job.job_id})
-        if (state.job.state === 'done') {
-          state.notice = '可携带模型推理完成。'
-          const result = state.job.result || {}
-          state.results[state.task] = {
-            comparison: state.job.comparison || result.comparison || null,
-            target_day: result.target_day || state.targetDay,
-            mode: result.mode || (state.job.comparison || {}).mode || null,
-            issue_at: result.issue_at || (state.job.comparison || {}).issue_at || null,
+        const job = await call({action:'champion_job', job_id:submission.jobId})
+        if (state.contexts.get(submission.key) !== submission) return
+        if (!job || job.job_id !== submission.jobId) throw Error('推理任务编号不匹配')
+        submission.job = job
+        if (job.state === 'done') {
+          submission.notice = '可携带模型推理完成。'
+          const result = job.result || {}
+          submission.result = {
+            comparison: job.comparison || result.comparison || null,
+            target_day: result.target_day || submission.targetDay,
+            mode: result.mode || (job.comparison || {}).mode || null,
+            issue_at: result.issue_at || (job.comparison || {}).issue_at || null,
           }
-        } else if (state.job.state === 'error') {
-          state.error = state.job.error || '推理失败'; state.notice = ''
+        } else if (job.state === 'error') {
+          submission.error = job.error || '推理失败'; submission.notice = ''
         } else retry = true
-      } catch (e) { state.error = e.message; state.notice = '' }
+      } catch (e) {
+        if (state.contexts.get(submission.key) !== submission) return
+        submission.error = e.message; submission.notice = ''
+      }
       render()
-      if (retry) poll(Math.min(300, Math.max(100, Math.round(delay * 1.5))))
+      if (retry) poll(submission, Math.min(300, Math.max(100, Math.round(delay * 1.5))))
     }, delay)
   }
 
@@ -265,8 +336,8 @@
     } catch {}
     try {
       state.catalog = await call({action:'champions'})
-      state.error = ''
-    } catch (e) { state.error = e.message }
+      state.catalogError = ''
+    } catch (e) { state.catalogError = e.message }
     render()
   }
   init()
