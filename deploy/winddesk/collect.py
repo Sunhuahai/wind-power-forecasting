@@ -3,10 +3,11 @@ import argparse
 from datetime import datetime
 import json
 import os
+from functools import partial
 from pathlib import Path
 from time import sleep
 
-from wind_inference import predict
+from forecast.wind_inference import predict
 from windpower.fleet.weather_delivery import collect, next_run, sync
 
 
@@ -18,9 +19,11 @@ def main():
     group.add_argument("--schedule", action="store_true")
     parser.add_argument("--gfs-only", action="store_true")
     args = parser.parse_args()
+    model = json.loads(Path("forecast/model.json").read_bytes()) if not args.dry_run else None
     while True:
         try:
-            report = collect(predict, dry_run=args.dry_run, sources=["gfs_18z"] if args.gfs_only else None)
+            report = collect(partial(predict, model=model), dry_run=args.dry_run,
+                             sources=["gfs_18z"] if args.gfs_only else None)
             print(json.dumps(report), flush=True)
             if not args.schedule:
                 return 0 if args.dry_run or report["forecast"] else 2

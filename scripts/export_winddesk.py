@@ -10,7 +10,7 @@ import zipfile
 import numpy as np
 
 from windpower.fleet import dashboard_forecast as live
-from windpower.fleet import wind_inference as api
+from windpower.fleet import confidence, wind_inference as api
 
 
 def encode(value):
@@ -95,7 +95,7 @@ def main():
         delivered = np.concatenate([row[key] for row in portable])[valid]
         np.testing.assert_array_equal(delivered, expected)
         flags = np.array([int(f[key]) for _, f in records])
-        probs = np.array([api.reliability(model["calibration"], d)[key]["probability"] for d, _ in records])
+        probs = np.array([confidence.reliability(model["calibration"], d)[key]["probability"] for d, _ in records])
         overall = model["calibration"]["all"]
         prior = overall["hits"][key]/overall["days"]
         validation["models"][key] = dict(hits=int(flags.sum()), brier=float(np.mean((probs-flags)**2)),
@@ -113,19 +113,25 @@ def main():
                     weighted=False, LightGBM=cfg["model"]["params"],
                     Spline={k: json.loads(Path("configs/fleet_day_ahead_curve.json").read_text())[k]
                             for k in ("curve_quantile_knots", "curve_degree", "ridge_alpha")})
-    files = {name: (Path("deploy/winddesk")/name).read_bytes() for name in ("README.md", "check.py", "demo.py", "START.cmd", "check_research.py", "collect.py",
-                                                                           "requirements.txt", "requirements-research.txt", "INTEGRATION.md")}
+    delivery = Path("deploy/winddesk")
+    files = {name: (delivery / name).read_bytes() for name in (
+        "README.md", "check.py", "check_research.py", "collect.py",
+        "requirements.txt", "requirements-research.txt", "INTEGRATION.md",
+    )}
     files.update(core_files())
-    files["START.cmd"] = files["START.cmd"].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    files["winddesk_adapter.py"] = Path("src/windpower/fleet/winddesk_adapter.py").read_bytes()
-    files["adapter-input.json"] = encode(dict(request=sample, algorithm="LightGBM", minutes=60,
-                                               target_day=sample["target_day"], as_of=sample["received_at"]))
-    files.update({"wind_inference.py": Path(api.__file__).read_bytes(), "SOURCE_COMMIT": commit.encode(),
-                  "configs/experiments/forecast.json": encode(settings), "validation.json": encode(validation),
-                  "model.json": json.dumps(model, allow_nan=False, separators=(",", ":")).encode(),
-                  "example.json": encode(sample), "expected.json": encode(api.predict(sample, model))})
+    files.update({
+        "SOURCE_COMMIT": commit.encode(),
+        "forecast/__init__.py": b"",
+        "forecast/wind_inference.py": Path(api.__file__).read_bytes(),
+        "forecast/confidence.py": Path(confidence.__file__).read_bytes(),
+        "forecast/model.json": json.dumps(model, allow_nan=False, separators=(",", ":")).encode(),
+        "configs/experiments/forecast.json": encode(settings),
+        "examples/validation.json": encode(validation),
+        "examples/input.json": encode(sample),
+        "examples/expected.json": encode(api.predict(sample, model)),
+    })
     files["SHA256SUMS"] = "".join(f"{sha256(b).hexdigest()}  {n}\n" for n, b in files.items()).encode()
-    dest = Path("周进展/2026-W51（12-14～12-20）/归档/本地交付/广西十机_预测算法与气象采集.zip")
+    dest = Path("周进展/2026-W51（12-14～12-20）/归档/本地交付/风电预测算法与气象采集_源码.zip")
     dest.parent.mkdir(exist_ok=True, parents=True)
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, content in files.items():

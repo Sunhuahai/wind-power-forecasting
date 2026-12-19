@@ -7,7 +7,7 @@ import numpy as np
 
 from windpower.fleet import data
 from windpower.fleet.weather_delivery import gfs_request
-from windpower.fleet import wind_inference as api
+from windpower.fleet import confidence, wind_inference as api
 from windpower.fleet.online_ensemble import gx_daily_loss
 from windpower.fleet.ifs_oper_archive import GRID
 from windpower.fleet.models import LightGBMFleetModel, WeightedCurveModel
@@ -118,7 +118,7 @@ def build_model():
     trees = models["LightGBM"].booster_.dump_model()["tree_info"]
     bundle = dict(grid=list(GRID), cap_kw=cap, samples=n, train_end=str((stop-timedelta(days=1)).date()),
                   trees=[compact_tree(t["tree_structure"]) for t in trees],
-                  spline=compact_spline(models["Spline"]), calibration=api.calibrate(history))
+                  spline=compact_spline(models["Spline"]), calibration=confidence.calibrate(history))
     return bundle, cfg, models, data.training_capacity_kw(power)
 
 
@@ -131,7 +131,7 @@ def predict(summary):
     if target-timedelta(days=1) <= datetime.fromisoformat(model["train_end"]).date():
         raise ValueError("Forecast target overlaps the fitting window")
     curves = api.curves(model, uv)
-    gap = api.difference(*curves.values())
+    gap = confidence.difference(*curves.values())
     return dict(curves=curves, samples=model["samples"], trainEnd=model["train_end"],
-                confidence=api.reliability(model["calibration"], gap), disagreement=round(gap, 3),
+                confidence=confidence.reliability(model["calibration"], gap), disagreement=round(gap, 3),
                 generated=datetime.now(data.SITE_TZ).isoformat())

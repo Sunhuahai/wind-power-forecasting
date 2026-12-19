@@ -1,8 +1,8 @@
-# 开发者接入顺序
+# 气象采集与训练源码说明
 
-## 1. 先跑离线预测
+## 1. 复用已有工程
 
-先读 README.md 并运行 START.cmd。软件端建议导入 winddesk_adapter.py，同目录保留 wind_inference.py 与 model.json。集成时先在示例库中试用。
+已有调度器时可参考 collect.py 的单次流程。weather_delivery.py 中的 next_run 负责时间安排，gfs_request 从缓存组装完整批次，collect 串联下载和示例出报。已有同批次气象时可以跳过下载，直接按 README.md 中的顺序构造风分量。采集和训练均可独立于界面开发。
 
 ## 2. 自动采集与出报
 
