@@ -1,6 +1,13 @@
 // Schematic only. Geometry and blade motion do not encode turbine telemetry.
 function landscape(){
-  let terrain='',machines=''
+  let terrain='',machines='',particles=''
+  // Schematic light points follow the contours without encoding real positions.
+  for(let i=0;i<1250;i++){
+    const x=i*137.507%360
+    const y=100+Math.sin(x/42)*12+Math.cos(x/23)*7+(i*59.047%100)
+    const r=(i%13===0?1.04:.48)
+    particles+='<circle cx="'+x.toFixed(1)+'" cy="'+y.toFixed(1)+'" r="'+r+'" opacity="'+(.18+(i%7)*.09).toFixed(2)+'"/>'
+  }
   for(let i=0;i<31;i++){
     let line=''
     for(let x=0;x<=360;x+=4){
@@ -9,11 +16,11 @@ function landscape(){
     }
     terrain+='<path d="'+line+'" stroke="#20baff" opacity="'+(.15+.23*Math.sin(Math.PI*i/30))+'" stroke-width=".7" fill="none"/>'
   }
-  const locations=[[22,119,.29],[325,115,.38],[290,130,.39],[257,112,.27],[58,123,.48],[116,115,.32],[89,139,.52],[210,146,.52],[274,155,.74],[151,172,1.15]]
-  locations.forEach(([x,y,k],i)=>{
+  const silhouettes=[[54,140,.55],[277,156,.78],[151,172,1.15]]
+  silhouettes.forEach(([x,y,k],i)=>{
     machines+='<g transform="translate('+x+' '+y+') scale('+k+')"><ellipse rx="22" ry="6" fill="#16bafa26" stroke="#4feaff"/><ellipse rx="12" ry="3" fill="#3dcbff"/><path d="M-3 0L-1.2-83H1.2L3 0Z" fill="url(#tower)"/><g transform="translate(0 -83) rotate('+i*31+')"><g class="rotor"><use href="#blade"/><use href="#blade" transform="rotate(120)"/><use href="#blade" transform="rotate(240)"/></g><circle r="3.6" fill="#eafcff" stroke="#47d6ff"/></g></g>'
   })
-  return '<svg viewBox="0 0 360 205" aria-hidden="true"><defs><linearGradient id="tower"><stop stop-color="#fff"/><stop offset=".5" stop-color="#8cdeff"/><stop offset="1" stop-color="#177aef"/></linearGradient><path id="blade" d="M-1 0L-3-13Q-1-48 1-59Q3-58 2-10L1 0Z" fill="url(#tower)"/></defs><g stroke="#2378b5" stroke-width=".6" fill="none"><circle cx="151" cy="77" r="72" stroke-dasharray="1 4"/><circle cx="151" cy="77" r="63" stroke-dasharray="65 15 4 8"/><path d="M0 77H360M151 0V190" stroke-dasharray="3 5"/></g>'+terrain+machines+'</svg>'
+  return '<svg viewBox="0 0 360 205" aria-hidden="true"><defs><linearGradient id="tower"><stop stop-color="#fff"/><stop offset=".5" stop-color="#8cdeff"/><stop offset="1" stop-color="#177aef"/></linearGradient><path id="blade" d="M-1 0L-3-13Q-1-48 1-59Q3-58 2-10L1 0Z" fill="url(#tower)"/></defs><g stroke="#2378b5" stroke-width=".6" fill="none"><circle cx="151" cy="77" r="72" stroke-dasharray="1 4"/><circle cx="151" cy="77" r="63" stroke-dasharray="65 15 4 8"/><path d="M0 77H360M151 0V190" stroke-dasharray="3 5"/></g>'+terrain+'<g fill="#60daff" class="dust">'+particles+'</g>'+machines+'</svg>'
 }
 function dial(c){
   if(!c||c.probability===null)return '<p>校准样本不足</p>'
@@ -54,8 +61,8 @@ function instruments(){
   const complete=sources.filter(s=>s.points.length===s.expected).length
   const n=sources.reduce((a,s)=>a+s.points.length,0),total=sources.reduce((a,s)=>a+s.expected,0)
   const sums=(a,b)=>'<div><b>'+a+'</b><small>'+b+'</small></div>'
-  const base='<div class="sums">'+sums('10','风机 / 台')+sums('52.16','铭牌容量 / MW')+sums('100','预报高度 / m')+'</div>'
-  $('siteInfo').innerHTML=base+'<div class="detail">'+pair('场站','广西 · 旗开风电场')+pair('机组示意','未接入实时 SCADA')+'</div>'
+  const base='<div class="sums">'+sums('24','展示时长 / h')+sums('1','曲线间隔 / h')+sums('100','预报高度 / m')+'</div>'
+  $('siteInfo').innerHTML=base+'<div class="detail">'+pair('数据口径',past?'历史验证':power?'气象驱动试算':'数值天气预报')+pair('风机示意','未接入实时 SCADA')+'</div>'
   if(past){
     const hist=cache[task][lead],dates=Object.keys(hist),i=dates.indexOf(day)
     const keys=Object.keys(hist[day].curves).filter(k=>algorithm==='all'||k===algorithm)

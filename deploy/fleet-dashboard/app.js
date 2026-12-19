@@ -32,7 +32,7 @@ function renderForecast(){
   $('title').textContent=target.slice(5,7)+' 月 '+target.slice(-2)+' 日功率预测'
   $('badge').textContent=!current?'快照已过期 · 等待更新':f?'气象驱动 · 研究试算':'等待完整 GFS 预报'
   $('badge').className='badge'+(!current||!f?' warn':'')
-  $('desc').textContent=target+' · 广西十机总功率 · GFS 18Z'
+  $('desc').textContent=target+' · 场站总功率 · GFS 18Z'
   $('heading').textContent='逐小时功率 · MW'
   $('sub').textContent='北京时间 00:00 – 23:00 · 选择主模型查看全天统计'
   $('side').textContent='出力概览'
@@ -84,7 +84,7 @@ function renderHistory(){
   const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
   $('stats').innerHTML=keys.map(k=>stat(models[k]+' · 日准确率',r.scores[k].toFixed(2),'%')).join('')
   $('heading').textContent='预测与实测 · MW'
-  $('sub').textContent='目标日 '+day+' · 十机总功率小时均值'
+  $('sub').textContent='目标日 '+day+' · 场站总功率小时均值'
   series=[{label:'实测',color:'#edf7ff',points:points(r.actual)},...keys.map(k=>({
     label:models[k],color:['#39e4ff','#ffbe64','#a995ff'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
   }))]
@@ -94,7 +94,7 @@ function renderHistory(){
     const errors=r.curves[k].map((v,i)=>v-r.actual[i])
     $('list').innerHTML+='<div class="source"><strong>'+models[k]+'</strong><span>'+r.scores[k].toFixed(2)+'%</span><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
   }
-  $('list').innerHTML+='<p class="note">日准确率采用原生 10 分钟广西研究代理评分，图表和误差按小时均值展示。</p>'
+  $('list').innerHTML+='<p class="note">日准确率采用原生 10 分钟研究代理评分，图表和误差按小时均值展示。</p>'
   $('note').textContent=task==='ultra'?'曲线汇集目标日各时刻提前 '+lead+' 分钟发布的滚动预测。单一提前量的日分与全部提前量综合分不同。':
     '选择目标日查看提前 '+lead+' 天发布的整日预测。切换算法可单独查看或叠加对比。'
 }
@@ -114,8 +114,8 @@ function render(){
   $('past').className=past?'on':''
   $('badge').className='badge'+(!past&&(!current||count<7)?' warn':'')
   $('badge').textContent=past?'历史回放 · 验证集':!current?'快照已过期 · 等待更新':count===7?'日前气象 · 已到齐':'日前气象 · 等待补齐'
-  $('title').textContent=past?'十机功率预测回放':target.slice(5,7)+' 月 '+target.slice(-2)+' 日风速预报'
-  $('desc').textContent=target+' · 广西十机风场'
+  $('title').textContent=past?'功率预测回放':target.slice(5,7)+' 月 '+target.slice(-2)+' 日风速预报'
+  $('desc').textContent=target+' · 多源气象预报'
   $('foot').textContent=past?'研究代理结果 · 未接入实时场站功率':'每日自动采集与复核  05:00 · 07:30 · 08:15 · 08:30'
   $('list').replaceChildren()
   if(power)renderForecast()
@@ -164,7 +164,7 @@ function draw(){
   const low=Math.floor(floor/step)*step, high=Math.ceil(peak/step)*step
   x=h=>35+h*(width-55)/23
   y=v=>12+(high-v)*(height-44)/(high-low)
-  let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="'+(shown[0]?.color||'#00bcff')+'" stop-opacity=".29"/><stop offset="1" stop-color="#0574ff" stop-opacity=".015"/></linearGradient></defs>'
+  let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="'+(shown[0]?.color||'#00bcff')+'" stop-opacity=".29"/><stop offset="1" stop-color="#0574ff" stop-opacity=".015"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="4" height="4"><circle cx="1" cy="1" r=".72" fill="#7edbff" opacity=".32"/></pattern></defs>'
   for(let i=0;i<24;i+=3)html+='<path d="M'+x(i)+' 12V'+y(low)+'" stroke="#153856"/>'
   for(let v=low;v<=high;v+=step){
     html+='<path d="M35 '+y(v)+'H'+x(23)+'" stroke="#254766" stroke-dasharray="4 4"/><text x="25" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'
@@ -180,8 +180,8 @@ function draw(){
       if(s.points.some(p=>p[0]===h))dots+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="2.7" fill="#041c35" stroke="'+s.color+'" stroke-width="1.6"/>'
     }
     if(s===shown[0]&&path&&s.points.length===24&&s.points[0][0]===0)
-      html+='<path d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#under)"/>'
-    html+='<path d="'+path+'" stroke="'+s.color+'" fill="none" stroke-linejoin="round" stroke-width="2.6"/>'+dots
+      html+='<path d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#under)"/><path class="dust" d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#dots)"/>'
+    html+='<path d="'+path+'" stroke="'+s.color+'" fill="none" class="trace" stroke-linejoin="round" stroke-width="2.3"/>'+dots
   }
   if(!shown.some(s=>s.points.length))html+='<text x="50%" y="50%" text-anchor="middle">暂无有效预报</text>'
   svg.innerHTML='<g font-size="11" fill="#90b2d3">'+html+'</g><g id="cursor"></g>'
@@ -257,6 +257,36 @@ async function refresh(){
   }finally{$('refresh').disabled=false}
 }
 $('refresh').onclick=refresh
+// Generate a single static texture. No per-frame noise or external image requests.
+function setupTexture(){
+  const tile=document.createElement('canvas')
+  tile.width=tile.height=192
+  const ctx=tile.getContext('2d')
+  if(!ctx){$('texture').hidden=true;return}
+  const pixels=ctx.createImageData(tile.width,tile.height)
+  for(let i=0;i<pixels.data.length;i+=4){
+    const light=Math.random()>.5
+    pixels.data[i]=light?108:0
+    pixels.data[i+1]=light?189:3
+    pixels.data[i+2]=light?255:14
+    pixels.data[i+3]=Math.random()*(light?15:52)
+  }
+  ctx.putImageData(pixels,0,0)
+  document.documentElement.style.setProperty('--noise','url('+tile.toDataURL()+')')
+  function setTexture(enabled){
+    document.body.classList.toggle('film',enabled)
+    $('texture').setAttribute('aria-pressed',String(enabled))
+  }
+  let enabled=true
+  try{enabled=localStorage.getItem('screen-grain')!=='off'}catch{}
+  setTexture(enabled)
+  $('texture').onclick=()=>{
+    enabled=!enabled
+    setTexture(enabled)
+    try{localStorage.setItem('screen-grain',enabled?'on':'off')}catch{}
+  }
+}
+setupTexture()
 $('scene').innerHTML=landscape()
 $('full').onclick=async()=>{
   try{

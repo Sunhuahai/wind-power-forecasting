@@ -110,7 +110,21 @@ def snapshot(root=Path("runs")):
     summary = json.loads((root / "nwp_sync/latest.json").read_text())
     if summary["primary_target"] != (date.fromisoformat(summary["today_cst"]) + timedelta(days=1)).isoformat():
         raise ValueError("仅发布日前采集任务")
-    return dict(**weather(summary), forecast=predict(summary))
+    return dict(**weather(summary), forecast=public_forecast(predict(summary)))
+
+
+def public_forecast(result):
+    """Keep station and location metadata out of the website even if the API grows."""
+    if result is None:
+        return None
+    public = {key: result[key] for key in ("samples", "trainEnd", "generated", "disagreement")}
+    models = ("LightGBM", "Spline")
+    public["curves"] = {k: result["curves"][k] for k in models}
+    public["confidence"] = {
+        k: {field: result["confidence"][k][field] for field in ("days", "hits", "probability")}
+        for k in models
+    }
+    return public
 
 
 if __name__ == "__main__":

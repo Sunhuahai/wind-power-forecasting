@@ -167,3 +167,27 @@ body{font-size:clamp(12px,1.55vh,13px)}
 .grid:has(.source .status) .ruler{margin-top:4px}
 .grid:has(.source .status) #aside .source{padding-block:2px}
 }
+/* Grain stays behind the text. Thin raster lines are limited to the instruments. */
+#texture[aria-pressed=true]{color:var(--cyan);border-color:#329fc4;background:#0c3657}
+body:not(.film) .dust{display:none}
+.film article,.film header{isolation:isolate}
+.film article{
+  background:var(--noise),radial-gradient(ellipse at 22% 0%,#1262a424,transparent 74%),
+    linear-gradient(125deg,#0b253f,#06152c 70%);
+  border-color:#24587d;box-shadow:inset 0 0 34px #135fa623,0 0 16px #0068cb0a
+}
+.film header{background:linear-gradient(90deg,#0413259c,transparent,#0413259c),var(--noise)}
+.film #scene:after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(transparent 0 2px,#01132533 2px 3px)
+}
+.film .heat i{position:relative}
+.film .heat i:after{content:"";position:absolute;inset:0;pointer-events:none;background:var(--noise),repeating-linear-gradient(transparent 0 2px,#021f3b30 2px 3px);opacity:.62}
+.film #scene svg{filter:drop-shadow(0 0 4px #007ef680)}
+.film #scene{background:radial-gradient(ellipse at 46% 58%,#168bdb40,transparent 69%)}
+.film .meter svg{filter:drop-shadow(0 0 6px #1da7ff3d)}
+.film .trace{filter:drop-shadow(0 0 3px #09beff91)}
+.film #stats{background:linear-gradient(90deg,#116dd53a,#0a468606),repeating-linear-gradient(110deg,#258bfb0c 0 1px,transparent 1px 6px)}
+.film .ruler div{background:repeating-linear-gradient(90deg,transparent 0 5px,#06193380 5px 6px),linear-gradient(90deg,#1e70de,#46e2ff)}
+.film .mast strong{text-shadow:0 0 3px #8ae8ff44,0 0 17px #2b9dffad}
+@media(max-width:380px){.brand{font-size:0}.mast{left:45%}}

@@ -70,3 +70,16 @@ def test_replay_separates_leads_and_intersects_complete_days(monkeypatch):
     assert list(history[7]) == ["x"]
     assert history[7]["x"]["curves"]["B"] == [7]*24
     assert history[4]["x"]["scores"]["A"] == 4
+
+
+def test_site_metadata_stays_out_of_web_payload():
+    import json
+
+    c = {"days": 45, "hits": 13, "probability": 0.289, "station": "PRIVATE"}
+    payload = view.public_forecast(dict(
+        station="PRIVATE", grid=[123, 456], generated="2026-01-01", trainEnd="2025-10-18",
+        samples=50, disagreement=1, curves={"LightGBM": [1], "Spline": [2], "PRIVATE": []},
+        confidence={"LightGBM": c, "Spline": c}))
+    assert "PRIVATE" not in json.dumps(payload)
+    assert "grid" not in payload
+    assert view.public_forecast(None) is None
