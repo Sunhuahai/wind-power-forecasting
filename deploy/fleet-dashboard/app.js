@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id)
 const names = ['IFS 12Z','AIFS 12Z','AIFS 18Z','GFS 18Z','GEFS 18Z','IFS ENS 00Z','AIFS ENS 12Z']
-const colors = ['#4ae9ff','#93aaff','#bf95ff','#ffbc65','#ff84ae','#55edb8','#edec88']
+const colors = ['#38BDF8','#94A3B8','#A78BFA','#F8FAFC','#2DD4BF','#E1AC77','#849AE8']
 const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
@@ -8,7 +8,8 @@ const hour = n => pad((n+24)%24)+':00'
 let data, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
 let x, y, width, height
 function updateTime(){
-  $('clock').innerHTML='北京时间 <b>'+clock().slice(11,19)+'</b>'
+  const now=clock()
+  $('clock').innerHTML='<span>'+now.slice(0,10)+'</span> '+now.slice(11,19)
 }
 updateTime()
 setInterval(updateTime,1000)
@@ -30,9 +31,9 @@ function renderForecast(){
   const {forecast:f,target}=data
   const current=target>clock().slice(0,10)
   $('title').textContent=target.slice(5,7)+' 月 '+target.slice(-2)+' 日功率预测'
-  $('badge').textContent=!current?'快照已过期 · 等待更新':f?'气象驱动 · 研究试算':'等待完整 GFS 预报'
-  $('badge').className='badge'+(!current||!f?' warn':'')
-  $('desc').textContent=target+' · 场站总功率 · GFS 18Z'
+  $('badge').textContent=!current?'GFS 18Z · 已过期':f?'GFS 18Z':'GFS 18Z · 待补齐'
+  $('badge').className='badge'+(!current?' warn':!f?' critical':'')
+  $('desc').textContent='目标日 '+target
   $('heading').textContent='逐小时功率 · MW'
   $('sub').textContent='北京时间 00:00 – 23:00 · 选择主模型查看全天统计'
   $('side').textContent='出力概览'
@@ -47,16 +48,16 @@ function renderForecast(){
   const values=f.curves[primary],peak=Math.max(...values),low=Math.min(...values)
   $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh')+
     stat('平均功率',mean(values).toFixed(1),'MW')+stat('最高功率',peak.toFixed(1),'MW')
-  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:['#44efff','#a995ff'][i],points:points(f.curves[k])}))
-  $('side').textContent=liveNames[primary]+' · 出力概览'
-  $('sideNote').textContent='生成于 '+local(f.generated)+' · 目标日 '+target
+  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:colors[i],dash:i===1,points:points(f.curves[k])}))
+  $('side').textContent='模型可信度'
+  $('sideNote').textContent=liveNames[primary]+' · '+local(f.generated)+' 生成'
   const items=[['峰值时段',hour(values.indexOf(peak)),peak],['低谷时段',hour(values.indexOf(low)),low]]
 
   const c=f.confidence?.[primary]
-  const confidence=dial(c)
-  $('list').innerHTML=confidence+items.map(([label,time,v])=>'<div class="source"><strong>'+time+'</strong><b>'+v.toFixed(2)+' MW</b><small>'+label+'</small></div>').join('')+
-    '<p class="note">使用 '+f.samples.toLocaleString()+' 个历史小时拟合，训练截至 '+f.trainEnd+'。模型未接入实时 SCADA，未考虑临时停机与限电。</p>'
-  $('note').textContent='两套模型均使用 100 米风速、风向分量与时刻。主模型决定上方统计，另一条曲线用于对比。结果仅供研究演示。'
+  $('list').innerHTML=confidencePanel(c)+items.map(([label,time,v])=>
+    pair(label+'　'+time,v.toFixed(2)+' MW')).join('')+
+    '<p class="note">拟合样本 '+f.samples.toLocaleString()+' 小时 · 截至 '+f.trainEnd+'</p>'
+  $('note').textContent='气象驱动研究试算 · 未考虑临时停机与限电 · 时间均为北京时间，Z 表示世界时'
 }
 function renderHistory(){
   const spec=tasks[task],history=cache[task][lead],days=Object.keys(history)
@@ -86,7 +87,7 @@ function renderHistory(){
   $('heading').textContent='预测与实测 · MW'
   $('sub').textContent='目标日 '+day+' · 场站总功率小时均值'
   series=[{label:'实测',color:'#edf7ff',points:points(r.actual)},...keys.map(k=>({
-    label:models[k],color:['#39e4ff','#ffbe64','#a995ff'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
+    label:models[k],color:colors[Object.keys(models).indexOf(k)],dash:Object.keys(models).indexOf(k)===1,points:points(r.curves[k])
   }))]
   $('side').textContent=spec.title+'模型 · '+horizon
   $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · 相同预测已合并':'')
@@ -101,6 +102,7 @@ function renderHistory(){
 
 function render(){
   if(!data)return
+  document.body.dataset.tab=power?'power':past?'past':'live'
   const {target,checked,sources}=data
   $('choice').hidden=false
   $('controls').hidden=true
@@ -112,7 +114,7 @@ function render(){
   const current=target>clock().slice(0,10)
   $('live').className=past||power?'':'on'
   $('past').className=past?'on':''
-  $('badge').className='badge'+(!past&&(!current||count<7)?' warn':'')
+  $('badge').className='badge'+(past?' archive':!current?' warn':count<7?' critical':'')
   $('badge').textContent=past?'历史回放 · 验证集':!current?'快照已过期 · 等待更新':count===7?'日前气象 · 已到齐':'日前气象 · 等待补齐'
   $('title').textContent=past?'功率预测回放':target.slice(5,7)+' 月 '+target.slice(-2)+' 日风速预报'
   $('desc').textContent=target+' · 多源气象预报'
@@ -131,12 +133,12 @@ function render(){
     $('sideNote').textContent='最近检查 '+local(checked)+' · Z 表示世界时'
     sources.forEach((s,i)=>{
       const ok=s.points.length===s.expected
-      $('list').innerHTML+='<div class="source"><strong>'+names[i]+'</strong><span class="status '+(ok?'':'warn')+'">'+s.points.length+' / '+s.expected+'</span><small>起报 '+local(s.issued)+'</small><small>到达 '+local(s.received)+'</small></div>'
+      $('list').innerHTML+='<div class="source"><strong>'+names[i]+'</strong><span class="status '+(ok?'':'critical')+'">'+s.points.length+' / '+s.expected+'</span><small>起报 '+local(s.issued)+'</small><small>到达 '+local(s.received)+'</small></div>'
     })
-    $('note').textContent='数据来自 ECMWF 与 NOAA。圆点为原始预报，连线为线性插值，缺失时次留空。IFS ENS 使用集合平均风速，GEFS 与 AIFS ENS 使用控制成员，其余展示中心格点。到达记录包含跨日边界时次。'
+    $('note').textContent='数据来自 ECMWF 与 NOAA。时次间线性插值，缺测留空。IFS ENS 使用集合平均风速，GEFS 与 AIFS ENS 使用控制成员，其余展示中心格点。到达记录包含跨日边界时次。'
   }
   instruments()
-  $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
+  $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(s.dash?'dashed ':'')+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
   Array.from($('legend').children).forEach((button,i)=>button.onclick=()=>{
     if(selected.has(i)&&series.filter((_,j)=>selected.has(j)).length===1)return
     if(selected.has(i))selected.delete(i);else selected.add(i)
@@ -163,28 +165,40 @@ function draw(){
   const step=Math.ceil((peak-floor)/5)
   const low=Math.floor(floor/step)*step, high=Math.ceil(peak/step)*step
   x=h=>35+h*(width-55)/23
-  y=v=>12+(high-v)*(height-44)/(high-low)
-  let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="'+(shown[0]?.color||'#00bcff')+'" stop-opacity=".29"/><stop offset="1" stop-color="#0574ff" stop-opacity=".015"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="4" height="4"><circle cx="1" cy="1" r=".72" fill="#7edbff" opacity=".32"/></pattern></defs>'
-  for(let i=0;i<24;i+=3)html+='<path d="M'+x(i)+' 12V'+y(low)+'" stroke="#153856"/>'
+  const inset=power?28:10
+  const focus=power?data?.forecast?.curves[primary]:null
+  const trough=Math.min(...shown.flatMap(s=>s.points.map(p=>p[1])))
+  const bottom=focus&&trough<step?57:40
+  y=v=>inset+(high-v)*(height-bottom-inset)/(high-low)
+  let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="#38BDF8" stop-opacity=".15"/><stop offset="1" stop-color="#38BDF8" stop-opacity="0"/></linearGradient></defs>'
   for(let v=low;v<=high;v+=step){
-    html+='<path d="M35 '+y(v)+'H'+x(23)+'" stroke="#254766" stroke-dasharray="4 4"/><text x="25" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'
+    html+='<path d="M35 '+y(v)+'H'+x(23)+'" stroke="white" stroke-opacity=".04"/><text x="25" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'
   }
   for(const h of width<510?[0,6,12,18,23]:[0,3,6,9,12,15,18,21,23])
     html+='<text x="'+x(h)+'" y="'+(height-7)+'" text-anchor="middle">'+hour(h)+'</text>'
   for(const s of shown){
-    let path='',dots=''
+    let path=''
     for(let h=0;h<24;h++){
       const v=value(s,h)
       if(v===null)continue
       path+=(h===0||value(s,h-1)===null?'M':'L')+x(h)+' '+y(v)+' '
-      if(s.points.some(p=>p[0]===h))dots+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="2.7" fill="#041c35" stroke="'+s.color+'" stroke-width="1.6"/>'
     }
-    if(s===shown[0]&&path&&s.points.length===24&&s.points[0][0]===0)
-      html+='<path d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#under)"/><path class="dust" d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#dots)"/>'
-    html+='<path d="'+path+'" stroke="'+s.color+'" fill="none" class="trace" stroke-linejoin="round" stroke-width="2.3"/>'+dots
+    if(power&&!s.dash&&path)
+      html+='<path d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#under)"/>'
+    html+='<path d="'+path+'" stroke="'+s.color+'" fill="none" stroke-linejoin="round" '+
+      (s.dash?'stroke-width="1.5" stroke-dasharray="6 5"':'stroke-width="2"')+'/>'
+  }
+  if(focus){
+    const values=focus
+    for(const [v,dir] of [[Math.max(...values),-1],[Math.min(...values),1]]){
+      const h=values.indexOf(v),px=x(h),py=y(v),sign=px>width/2?-1:1
+      const end=px+sign*13,ty=y(dir<0?peak:trough)+dir*19
+      html+='<path d="M'+px+' '+py+'L'+end+' '+ty+'h'+sign*7+'" stroke="#94A3B8" fill="none"/>'+
+        '<text class="extreme" x="'+(end+sign*11)+'" y="'+(ty+4)+'" text-anchor="'+(sign>0?'start':'end')+'">'+hour(h)+' · '+v.toFixed(2)+' MW</text>'
+    }
   }
   if(!shown.some(s=>s.points.length))html+='<text x="50%" y="50%" text-anchor="middle">暂无有效预报</text>'
-  svg.innerHTML='<g font-size="11" fill="#90b2d3">'+html+'</g><g id="cursor"></g>'
+  svg.innerHTML='<g font-size="11" fill="#94A3B8">'+html+'</g><g id="cursor"></g>'
 }
 $('plot').onpointermove=$('plot').onpointerdown=e=>{
   if(!data)return
@@ -257,37 +271,6 @@ async function refresh(){
   }finally{$('refresh').disabled=false}
 }
 $('refresh').onclick=refresh
-// Generate a single static texture. No per-frame noise or external image requests.
-function setupTexture(){
-  const tile=document.createElement('canvas')
-  tile.width=tile.height=192
-  const ctx=tile.getContext('2d')
-  if(!ctx){$('texture').hidden=true;return}
-  const pixels=ctx.createImageData(tile.width,tile.height)
-  for(let i=0;i<pixels.data.length;i+=4){
-    const light=Math.random()>.5
-    pixels.data[i]=light?108:0
-    pixels.data[i+1]=light?189:3
-    pixels.data[i+2]=light?255:14
-    pixels.data[i+3]=Math.random()*(light?15:52)
-  }
-  ctx.putImageData(pixels,0,0)
-  document.documentElement.style.setProperty('--noise','url('+tile.toDataURL()+')')
-  function setTexture(enabled){
-    document.body.classList.toggle('film',enabled)
-    $('texture').setAttribute('aria-pressed',String(enabled))
-  }
-  let enabled=true
-  try{enabled=localStorage.getItem('screen-grain')!=='off'}catch{}
-  setTexture(enabled)
-  $('texture').onclick=()=>{
-    enabled=!enabled
-    setTexture(enabled)
-    try{localStorage.setItem('screen-grain',enabled?'on':'off')}catch{}
-  }
-}
-setupTexture()
-$('scene').innerHTML=landscape()
 $('full').onclick=async()=>{
   try{
     if(document.fullscreenElement)await document.exitFullscreen()
