@@ -6,34 +6,81 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_two_ui_variants_share_backend_and_keep_demo_masking():
     original = ROOT / "deploy/winddesk/ui-original"
     web = ROOT / "deploy/winddesk/ui-atlas"
-    for name in ("index.html", "app.js", "champion-inline.js", "champion-inline.css"):
+    for name in ("index.html", "app.js", "engine.js", "ui.js", "records.js",
+                 "live.js", "champion-inline.js", "champion-inline.css"):
         assert (original / name).is_file()
-    for name in ("atlas.html", "atlas-app.js", "atlas-instruments.js", "screen.css"):
+    for name in ("atlas.html", "atlas-app.js", "atlas-full.css",
+                 "atlas-instruments.js", "screen.css"):
         assert (web / name).is_file()
     original_html = (original / "index.html").read_text(encoding="utf-8")
     original_js = (original / "champion-inline.js").read_text(encoding="utf-8")
     web_js = (web / "atlas-app.js").read_text(encoding="utf-8")
     web_html = (web / "atlas.html").read_text(encoding="utf-8")
+    web_css = (web / "atlas-full.css").read_text(encoding="utf-8")
     # Original style keeps its native navigation and places the compact panel in-place.
     assert "championInline" in original_html
     assert "id=\"atlas\"" not in original_html
     assert "champion-inline.js" in original_html
     assert "示范风电场" in original_js and "机组" in original_js and "24\\.75" in original_js and "109\\.75" in original_js
-    # Web style reuses the live fleet-dashboard design assets and keeps original reachable.
+    # Web style keeps the fleet-dashboard black avionics palette and masks demo display text.
     assert "atlas-screen.css" in web_html
+    assert "atlas-full.css" in web_html
     assert "atlas-instruments.js" in web_html
-    assert "/index.html#dashboard" in web_html or "/index.html#" in web_html
+    assert "body.atlas-full" in web_css
+    for token in ("--canvas: #000", "--surface: #030508", "--primary: #38bdf8",
+                  "--normal: #10b981", "--text: #fff"):
+        assert token in web_css
     assert "示范风电场" in web_js and "24\\.75" in web_js and "109\\.75" in web_js
     assert "/api/atlas" in web_js
-    # Package produces two independently launched Windows x64 Tauri zips.
+    # WebStyle embeds every WindDesk 1.5 feature in-place; it must not depend on
+    # or link out to the separate original-style index page.
+    assert "/index.html#" not in web_html
+    assert "原版独立入口" not in web_html
+    assert "原版独立入口" not in web_js
+    for page_id in ("workspace", "units", "data", "library", "settings", "analysis",
+                    "auto", "gx", "stage15", "month14", "lab", "championInline",
+                    "actionBar", "runBar", "progressBox", "liveFlag", "modal"):
+        assert f'id="{page_id}"' in web_html
+    for script in ("ultra-model.js", "ultra-data.js", "engine.js", "ui.js", "batch.js",
+                   "records.js", "workbench.js", "windows.js", "demo.js", "live.js",
+                   "app.js", "import.js", "safety.js", "champion-inline.js",
+                   "atlas-instruments.js", "atlas-app.js"):
+        assert f'src="{script}"' in web_html
+    # WebStyle masks unit archive searches that use the displayed alias as well as raw ids.
+    assert "webstyleShowUnits" in web_js and "maskState.aliases" in web_js
+    # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "WindDesk-Tauri-OriginalStyle-win-x64" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64" in package
+    assert "WindDesk-Tauri-OriginalStyle-win-x64-Perf" in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-Full" in package
+    assert 'WindDesk-Tauri-WebStyle-win-x64-Full": ("WindDesk-Tauri-WebStyle"' in package
+    assert 'WindDesk-Tauri-WebStyle-win-x64-Perf":' not in package
+    assert "--only" in package and "webstyle" in package
     assert "WINDDESK_PROFILE=workspace" in package
     assert "ui_mode_atlas" in package
+    assert "ui-atlas/atlas-full.css" in package
     # The old Tauri package name is preserved (never overwritten by the new variants).
     assert 'out / "WindDesk-Tauri-win-x64.zip"' not in package
     assert "旗开风电场" not in original_html + original_js + web_js + web_html
+
+
+def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
+    script = (ROOT / "scripts/verify_winddesk_webstyle.py").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/部署与工程/WindDesk界面功能一致性.md").read_text(encoding="utf-8")
+    # Regression is self-contained (no scripts/ -> scripts/ imports) and covers
+    # all pages, viewports, downloads, model operations and champion paths.
+    assert "benchmark_winddesk" not in script
+    for token in ("1366", "1093", "911", "champion", "V7_simulated_live",
+                  "V38_day_ahead", "V33_medium_term", "backup", "restore",
+                  "shutdown", "new_run", "quick_run", "analysis", "stage15",
+                  "month14", "lab", "gx", "units", "data", "models", "settings"):
+        assert token in script
+    for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
+                  "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",
+                  "模型管理", "系统设置"):
+        assert label in doc
+    for token in ("原版独立入口", "atlas-full.css", "atlas-app.js",
+                  "verify_winddesk_webstyle.py", "Windows", "未验证"):
+        assert token in doc
 
 
 def test_prepare_web_assets_splits_binary_and_is_idempotent(tmp_path):

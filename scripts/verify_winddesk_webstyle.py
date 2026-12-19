@@ -1,0 +1,746 @@
+"""End-to-end WindDesk WebStyle full-feature regression (Linux Chromium equivalent).
+
+Starts the packaged candidate sidecar in an isolated temporary workspace and
+checks all 12 WindDesk pages, the unified black avionics layout at
+1366x768 / 1093x614 / 911x512, demo masking, navigation/controls without
+clipping, and real interactions for replay, batches, exports, imports,
+validation/review pages, model management, backup/restore/shutdown and
+portable champion inference (V7 fixed/live, V38, V33).
+
+Run from the repository root:
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --offline --with playwright \
+      python scripts/verify_winddesk_webstyle.py
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CANDIDATE = ROOT / "runs/winddesk15/champion_package/champion_candidate"
+DEFAULT_OUTPUT = ROOT / "runs/winddesk15/bench/webstyle_full_verify.json"
+DEFAULT_SCREENSHOTS = ROOT / "runs/winddesk15/screenshots"
+DEFAULT_CHROME = "/opt/google/chrome/chrome"
+VIEWPORTS = ((1366, 768), (1093, 614), (911, 512))
+PAGE_ORDER = ("dashboard", "forecast", "analysis", "auto", "gx", "stage15",
+              "month14", "lab", "units", "data", "models", "settings")
+NAV_LABELS = {
+    "dashboard": "综合驾驶舱", "forecast": "功率预测", "analysis": "批次对比",
+    "auto": "自动运行", "gx": "广西考核", "stage15": "双目标验证",
+    "month14": "整月验证", "lab": "模型评估", "units": "风机管理",
+    "data": "数据管理", "models": "模型管理", "settings": "系统设置",
+}
+PAGE_READY = {
+    "dashboard": "document.body.dataset.page==='dashboard' && document.querySelector('#chart svg') && document.querySelectorAll('#fleet button').length>=10 && document.querySelectorAll('#championInline .ci-card').length>=3",
+    "forecast": "document.body.dataset.page==='forecast' && document.querySelector('#chart svg') && document.querySelectorAll('#fleet button').length>=10 && document.querySelectorAll('#championInline .ci-card').length>=3",
+    "analysis": "document.body.dataset.page==='analysis' && (document.querySelector('#found')?.textContent||'').includes('个批次') && document.querySelector('#pickList')",
+    "auto": "document.body.dataset.page==='auto' && document.querySelectorAll('#jobCards > div').length>=4",
+    "gx": "document.body.dataset.page==='gx' && document.querySelectorAll('#gxBody .liveStats > div').length>=4",
+    "stage15": "document.body.dataset.page==='stage15' && document.querySelectorAll('#result15 .liveStats > div').length>=4",
+    "month14": "document.body.dataset.page==='month14' && document.querySelectorAll('#mResult .liveStats > div').length>=4",
+    "lab": "document.body.dataset.page==='lab' && document.querySelectorAll('#trialBody .liveStats > div').length>=4",
+    "units": "document.body.dataset.page==='units' && document.querySelectorAll('#unitList tbody tr').length>=10",
+    "data": "document.body.dataset.page==='data' && document.querySelectorAll('#records tbody tr').length>0 && (document.querySelector('#inventory')?.textContent||'').includes('本机数据')",
+    "models": "document.body.dataset.page==='models' && document.querySelectorAll('#modelList tbody tr').length>=2",
+    "settings": "document.body.dataset.page==='settings' && !document.querySelector('#safety')?.hidden && (document.querySelector('#system')?.textContent||'').length>0",
+}
+
+LAUNCHER = r'''
+import subprocess, fcntl, os, runpy, sys, types
+sys.modules['msvcrt'] = types.SimpleNamespace(
+    LK_NBLCK=fcntl.LOCK_EX | fcntl.LOCK_NB,
+    locking=lambda fd, mode, n: fcntl.lockf(fd, mode, n))
+sys.path.insert(0, os.getcwd())
+import atlas.winddesk_extension as ext
+ext._champion_module = lambda: None
+runpy.run_path('server.py', run_name='__main__')
+'''
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def http_json(url: str, payload: dict | None = None, timeout: float = 30.0):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+        parts = url.split("/")
+        headers["Origin"] = "/".join(parts[:3])
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+def start_server(candidate: Path, work: Path):
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(work / "localappdata")
+    env["WIND_ATLAS_PROJECT_ROOT"] = str(work / "jobs")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    (work / "localappdata").mkdir(parents=True, exist_ok=True)
+    (work / "jobs").mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", LAUNCHER, "--demo", "--no-browser", "--port", "0"],
+        cwd=candidate, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
+    )
+    url = None
+    deadline = time.perf_counter() + 30
+    while time.perf_counter() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Server exited early: {proc.returncode}")
+            continue
+        for word in line.split():
+            if word.startswith("http://127.0.0.1:"):
+                url = word.rstrip("/")
+                break
+        if url:
+            break
+    if not url:
+        proc.kill()
+        raise RuntimeError("Server did not announce its URL")
+    while True:
+        try:
+            http_json(url + "/api/workspace", timeout=5)
+            break
+        except Exception:
+            if time.perf_counter() > deadline:
+                proc.kill()
+                raise
+            time.sleep(0.02)
+    ready = time.perf_counter() - started
+
+    def drain():
+        try:
+            for _ in proc.stdout:
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=drain, name="webstyle-server-drain", daemon=True).start()
+    return proc, url, ready
+
+
+class Recorder:
+    def __init__(self, page):
+        self.console = []
+        self.failed = []
+        self.http_errors = []
+        page.on("console", lambda m: self.console.append((m.type, m.text))
+                if m.type in ("error", "warning") else None)
+        page.on("pageerror", lambda e: self.console.append(("pageerror", str(e))))
+        page.on("requestfailed", lambda r: self.failed.append((r.url, r.failure)))
+        page.on("response", lambda r: self.http_errors.append((r.status, r.url))
+                if r.status >= 400 else None)
+
+    def assert_clean(self, label):
+        check(not self.console, f"{label}: console/page errors: {self.console[:5]}")
+        check(not self.failed, f"{label}: failed requests: {self.failed[:5]}")
+        check(not self.http_errors, f"{label}: HTTP errors: {self.http_errors[:5]}")
+
+
+def wait_boot(page, timeout=30000):
+    page.wait_for_function(
+        "() => document.querySelectorAll('#nav a').length>=12 && "
+        "document.querySelectorAll('#championInline .ci-card').length>=3 && "
+        "document.querySelector('#waBadge') && !document.querySelector('#waBadge').textContent.includes('加载')",
+        timeout=timeout,
+    )
+
+
+def wait_page(page, key, timeout=30000):
+    page.wait_for_function(f"() => {PAGE_READY[key]}", timeout=timeout)
+    page.wait_for_timeout(120)
+
+
+def assert_masked(page, workspace):
+    text = page.locator("body").inner_text()
+    banned = [workspace["station"], *workspace["turbines"].keys(), "24.75", "109.75"]
+    hits = [value for value in banned if value and value in text]
+    check(not hits, f"unmasked demo text on {page.url}: {hits[:4]}")
+
+
+def audit_page(page, key):
+    return page.evaluate(
+        """(key) => {
+          const vw = innerWidth;
+          const visible = el => {
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 1 && r.height > 1 && s.display !== 'none' && s.visibility !== 'hidden';
+          };
+          const nav = document.querySelector('#nav');
+          const navRect = nav.getBoundingClientRect();
+          const navLinks = [...nav.querySelectorAll('a')];
+          const navBad = navLinks.filter(a => {
+            const r = a.getBoundingClientRect();
+            return !visible(a) || r.left < -0.5 || r.right > vw + 0.5 ||
+              r.right > navRect.right + 0.5 || r.bottom > navRect.bottom + 0.5;
+          }).map(a => [a.textContent.trim(), Math.round(a.getBoundingClientRect().left), Math.round(a.getBoundingClientRect().right)]);
+          const badControls = [];
+          for (const el of document.querySelectorAll('main button, main select, main input, main textarea, main a')) {
+            if (!visible(el)) continue;
+            if (el.closest('.scroll') || el.closest('details:not([open])')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.left < -0.5 || r.right > vw + 0.5) {
+              badControls.push([el.tagName, el.id || String(el.className).slice(0, 24), Math.round(r.left), Math.round(r.right)]);
+            }
+          }
+          const light = [];
+          for (const el of document.querySelectorAll('body *')) {
+            if (!visible(el)) continue;
+            const s = getComputedStyle(el);
+            const m = s.backgroundColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+            if (!m) continue;
+            const [r, g, b] = [+m[1], +m[2], +m[3]];
+            const a = m[4] === undefined ? 1 : +m[4];
+            if (a > 0.45 && (r + g + b) / 3 > 180) {
+              light.push([el.tagName, el.id || String(el.className).slice(0, 26), s.backgroundColor]);
+            }
+          }
+          const active = (document.querySelector('#nav a.selected') || {}).getAttribute
+            ? document.querySelector('#nav a.selected').getAttribute('href') : null;
+          return {
+            page: document.body.dataset.page,
+            title: (document.querySelector('#title') || {}).textContent || '',
+            navCount: navLinks.length,
+            navLabels: navLinks.map(a => a.textContent.trim()),
+            active,
+            navHeight: Math.round(navRect.height),
+            navBad,
+            badControls: badControls.slice(0, 12),
+            light: light.slice(0, 12),
+            scrollWidth: document.documentElement.scrollWidth,
+            bodyWidth: document.body.scrollWidth,
+            innerWidth: vw,
+            bodyBackground: getComputedStyle(document.body).backgroundColor,
+          };
+        }""", key,
+    )
+
+
+def audit_viewport(browser, base_url, workspace, vw, vh, screenshots_dir, report):
+    context = browser.new_context(viewport={"width": vw, "height": vh})
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_timeout(500)
+    pages = {}
+    for key in PAGE_ORDER:
+        page.click(f'#nav a[href="#{key}"]')
+        wait_page(page, key)
+        info = audit_page(page, key)
+        check(info["page"] == key, f"{vw}x{vh} {key}: wrong data-page {info['page']}")
+        check(info["title"] == NAV_LABELS[key], f"{vw}x{vh} {key}: wrong title {info['title']}")
+        check(info["navCount"] == 12, f"{vw}x{vh} {key}: expected 12 nav links")
+        check(info["active"] == "#" + key, f"{vw}x{vh} {key}: active nav is {info['active']}")
+        check(not info["navBad"], f"{vw}x{vh} {key}: clipped nav entries {info['navBad']}")
+        check(not info["badControls"], f"{vw}x{vh} {key}: clipped controls {info['badControls']}")
+        check(not info["light"], f"{vw}x{vh} {key}: light backgrounds remain {info['light']}")
+        check(info["scrollWidth"] <= info["innerWidth"] and info["bodyWidth"] <= info["innerWidth"],
+              f"{vw}x{vh} {key}: horizontal overflow {info['scrollWidth']}/{info['innerWidth']}")
+        check(info["bodyBackground"] in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"),
+              f"{vw}x{vh} {key}: body background is {info['bodyBackground']}")
+        assert_masked(page, workspace)
+        if key in ("dashboard", "forecast", "data", "settings") or (vw, vh) == (1366, 768):
+            shot = screenshots_dir / f"webstyle-full-{key}-{vw}x{vh}.png"
+            page.screenshot(path=str(shot), full_page=True)
+            info["screenshot"] = str(shot.relative_to(ROOT)) if shot.is_relative_to(ROOT) else str(shot)
+        pages[key] = info
+    recorder.assert_clean(f"{vw}x{vh} viewport audit")
+    report["viewports"][f"{vw}x{vh}"] = {
+        "viewport": [vw, vh],
+        "pages": pages,
+        "console_errors": recorder.console,
+        "failed_requests": recorder.failed,
+        "http_errors": recorder.http_errors,
+    }
+    context.close()
+
+
+def expect_download(page, selector, report, label, min_bytes=1):
+    with page.expect_download(timeout=30000) as info:
+        page.click(selector)
+    download = info.value
+    path = Path(download.path())
+    size = path.stat().st_size
+    check(size >= min_bytes, f"{label}: download too small ({size} bytes)")
+    report["downloads"].append({"action": label, "filename": download.suggested_filename, "bytes": size})
+    return download
+
+
+def close_modal(page):
+    if page.locator("#modal").evaluate("e => e.open"):
+        page.locator("#modal form button").click()
+        page.wait_for_timeout(150)
+
+
+def functional_suite(browser, base_url, workspace, proc, work, report):
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    ops = report["operations"]
+
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_timeout(600)
+    assert_masked(page, workspace)
+    check((page.locator("#waBadge").text_content() or "").startswith("本地服务"), "service badge not connected")
+
+    # Help dialog
+    page.click("#help")
+    page.wait_for_selector("#modal[open]")
+    help_text = page.locator("#body").inner_text()
+    for token in ("使用说明", "综合驾驶舱", "快速预测", "冠军模型", "自动运行", "数据管理", "系统设置", "数据边界"):
+        check(token in help_text, f"help dialog missing {token}")
+    close_modal(page)
+    ops["help"] = {"opened": True, "content_chars": len(help_text), "masked": True}
+
+    # Dashboard: fleet card enters forecast, back returns to cluster
+    check(page.locator("#fleet button").count() >= 10, "dashboard fleet cards missing")
+    first_id = page.locator("#fleet button").first.get_attribute("data-id")
+    page.locator("#fleet button").first.click()
+    wait_page(page, "forecast")
+    check(page.locator("#target").input_value() == first_id, "fleet card did not select turbine")
+    page.click("#back")
+    page.wait_for_timeout(150)
+    check(page.locator("#target").input_value() == "cluster", "back did not reset cluster target")
+    ops["fleet_click"] = {"turbine": first_id, "route": "forecast"}
+
+    # Quick prediction and custom new run
+    page.click('#nav a[href="#dashboard"]')
+    wait_page(page, "dashboard")
+    page.wait_for_function("() => !document.querySelector('#quickRun').disabled", timeout=10000)
+    page.click("#quickRun")
+    page.wait_for_function(
+        "() => /已保存批次|已复用批次/.test(document.querySelector('#jobState').textContent||'')",
+        timeout=60000,
+    )
+    page.wait_for_timeout(500)
+    quick_tag = page.locator("#sourceTag").inner_text()
+    check("本机预测" in quick_tag, f"quick run did not open saved batch: {quick_tag}")
+    ops["quick_run"] = {"source": quick_tag, "job": page.locator("#jobState").inner_text()}
+
+    page.click("#newRun")
+    page.wait_for_selector("#modal[open]")
+    page.select_option("#newTask", "day")
+    page.fill("#newDate", "2024-12-12")
+    page.click("#submitRun")
+    page.wait_for_function("() => !document.querySelector('#modal').open", timeout=60000)
+    page.wait_for_timeout(400)
+    custom_tag = page.locator("#sourceTag").inner_text()
+    check("本机预测" in custom_tag, f"custom run did not open saved batch: {custom_tag}")
+    ops["new_run"] = {"source": custom_tag}
+
+    # Built-in history replay, detail modal, CSV/Excel exports and trial batch
+    page.select_option("#source", "old")
+    page.wait_for_function("() => document.querySelector('#sourceTag').textContent==='历史回放'", timeout=15000)
+    page.click('#nav a[href="#forecast"]')
+    wait_page(page, "forecast")
+    page.select_option("#target", "cluster")
+    page.wait_for_timeout(200)
+    page.select_option("#method", index=1)
+    page.wait_for_timeout(200)
+    page.click("#detail")
+    page.wait_for_selector("#modal[open]")
+    detail_rows = page.locator("#body tr").count()
+    check(detail_rows > 10, "detail modal has no rows")
+    close_modal(page)
+    expect_download(page, "#export", report, "forecast CSV", min_bytes=1000)
+    if page.locator("#compare").is_visible():
+        page.check("#compare")
+        page.wait_for_timeout(150)
+        check("对照" in page.locator("#cmpLabel").inner_text() or page.locator("#cmp").inner_text(), "compare legend empty")
+        page.uncheck("#compare")
+    page.click("#da")
+    page.wait_for_timeout(600)
+    check(page.locator("#chart svg").count() > 0, "day-ahead tab did not render chart")
+    page.click("#us")
+    page.wait_for_timeout(300)
+    page.click("#batch")
+    page.wait_for_selector("#modal[open]")
+    sample_download = expect_download(page, "#example", report, "trial batch sample JSON", min_bytes=100)
+    sample_path = work / "ultra-input.json"
+    sample_download.save_as(str(sample_path))
+    page.set_input_files("#inputData", str(sample_path))
+    page.wait_for_function("() => (document.querySelector('#output')?.textContent||'').includes('试算结果') && document.querySelector('#graph svg')", timeout=15000)
+    batch_summary = page.locator("#summary").inner_text()
+    check("MW" in batch_summary, "trial batch summary missing")
+    expect_download(page, "#saveResult", report, "trial batch forecast CSV", min_bytes=100)
+    close_modal(page)
+    ops["forecast_replay"] = {"detail_rows": detail_rows, "trial_summary": batch_summary}
+
+    # Batch analysis/comparison
+    page.click('#nav a[href="#analysis"]')
+    wait_page(page, "analysis")
+    page.select_option("#scope", "ultra")
+    page.wait_for_function("() => document.querySelectorAll('#pickList input').length>=2", timeout=15000)
+    page.wait_for_function("() => document.querySelector('#overlayPlot svg') && document.querySelectorAll('#statsTable tbody tr').length>=1", timeout=20000)
+    analysis_batches = page.locator("#pickList input").count()
+    analysis_rows = page.locator("#statsTable tbody tr").count()
+    expect_download(page, "#compareExcel", report, "batch comparison Excel", min_bytes=1000)
+    page.fill("#begin", "2024-10-01")
+    page.fill("#end", "2024-10-02")
+    page.dispatch_event("#end", "change")
+    page.wait_for_timeout(300)
+    page.click("#resetDates")
+    page.wait_for_timeout(300)
+    ops["analysis"] = {"batches": analysis_batches, "stats_rows": analysis_rows}
+
+    # Auto run start/pause
+    page.click('#nav a[href="#auto"]')
+    wait_page(page, "auto")
+    check(page.locator("#auStart").is_enabled(), "auto start should be enabled while paused")
+    page.click("#auStart")
+    page.wait_for_function("() => !document.querySelector('#auPause').disabled", timeout=10000)
+    page.click("#auPause")
+    page.wait_for_function("() => !document.querySelector('#auStart').disabled", timeout=10000)
+    ops["auto_run"] = {
+        "state_after_pause": page.locator("#auStart").inner_text(),
+        "cards": page.locator("#jobCards > div").count(),
+        "log_rows": page.locator("#auLog > div").count(),
+    }
+
+    # Guangxi assessment
+    page.click('#nav a[href="#gx"]')
+    wait_page(page, "gx")
+    page.click("#gx details summary")
+    page.fill("#gxMarks", "08:15,32.5")
+    page.wait_for_timeout(100)
+    check("修正待重新计算" in page.locator("#gxMsg").inner_text(), "gx input did not invalidate result")
+    page.click("#gxGo")
+    page.wait_for_function("() => /按本机已保存预测复盘/.test(document.querySelector('#gxMsg').textContent||'')", timeout=15000)
+    first_date = page.locator("#gxBody [data-gx]").first.inner_text()
+    page.locator("#gxBody [data-gx]").first.click()
+    page.wait_for_timeout(500)
+    check(page.locator("#gxDate").input_value() == first_date, "gx month record click did not change date")
+    ops["gx"] = {"date": first_date, "tables": page.locator("#gxBody table").count()}
+
+    # Dual-target validation
+    page.click('#nav a[href="#stage15"]')
+    wait_page(page, "stage15")
+    page.select_option("#period15", "scenario")
+    page.select_option("#task15", "day")
+    page.select_option("#ref15", "1")
+    page.fill("#tariff15", "350")
+    page.wait_for_timeout(300)
+    expect_download(page, "#csv15", report, "dual-target daily CSV", min_bytes=100)
+    ops["stage15"] = {"tables": page.locator("#result15 table").count(), "bars": page.locator("#result15 svg rect").count()}
+
+    # Monthly validation
+    page.click('#nav a[href="#month14"]')
+    wait_page(page, "month14")
+    page.select_option("#mTask", "day")
+    page.wait_for_timeout(300)
+    page.select_option("#mScope", "1")
+    page.wait_for_timeout(300)
+    page.locator("#mResult [data-md]").first.click()
+    page.wait_for_selector("#modal[open]")
+    month_rows = page.locator("#body tr").count()
+    check(month_rows > 10, "monthly day detail modal has no rows")
+    close_modal(page)
+    expect_download(page, "#mExport", report, "monthly daily CSV", min_bytes=100)
+    ops["month14"] = {"detail_rows": month_rows}
+
+    # Model evaluation
+    page.click('#nav a[href="#lab"]')
+    wait_page(page, "lab")
+    page.select_option("#trialTask", "ultra")
+    page.select_option("#trialScope", "valid")
+    page.select_option("#trialCandidate", "2")
+    page.fill("#trialPrice", "300")
+    page.wait_for_timeout(300)
+    expect_download(page, "#trialExport", report, "evaluation daily CSV", min_bytes=100)
+    ops["lab"] = {"tables": page.locator("#trialBody table").count()}
+
+    # Turbine archive search/filter (both masked alias and raw id)
+    page.click('#nav a[href="#units"]')
+    wait_page(page, "units")
+    page.fill("#query", "机组0")
+    page.wait_for_timeout(200)
+    alias_rows = page.locator("#unitList tbody tr").count()
+    check(alias_rows == 9, f"masked unit search expected 9 rows, got {alias_rows}")
+    page.fill("#query", "机组08")
+    page.wait_for_timeout(200)
+    check(page.locator("#unitList tbody tr").count() == 1, "single masked unit search failed")
+    page.fill("#query", "F01")
+    page.wait_for_timeout(200)
+    check(page.locator("#unitList tbody tr").count() == 1, "raw unit id search failed")
+    page.fill("#query", "")
+    page.select_option("#rating", "5.27")
+    page.wait_for_timeout(200)
+    rating_rows = page.locator("#unitList tbody tr").count()
+    check(rating_rows == 8, f"rating filter expected 8 rows, got {rating_rows}")
+    page.select_option("#rating", "")
+    page.wait_for_timeout(200)
+    unit_button = page.locator("#unitList [data-unit]").first
+    unit_id = unit_button.get_attribute("data-unit")
+    unit_button.click()
+    wait_page(page, "forecast")
+    page.wait_for_function("(id) => document.querySelector('#target').value===id", arg=unit_id, timeout=5000)
+    ops["units"] = {"alias_rows": alias_rows, "rating_rows": rating_rows, "selected": unit_id}
+
+    # Data management: catalogue, filters, real CSV import, feature build, browser trial and save
+    page.click('#nav a[href="#data"]')
+    wait_page(page, "data")
+    expect_download(page, "#catalog", report, "data catalog CSV", min_bytes=100)
+    page.select_option("#month", "2024-10")
+    page.wait_for_timeout(150)
+    oct_rows = page.locator("#records tbody tr").count()
+    page.check("#missing")
+    page.wait_for_timeout(150)
+    missing_rows = page.locator("#records tbody tr").count()
+    check(0 < missing_rows < oct_rows, "catalogue incomplete filter failed")
+    page.uncheck("#missing")
+
+    # It intentionally uses a disposable synthetic import file in the temp workspace.
+    scada_path = work / "F01-20250101.csv"
+    gfs_path = work / "GFS-20250101.csv"
+    scada_path.write_text(
+        "\ufeff统计时间,设备名称,型号名称,平均网侧有功功率(kW),平均风速(m/s),平均叶轮转速瞬时值(rpm),"
+        "平均发电机转速瞬时值(rpm),平均1#变桨桨距角(deg),平均2#变桨桨距角(deg),平均3#变桨桨距角(deg),"
+        "风机正常运行时间(h),风机故障时间(h),风机维护时间(h)\n"
+        "2025-01-01 00:00,F01,GW191/5270,1000,8,10,1200,5,5,5,1,0,0\n",
+        encoding="utf-8",
+    )
+    gfs_path.write_text(
+        "\ufeffissue_time_bj,valid_time_bj,lead_hour,u100,v100,t2m,sp,rh\n"
+        "2025-01-01 00:00,2025-01-01 01:00,1,5,-2,280,101000,60\n",
+        encoding="utf-8",
+    )
+    inv_before = page.locator("#inventory").inner_text()
+    page.set_input_files("#raw", [str(scada_path), str(gfs_path)])
+    page.wait_for_function("() => !document.querySelector('#load').disabled", timeout=5000)
+    page.click("#load")
+    page.wait_for_function("() => /已处理 2 个文件，失败 0 个/.test(document.querySelector('#progress').textContent||'')", timeout=30000)
+    check(page.locator("#reports tbody tr").count() == 2, "import report rows mismatch")
+    expect_download(page, "#quality", report, "import quality report CSV", min_bytes=100)
+    page.click("#refresh")
+    page.wait_for_function("() => (document.querySelector('#inventory').textContent||'').includes('本机数据\u300013 个文件')", timeout=10000)
+    inv_after = page.locator("#inventory").inner_text()
+
+    page.click("#sampleTime")
+    page.select_option("#kind", "day")
+    page.fill("#when", "2024-10-01")
+    page.click("#build")
+    page.wait_for_selector("#getInput", timeout=30000)
+    expect_download(page, "#getInput", report, "day feature input JSON", min_bytes=100)
+    page.click("#tryRaw")
+    page.wait_for_function("() => document.querySelector('#modal').open && document.querySelector('#rawGraph svg')", timeout=15000)
+    trial_text = page.locator("#rawGraph").inner_text()
+    check("MW" in trial_text or page.locator("#rawGraph svg").count() > 0, "data browser trial did not render")
+    close_modal(page)
+
+    page.select_option("#kind", "ultra")
+    page.fill("#when", "2024-10-01")
+    page.fill("#at", "06:00")
+    page.click("#build")
+    page.wait_for_selector("#saveForecast", timeout=30000)
+    page.click("#saveForecast")
+    page.wait_for_selector("#modal[open]")
+    check(page.locator("#newTask").input_value() == "ultra", "save forecast modal task mismatch")
+    page.click("#submitRun")
+    page.wait_for_function("() => !document.querySelector('#modal').open", timeout=60000)
+    page.wait_for_function("() => (document.querySelector('#sourceTag').textContent||'').includes('本机预测')", timeout=15000)
+    ops["data"] = {
+        "catalog_oct_rows": oct_rows, "missing_rows": missing_rows,
+        "inventory_before": inv_before, "inventory_after": inv_after,
+        "feature_saved_source": page.locator("#sourceTag").inner_text(),
+    }
+
+    # Model management: legacy package export/compare/apply and engine registry
+    page.click('#nav a[href="#models"]')
+    wait_page(page, "models")
+    page.locator('#modelList [data-pack="false"]').click()
+    page.wait_for_function("() => document.querySelector('#modal').open && document.querySelector('#save')", timeout=30000)
+    model_download = expect_download(page, "#save", report, "day model JSON", min_bytes=1000)
+    model_path = work / "ET-1.json"
+    model_download.save_as(str(model_path))
+    model_obj = json.loads(model_path.read_text(encoding="utf-8"))
+    check(model_obj.get("schema") == "wind-day-ET-1", "unexpected model package schema")
+    model_obj["version"] = "test-02"
+    test_model = work / "ET-1-test-02.json"
+    test_model.write_text(json.dumps(model_obj), encoding="utf-8")
+    page.set_input_files("#file", str(test_model))
+    page.wait_for_function("() => /候选 test-02/.test(document.querySelector('#status').textContent||'')", timeout=20000)
+    check(page.locator("#apply").is_enabled(), "model candidate apply should be enabled")
+    page.click("#apply")
+    page.wait_for_function("() => !document.querySelector('#modal').open", timeout=10000)
+    page.wait_for_function("() => (document.querySelector('#modelList').textContent||'').includes('test-02')", timeout=10000)
+    page.click("#models")
+    page.wait_for_selector("#registry:not([hidden])")
+    registry_rows = page.locator("#registry tbody tr").count()
+    check(registry_rows >= 6, f"model registry rows expected >=6, got {registry_rows}")
+    close_modal(page)
+    ops["models"] = {"legacy_package_applied": "test-02", "registry_rows": registry_rows}
+
+    # Champion portable inference: V7 fixed, V7 simulated live, V38, V33
+    page.click('#nav a[href="#forecast"]')
+    wait_page(page, "forecast")
+    page.wait_for_function("() => document.querySelectorAll('#ciTasks button').length===3", timeout=15000)
+    champ = {}
+
+    def run_champ(expected_points, label):
+        page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }", timeout=15000)
+        page.click("#ciRun")
+        page.wait_for_function(
+            "(pts) => { const p=document.querySelector('#championInline'); "
+            "return p && p.textContent.includes('可携带模型推理完成') && "
+            "p.textContent.includes('任务 done') && p.textContent.includes(pts); }",
+            arg=expected_points, timeout=60000,
+        )
+        tag = page.locator("#championInline .ci-actions .ci-tag.ok").inner_text()
+        match = re.search(r"最大差\s+([\d.]+)\s*kW", tag)
+        check(match is not None, f"{label}: missing max diff in {tag}")
+        value = float(match.group(1))
+        check(value < 0.1, f"{label}: diff too large {value}")
+        champ[label] = {"max_abs_diff_kw": value, "job": page.locator("#championInline .ci-job").last.inner_text(), "tag": tag}
+
+    run_champ("34560 点", "V7_fixed")
+    page.click("#ciLiveMode")
+    page.wait_for_timeout(200)
+    check("模拟实时起报 10-21 12:00" in page.locator("#championInline").inner_text(), "live issue chip missing")
+    run_champ("240 点", "V7_simulated_live")
+    page.locator('#ciTasks button[data-task="day_ahead"]').click()
+    page.wait_for_timeout(250)
+    run_champ("1440 点", "V38_day_ahead")
+    page.locator('#ciTasks button[data-task="medium_term"]').click()
+    page.wait_for_timeout(250)
+    run_champ("10080 点", "V33_medium_term")
+    panel_text = page.locator("#championInline").inner_text()
+    for token in ("验证目标日", "固定验证切片", "当前实时采集 D+1", "未接入实时特征切片", "历史验证代理不代表本次正确概率"):
+        check(token in panel_text, f"champion panel missing boundary text: {token}")
+    ops["champion"] = champ
+
+    # Settings: preferences, backup, restore and shutdown
+    page.click('#nav a[href="#settings"]')
+    wait_page(page, "settings")
+    page.select_option("#theme", "dark")
+    page.select_option("#task", "day")
+    page.check("#overlay")
+    page.click("#commit")
+    page.wait_for_function("() => (document.querySelector('#saved').textContent||'').includes('已保存')", timeout=10000)
+    check(page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(0, 0, 0)",
+          "settings theme broke dark avionics palette")
+    before_snapshots = page.locator("#snapshots option").count()
+    page.click("#backup")
+    page.wait_for_function("() => (document.querySelector('#safetyStatus').textContent||'').includes('备份已完成')", timeout=30000)
+    page.wait_for_function("(n) => document.querySelectorAll('#snapshots option').length>n", arg=before_snapshots, timeout=30000)
+    after_snapshots = page.locator("#snapshots option").count()
+    page.select_option("#snapshots", index=0)
+    page.once("dialog", lambda dialog: dialog.accept())
+    with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+        page.click("#restore")
+    wait_boot(page)
+    page.wait_for_timeout(400)
+    assert_masked(page, workspace)
+    check(page.locator("#nav a").count() == 12, "navigation missing after restore reload")
+    ops["settings"] = {
+        "prefs_saved": True, "backup_snapshots": [before_snapshots, after_snapshots],
+        "restore_reloaded": True,
+    }
+
+    page.click('#nav a[href="#settings"]')
+    wait_page(page, "settings")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click("#shutdown")
+    page.wait_for_function("() => document.body.textContent.includes('本机服务已停止')", timeout=15000)
+    exit_code = proc.wait(timeout=15)
+    ops["shutdown"] = {"exit_code": exit_code, "message": page.locator("body").inner_text()[:80]}
+
+    recorder.assert_clean("functional suite")
+    report["console_errors"] = recorder.console
+    report["failed_requests"] = recorder.failed
+    report["http_errors"] = recorder.http_errors
+    context.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--screenshots", type=Path, default=DEFAULT_SCREENSHOTS)
+    parser.add_argument("--chrome", default=DEFAULT_CHROME)
+    args = parser.parse_args()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("playwright is required: uv run --offline --with playwright python scripts/verify_winddesk_webstyle.py", file=sys.stderr)
+        return 2
+    candidate = args.candidate.resolve()
+    if not (candidate / "web/atlas.html").is_file():
+        print(f"candidate atlas.html not found: {candidate}", file=sys.stderr)
+        return 2
+    work = Path(tempfile.mkdtemp(prefix="winddesk-webstyle-verify-"))
+    args.screenshots.mkdir(parents=True, exist_ok=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "candidate": str(candidate),
+        "platform": "Linux Chromium/Playwright equivalent; not Windows native",
+        "viewports": {}, "downloads": [], "operations": {},
+    }
+    proc = None
+    try:
+        proc, base_url, ready = start_server(candidate, work)
+        report["server_ready_ms"] = round(ready * 1000, 2)
+        workspace = http_json(base_url + "/api/workspace")
+        report["workspace_demo"] = bool(workspace.get("demo"))
+        report["workspace_station_masked"] = workspace.get("station") != "示范风电场"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, executable_path=args.chrome)
+            try:
+                for vw, vh in VIEWPORTS:
+                    audit_viewport(browser, base_url, workspace, vw, vh, args.screenshots, report)
+                functional_suite(browser, base_url, workspace, proc, work, report)
+            finally:
+                browser.close()
+        report["passed"] = True
+        print(json.dumps({
+            "passed": True,
+            "server_ready_ms": report["server_ready_ms"],
+            "viewports": list(report["viewports"]),
+            "downloads": len(report["downloads"]),
+            "operations": sorted(report["operations"]),
+            "champion": {k: v["max_abs_diff_kw"] for k, v in report["operations"]["champion"].items()},
+            "output": str(args.output),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        report["passed"] = False
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        print(f"VERIFY_FAILED: {report['error']}", file=sys.stderr)
+        return 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

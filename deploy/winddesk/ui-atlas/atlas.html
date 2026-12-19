@@ -4,122 +4,100 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#030508">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; connect-src 'self'; style-src 'self' 'unsafe-inline' file:; object-src 'none'; base-uri 'none'">
 <title>风迹 · WindDesk 增强版</title>
 <link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="desk.css">
+<link rel="stylesheet" href="live.css">
+<link rel="stylesheet" href="champion-inline.css">
 <link rel="stylesheet" href="atlas-screen.css">
-<style>
-/* Only additions needed to bind the bundled WindDesk service to the existing
-   black avionics three-column layout; the visual language comes from screen.css. */
-body.atlas-web{min-height:100dvh}
-body.atlas-web main{padding:0}
-body.atlas-web #controls{display:flex;flex-wrap:wrap;align-items:center;gap:4px 1.2vw;padding:4px var(--pad);border-bottom:1px solid var(--border);background:var(--surface)}
-body.atlas-web #controls .switches{min-height:36px}
-body.atlas-web #controls select{min-height:28px;background:#050b12;border-color:#263447;color:var(--text)}
-body.atlas-web #models button{white-space:nowrap}
-body.atlas-web .at-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;font-size:12px;line-height:1.55}
-body.atlas-web .at-kv span{color:var(--secondary)}
-body.atlas-web .at-kv b{font-weight:400;text-align:right;overflow-wrap:anywhere;color:var(--text)}
-body.atlas-web .at-warn{color:var(--caution)}
-body.atlas-web .at-ok{color:var(--normal)}
-body.atlas-web .at-btn{background:#050b12;border:1px solid #2b3b4f;color:var(--text);padding:5px 10px;border-radius:2px;font:inherit;font-size:12px;cursor:pointer}
-body.atlas-web .at-btn:hover{border-color:var(--primary);color:var(--primary)}
-body.atlas-web .at-btn.primary{background:var(--primary);border-color:var(--primary);color:#03111d;font-weight:700}
-body.atlas-web .at-btn:disabled{opacity:.45;cursor:not-allowed}
-body.atlas-web .at-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #263447;background:#050b12;color:var(--secondary);padding:4px 8px;border-radius:2px;font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}
-body.atlas-web .at-chip.on{border-color:var(--primary);color:var(--primary);background:#081827}
-body.atlas-web .at-chip small{font-size:10px;color:var(--muted)}
-body.atlas-web .at-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}
-body.atlas-web .at-actions input[type=file]{display:none}
-body.atlas-web .at-note{font-size:11px;line-height:1.6;color:var(--muted);margin-top:6px}
-body.atlas-web .at-error{color:#ff9f8c;font-size:12px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere}
-body.atlas-web .at-job{font-size:11px;line-height:1.6;color:var(--secondary);margin-top:6px;overflow-wrap:anywhere}
-body.atlas-web #list{justify-content:flex-start;overflow:auto;max-height:38vh;gap:0}
-body.atlas-web #list .source{font-size:12px;grid-template-columns:minmax(0,1fr) auto}
-body.atlas-web #list .source strong{overflow-wrap:anywhere}
-body.atlas-web #rightBottom{overflow:auto;max-height:52vh}
-body.atlas-web #rightBottom .at-kv{margin-top:5px}
-body.atlas-web #matrix .heat{margin-top:6px}
-body.atlas-web #matrix #read{font-size:11px;color:var(--secondary);min-height:18px;padding:4px 0 0}
-body.atlas-web #matrix #read strong{color:var(--primary);font-weight:500}
-body.atlas-web #station #desc{font-size:11px}
-body.atlas-web #error{margin:10px var(--pad) 0;padding:9px 12px;border:1px solid #63331c;background:#1d0f08;color:#ffb38a;font-size:12px}
-body.atlas-web #links{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-body.atlas-web #links a{color:var(--secondary);font-size:11px;text-decoration:none;border:1px solid var(--border);padding:3px 7px;border-radius:2px}
-body.atlas-web #links a:hover{color:var(--primary);border-color:var(--primary)}
-body.atlas-web #nav a{height:100%;display:flex;align-items:center;border-bottom:2px solid transparent;color:var(--secondary);text-decoration:none;padding:2px 4px 0;font:inherit}
-body.atlas-web #nav a:hover,body.atlas-web #nav a.on{border-color:white;color:white}
-body.atlas-web #modeSwitch{display:flex;border:1px solid var(--border);border-radius:2px;overflow:hidden}
-body.atlas-web #modeSwitch button{min-height:27px;padding:3px 9px;font-size:12px;color:var(--secondary);border-right:1px solid var(--border)}
-body.atlas-web #modeSwitch button:last-child{border-right:0}
-body.atlas-web #modeSwitch button.on{background:var(--primary);color:#03111d;font-weight:700}
-@media(max-width:940px){
-  body.atlas-web #controls{padding:3px 12px}
-  body.atlas-web #controls .switches{min-height:32px}
-  body.atlas-web #rightBottom{max-height:none}
-  body.atlas-web #list{max-height:none}
-}
-</style>
+<link rel="stylesheet" href="atlas-full.css">
 </head>
-<body class="atlas-web" data-tab="power">
-<header>
-<div class="brand"><svg width="23" height="22" viewBox="0 0 24 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6H15a2.5 2.5 0 1 0-2.5-2.5M1 16H9"/><path stroke="#38BDF8" d="M1 11H19a2.5 2.5 0 1 1-2.5 2.5"/></svg>风迹 <span>//</span> <small>WIND ATLAS</small></div>
-<nav id="nav" aria-label="主导航">
-  <button data-task="day_ahead" class="on">日前功率</button>
-  <button data-task="ultra_short">超短期</button>
-  <button data-task="medium_term">中期七日</button>
-  <a href="/index.html#dashboard" title="打开原版 WindDesk 完整功能">原版界面 ↗</a>
-</nav>
-<div id="mission"></div>
-<div class="tools"><span class="badge" id="badge">载入中</span><time id="clock" title="北京时间"></time><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button></div>
+<body class="atlas-full" data-page="dashboard">
+<header class="wa-header">
+  <div class="brand">
+    <svg width="23" height="22" viewBox="0 0 24 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6H15a2.5 2.5 0 1 0-2.5-2.5M1 16H9"/><path stroke="#38BDF8" d="M1 11H19a2.5 2.5 0 1 1-2.5 2.5"/></svg>
+    风迹 <span>//</span> <small>WIND ATLAS</small>
+  </div>
+  <div id="waMission">WINDESK 1.5 · 全功能增强工作台</div>
+  <div class="tools">
+    <span class="badge" id="waBadge">LOCAL SERVICE</span>
+    <time id="clock" title="北京时间"></time>
+    <button type="button" id="waRefresh" title="刷新数据" aria-label="刷新数据">↻</button>
+    <button type="button" id="waFull" title="全屏显示" aria-label="全屏显示"><svg width="18" height="18" viewBox="0 0 20 20"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
+  </div>
 </header>
-<main>
-<p id="error" role="alert" hidden></p>
-<section id="controls" aria-label="预测控制">
-  <div class="switches"><span>任务</span><div id="task" role="group" aria-label="预测任务"></div></div>
-  <div class="switches" id="leadBox" hidden>
-    <span>提前量</span>
-    <div id="days" role="group" aria-label="中期提前量"></div>
-    <div id="minutes">
-      <button id="prev" aria-label="减少十分钟">−</button>
-      <input type="range" id="lead" min="10" max="240" step="10" aria-label="超短期提前量">
-      <button id="next" aria-label="增加十分钟">+</button>
-      <output for="lead" id="duration"></output>
-    </div>
+<nav id="nav" class="wa-nav" aria-label="WindDesk 功能导航"></nav>
+<div class="wa-pagebar">
+  <div class="wa-crumb"><b id="title">综合驾驶舱</b><span class="sep">/</span><span id="stationHeader">示范风电场</span></div>
+  <div class="wa-pagemeta">
+    <span id="sourceTag" class="tag">历史回放</span>
+    <span class="pill" id="service">本地数据加载中</span>
+    <span class="pill">旗舰版 · V1.5</span>
+    <button type="button" id="help" class="wa-linkbtn">使用说明</button>
   </div>
-  <div class="switches"><span>算法</span><div id="algorithm" role="group" aria-label="算法"></div></div>
-  <div class="switches"><span>模式</span><div id="modeSwitch" role="group" aria-label="验证回放或预测试算"><button type="button" data-mode="replay" class="on">验证回放</button><button type="button" data-mode="run">预测试算</button></div></div>
-  <div class="switches"><span>日期</span><select id="choice" aria-label="目标日期"></select></div>
-</section>
-<div class="grid" id="dashboard">
-  <div class="rail left">
-    <article id="station"><h2 id="scope"></h2><div id="windDial"></div><div id="siteInfo"></div><p id="desc"></p></article>
-    <article id="leftBottom"></article>
-  </div>
-  <article id="center">
-    <div class="row headline"><h1 id="title">正在加载</h1><div id="models" role="group" aria-label="主算法选择" hidden></div></div>
-    <div id="stats"></div>
-    <div class="row"><h2 id="heading"></h2><div id="legend"></div></div>
-    <div id="plot"><svg id="chart" role="img" aria-label="功率趋势图"></svg><div id="tip" hidden></div></div>
-    <div id="sub"></div>
-  </article>
-  <div class="rail right">
-    <article id="aside"><h2 id="side"></h2><p id="sideNote"></p><div id="list"></div></article>
-    <article id="rightBottom"></article>
-  </div>
-  <article id="matrix"></article>
 </div>
-<footer><span id="note"></span><span id="foot"></span></footer>
+<main class="wa-main">
+<div id="alert" hidden></div>
+<section id="progressBox" hidden role="status"><div class="flex"><strong id="jobTitle"></strong><span id="jobState"></span><b class="push" id="pct"></b><button id="closeJob" hidden>关闭</button></div><progress id="meter" value="0" max="100"></progress><div id="phases"></div></section>
+<div id="liveFlag" hidden></div><section id="auto" hidden></section><section id="stage15" hidden></section><section id="month14" hidden></section><section id="lab" hidden></section><section id="gx" hidden></section><section id="analysis" hidden></section>
+<div id="workspace">
+<section id="actionBar" class="flex" hidden>
+ <div><h2>快速预测</h2><small id="readyHint"></small></div>
+ <select id="quickTask" class="push" aria-label="快速预测任务"><option value="ultra">超短期 · 4 小时</option><option value="day">日前 · 24 小时</option></select>
+ <button id="newRun">自选时间与模型</button><button class="primary" id="quickRun">一键预测</button>
+</section>
+<section id="runBar" class="flex" hidden>
+<label>数据来源　<select id="source"><option value="old">内置历史回放</option><option value="saved">本机预测记录</option></select></label>
+<select id="recordsPick" aria-label="预测批次" hidden></select>
+<button id="reloadRuns" title="重新读取本机批次与实测">刷新</button>
+<button id="trace" hidden>批次详情</button><button id="analyse" class="push">批次对比</button><button id="excel" class="xlsx" hidden>导出 Excel</button>
+</section>
+<div class="row"><div class="tabs"><button id="us">超短期 · 4 小时</button><button id="da">日前 · 24 小时</button></div>
+<div class="flex"><label id="archiveDate"><span id="dateLabel"></span>　<select id="date"></select></label><select id="hour" aria-label="起报小时"></select><button id="jump" class="primary">进入功率预测　→</button><button id="batch" class="primary">新样本试算</button></div></div>
+<div class="hero"><div><span><span id="stationHero">示范风电场</span>　 /　 10 台风机</span><h1>52.16 <small>MW 装机容量</small></h1></div><div id="summaryText"></div></div>
+<section id="championInline" class="panel" hidden></section>
+<section class="panel">
+<div class="flex filters"><label>预测对象　<select id="target"></select></label><label>预测方案　<select id="method"></select></label><button class="push" id="detail">逐点明细</button><button class="primary" id="export">导出 CSV</button></div>
+<div class="metrics" id="numbers"></div>
+<div class="flex"><h2 id="heading"></h2><small id="range"></small><label class="push"><i class="key"></i>预测</label><label><input id="actual" type="checkbox" checked><i class="key green"></i>实测</label><label id="cmpLabel"><input id="compare" type="checkbox"><i class="key gold"></i><span id="cmp"></span></label></div>
+<div id="chart"></div><div id="note"></div></section>
+<div class="row"><h2>机组总览　<small id="cardLabel"></small></h2><button id="back">返回集群 ↗</button><button id="allUnits">全部风机　→</button></div><div class="fleet" id="fleet"></div>
+</div>
+<section id="units" hidden><div class="row"><h1>风机档案</h1><div class="flex"><input id="query" placeholder="搜索机号，如 机组08" aria-label="搜索机号"><select id="rating" aria-label="额定功率"><option value="">全部容量</option><option value="5">5.00 MW</option><option value="5.27">5.27 MW</option></select></div></div><div id="unitList" class="panel"></div></section>
+<section id="data" hidden><div id="importer"></div><div class="row"><h1>历史数据目录</h1><button id="catalog">导出目录 CSV</button></div><div class="panel"><p id="coverage"></p><div class="row"><label>月份　<select id="month"></select></label><label>开始　<input type="date" id="archiveFrom"></label><label>结束　<input type="date" id="archiveTo"></label><label><input type="checkbox" id="missing"> 仅看日前实测不完整的日期</label></div><div id="records"></div></div></section>
+<section id="library" hidden><div class="row"><h1>模型仓库</h1><button id="models">管理当前任务模型</button></div><div id="registry" class="panel" hidden></div><div id="modelList" class="panel"></div></section>
+<section id="settings" hidden><div class="row"><h1>系统设置</h1></div><div class="panel prefs"><h2>工作台偏好</h2>
+<label>界面主题<select id="theme"><option value="light">专业浅色</option><option value="dark">深色</option></select></label>
+<label>启动时显示<select id="task"><option value="ultra">超短期 · 4 小时</option><option value="day">日前 · 24 小时</option></select></label>
+<label>默认叠加对照曲线<input type="checkbox" id="overlay"></label>
+<button class="primary" id="commit">保存设置</button>　<span id="saved" role="status"></span></div>
+<div class="panel" id="safety" hidden><div class="row"><h2>备份与恢复</h2><a href="manual.html" target="_blank" rel="noopener">用户操作手册 ↗</a></div>
+<p>备份包含导入记录、预测批次、模型及偏好。还原会替换整个工作区，系统会先保存当前版本。</p>
+<div style="display:flex;gap:12px;flex-wrap:wrap"><button class="primary" id="backup">立即备份</button>
+<select id="snapshots" aria-label="本机备份"></select><button id="restore">还原所选备份</button><button id="shutdown">备份并退出</button></div>
+<p id="safetyStatus" role="status"></p><p class="sub">将 %LOCALAPPDATA%\WindDesk\backups 中的完整文件复制到其他磁盘，定期清理旧副本。</p></div>
+<div class="panel"><h2>本机环境</h2><a href="examples.html" target="_blank">示例数据与操作流程 ↗</a><p id="system"></p><p>时区为北京时间，间隔 15 分钟。系统未接入实时 SCADA，未启用商业授权检查。</p></div></section>
+<footer class="sub">北京时间 · 本机预测与历史回放　｜　仅供评审，不能直接用于调度报送　｜　风迹 WebStyle 全功能版</footer>
 </main>
-<dialog id="guide">
-<form method="dialog" class="row"><h1>使用说明 <small class="micro">WIND ATLAS</small></h1><button aria-label="关闭说明">关闭 ×</button></form>
-<h2>风迹网页风格 · WindDesk 本地服务</h2>
-<p>本页复用已上线的黑色航电三栏布局、功率折线、细弧仪表、白色方块条与单色风速热力图，并接入同一本机 WindDesk 1.5 服务的模型目录、验证回放、可携带推理与批次存储。原版 WindDesk 工作台、数据与设置仍通过顶部“原版界面”入口完整可达。</p>
-<h2>数据与口径</h2>
-<p>验证回放展示授权验证窗内的共同完整日；预测试算仅在确认验证日切片就绪后运行可携带主力推理。无实时现场数据时不会把固定历史验证切片宣称为实时预测。原生 10 分钟研究代理口径，非正式场站考核。</p>
-<h2>演示脱敏</h2>
-<p>演示工作区仅对界面显示遮罩站名、机号和坐标，内部台账、模型与批次数据不变。结果仅供研究评审，不用于生产调度。</p>
-</dialog>
-<script src="atlas-instruments.js"></script>
-<script src="atlas-app.js"></script>
+<dialog id="modal"><form method="dialog"><button style="float:right">关闭 ×</button></form><div id="body"></div></dialog>
+<script defer src="ultra-model.js"></script>
+<script defer src="ultra-data.js"></script>
+<script defer src="engine.js"></script>
+<script defer src="ui.js"></script>
+<script defer src="batch.js"></script>
+<script defer src="records.js"></script>
+<script defer src="workbench.js"></script>
+<script defer src="windows.js"></script>
+<script defer src="demo.js"></script>
+<script defer src="live.js"></script>
+<script defer src="app.js"></script>
+<script defer src="import.js"></script>
+<script defer src="safety.js"></script>
+<script defer src="champion-inline.js"></script>
+<script defer src="atlas-instruments.js"></script>
+<script defer src="atlas-app.js"></script>
 </body>
 </html>

@@ -110,6 +110,7 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     for source_name, target_name in (
         ("ui-atlas/atlas.html", "atlas.html"),
         ("ui-atlas/atlas-app.js", "atlas-app.js"),
+        ("ui-atlas/atlas-full.css", "atlas-full.css"),
         ("ui-atlas/atlas-instruments.js", "atlas-instruments.js"),
         ("ui-atlas/screen.css", "atlas-screen.css"),
     ):
@@ -259,6 +260,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "deploy/winddesk/server.py",
         "deploy/winddesk/ui-atlas/atlas.html",
         "deploy/winddesk/ui-atlas/atlas-app.js",
+        "deploy/winddesk/ui-atlas/atlas-full.css",
         "deploy/winddesk/ui-atlas/atlas-instruments.js",
         "deploy/winddesk/ui-atlas/screen.css",
         "deploy/winddesk/README.md",
@@ -266,7 +268,10 @@ def source_files(commit: str) -> dict[str, bytes]:
         "docs/部署与工程/WindAtlas跨平台客户端.md",
         "docs/部署与工程/WindDesk源码核对与接入.md",
         "docs/部署与工程/WindDesk主力模型与界面升级.md",
+        "docs/部署与工程/WindDesk界面功能一致性.md",
+        "scripts/verify_winddesk_webstyle.py",
         "tests/test_champion_runtime.py",
+        "tests/test_winddesk_ui_variants.py",
         "tests/test_winddesk_extension.py",
         "tests/test_champion_portable.py",
         "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json",
@@ -332,18 +337,22 @@ def build(args) -> dict:
 原版工作区和原版安装包不被覆盖。导出或转发前请自行脱敏，不要外发真实 SCADA、数据库或凭据。
 主力模型新数据推理需要项目环境、授权训练/验证归档和 PyTorch sidecar；缺少时会明确显示降级原因并回退原软件模型，不伪造概率或精度。
 """.encode("utf-8-sig")
-    win = write_zip(
-        out / "WindDesk-Champion-compat-win-x64-Perf.zip",
-        "WindDesk-Champion",
-        {
-            "WindDesk-Champion.exe": exe.read_bytes(),
-            "启动风迹增强版.cmd": launcher,
-            "使用说明.txt": readme,
-            "SOURCE_COMMIT": (commit + "\n").encode(),
-        },
-        {"WindDesk-Champion.exe": 0o755},
-    )
-    source = write_zip(out / "WindDesk-Champion-source-Perf.zip", "WindDesk-Champion-source", source_files(commit))
+    only = getattr(args, "only", "all")
+    win = None
+    source = None
+    if only != "webstyle":
+        win = write_zip(
+            out / "WindDesk-Champion-compat-win-x64-Perf.zip",
+            "WindDesk-Champion",
+            {
+                "WindDesk-Champion.exe": exe.read_bytes(),
+                "启动风迹增强版.cmd": launcher,
+                "使用说明.txt": readme,
+                "SOURCE_COMMIT": (commit + "\n").encode(),
+            },
+            {"WindDesk-Champion.exe": 0o755},
+        )
+        source = write_zip(out / "WindDesk-Champion-source-Perf.zip", "WindDesk-Champion-source", source_files(commit))
     tauri_result = None
     tauri_exe = args.tauri_exe if args.tauri_exe else Path("runs/winddesk15/cross/target-tauri/x86_64-pc-windows-gnu/release/winddesk-champion.exe")
     webview = args.webview2_dll if args.webview2_dll else Path(
@@ -368,13 +377,13 @@ def build(args) -> dict:
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64-Perf": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-Full": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版风格 Tauri 2 包
-与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口为黑色航电三栏风迹布局：顶栏、左侧站况仪表、中央功率曲线与指标、右侧模型可信度/推荐/验证输入、底部误差热力矩阵。复用 deploy/fleet-dashboard 的 screen.css / instruments.js 视觉与图表语言，并直接调用本机 WindDesk /api/atlas 与原有工作台。
-顶部“原版界面 ↗”保留原版全部功能可达；无重复算法或数据副本。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
+                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包
+与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
+所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；原版独立风格包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
 “启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),
@@ -382,6 +391,8 @@ def build(args) -> dict:
         }
         outputs = {}
         for filename, (prefix, extra) in variants.items():
+            if only == "webstyle" and not filename.startswith("WindDesk-Tauri-WebStyle"):
+                continue
             files = dict(common); files.update(extra); files["SOURCE_COMMIT"] = (commit + "\n").encode()
             outputs[prefix] = write_zip(out / (filename + ".zip"), prefix, files,
                 {"WindDesk-Champion-Tauri.exe":0o755,"WindDesk-Champion.exe":0o755,"WebView2Loader.dll":0o755})
@@ -400,6 +411,8 @@ def main() -> int:
     parser.add_argument("--build-root", type=Path, default=Path("runs/winddesk15/champion_package"))
     parser.add_argument("--output", type=Path,
                         default=Path("周进展/2026-W51（12-14～12-20）/归档/本地交付"))
+    parser.add_argument("--only", choices=("all", "webstyle"), default="all",
+                        help="webstyle: only write the new WebStyle Full zip; keeps existing packages untouched")
     args = parser.parse_args()
     result = build(args)
     report = args.build_root / "package-report.json"

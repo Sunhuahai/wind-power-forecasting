@@ -5,7 +5,7 @@
 | 文件夹 | 放什么 | 入口 |
 |---|---|---|
 | **研究记录/** | 十机超短期、日前与中期预测和评估证据 | [十机迭代台账](研究记录/d1-algorithm-optimization-plan.md#7-v3-验证集迭代台账) · [F01 首轮基线](研究记录/f01-baseline-first-round.md) |
-| **部署与工程/** | 广西真实场站生产数据库、实时预测准备、代码架构、Omarchy 环境 | [广西生产数据库与数据契约](部署与工程/guangxi-operational-storage.md) · [实时预测准备](部署与工程/realtime-readiness.md) |
+| **部署与工程/** | 广西真实场站生产数据库、实时预测准备、代码架构、Omarchy 环境 | [广西生产数据库与数据契约](部署与工程/guangxi-operational-storage.md) · [实时预测准备](部署与工程/realtime-readiness.md) · [WindDesk WebStyle 功能一致性](部署与工程/WindDesk界面功能一致性.md) |
 | **归档/** | 被取代的历史文档，保留供核对，链接可能失效 | [归档说明](归档/README.md) · [GEFCom2014 研究线](归档/gefcom2014/README.md) |
 
 ## 当前研究状态
