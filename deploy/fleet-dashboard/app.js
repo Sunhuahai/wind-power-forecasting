@@ -17,11 +17,11 @@ function stat(label,value,suffix=''){
 }
 const cache = {}
 const tasks = {
-  day:{title:'日前',models:{V38:'多源气象与 TimeXer',V6:'IFS ENS 空间融合'}},
-  ultra:{title:'超短期',models:{V7:'空间气象联合网络',V2:'历史功率与树模型融合'}},
-  medium:{title:'中期',models:{V33:'折外权重融合',V40:'TimeXer 交叉注意力',V2:'GFS 固定权重融合'}}
+  day:{title:'日前',models:{V38:'多源时序融合',V6:'集合风场融合'}},
+  ultra:{title:'超短期',models:{V7:'空间风场网络',V2:'历史功率融合'}},
+  medium:{title:'中期',models:{V33:'分时效加权融合',V40:'时序注意力融合',V2:'GFS 固定融合'}}
 }
-const liveNames={LightGBM:'LightGBM',Spline:'样条功率曲线'}
+const liveNames={LightGBM:'风速梯度树',Spline:'风速样条曲线'}
 const mean=values=>values.reduce((a,b)=>a+b,0)/values.length
 const option=(key,label)=>'<option value="'+key+'">'+label+'</option>'
 const points=values=>values.map((v,h)=>[h,v])
@@ -52,9 +52,15 @@ function renderForecast(){
   $('sideNote').textContent='生成于 '+local(f.generated)+' · 目标日 '+target
   const items=[['峰值时段',hour(values.indexOf(peak)),peak],['低谷时段',hour(values.indexOf(low)),low]]
   for(let i=0;i<24;i+=6)items.push(['平均功率',hour(i)+' – '+(i===18?'24:00':hour(i+6)),mean(values.slice(i,i+6))])
-  $('list').innerHTML=items.map(([label,time,v])=>'<div class="source"><strong>'+time+'</strong><b>'+v.toFixed(2)+' MW</b><small>'+label+'</small></div>').join('')+
+  const c=f.confidence?.[primary]
+  const confidence=c&&c.probability!==null?
+    '<div class="confidence"><div class="row"><strong>预测可信度 · 历史达标率</strong><b>'+(c.probability*100).toFixed(1)+'%</b></div>'+
+    '<p>两模型平均分歧 '+f.disagreement.toFixed(2)+' MW。相似分歧的 '+c.days+' 天里，'+c.hits+' 天达到 60% 日准确率。</p>'+
+    '<small>10 分钟研究代理 · 分组效果尚不稳定，仅供参考</small></div>':
+    '<p>暂无足够的可信度样本</p>'
+  $('list').innerHTML=confidence+items.map(([label,time,v])=>'<div class="source"><strong>'+time+'</strong><b>'+v.toFixed(2)+' MW</b><small>'+label+'</small></div>').join('')+
     '<p class="note">使用 '+f.samples.toLocaleString()+' 个历史小时拟合，训练截至 '+f.trainEnd+'。模型未接入实时 SCADA，未考虑临时停机与限电。</p>'
-  $('note').textContent='两套模型均使用 100 米风速、风向分量与时刻。主模型决定上方统计，另一条曲线用于对比。未采用 V38，结果仅供研究演示。'
+  $('note').textContent='两套模型均使用 100 米风速、风向分量与时刻。主模型决定上方统计，另一条曲线用于对比。结果仅供研究演示。'
 }
 function renderHistory(){
   const spec=tasks[task],history=cache[task][lead],days=Object.keys(history)
@@ -75,22 +81,22 @@ function renderHistory(){
   $('lead').innerHTML=Object.keys(cache[task]).map(k=>option(k,task==='ultra'?k+' 分钟':'D+'+k)).join('')
   $('lead').value=lead
   $('task').value=task
-  $('algorithm').innerHTML=option('all','全部对比')+Object.entries(models).map(([k,v])=>option(k,k+' · '+v)).join('')
+  $('algorithm').innerHTML=option('all','全部对比')+Object.entries(models).map(([k,v])=>option(k,v)).join('')
   $('algorithm').value=algorithm
   $('choice').innerHTML=days.reverse().map(d=>option(d,d)).join('')
   $('choice').value=day
   const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
-  $('stats').innerHTML=keys.map(k=>stat(k+' 日准确率',r.scores[k].toFixed(2),'%')).join('')
+  $('stats').innerHTML=keys.map(k=>stat(models[k]+' · 日准确率',r.scores[k].toFixed(2),'%')).join('')
   $('heading').textContent='预测与实测 · MW'
   $('sub').textContent='目标日 '+day+' · 十机总功率小时均值'
   series=[{label:'实测',color:'#193951',points:points(r.actual)},...keys.map(k=>({
-    label:k,color:['#00a38e','#d89136','#8651ca'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
+    label:models[k],color:['#00a38e','#d89136','#8651ca'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
   }))]
   $('side').textContent=spec.title+'模型 · '+horizon
-  $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · V2 与 V33 重合，已合并':'')
+  $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · 相同预测已合并':'')
   for(const k of keys){
     const errors=r.curves[k].map((v,i)=>v-r.actual[i])
-    $('list').innerHTML+='<div class="source"><strong>'+k+'</strong><strong>'+spec.models[k]+'</strong><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
+    $('list').innerHTML+='<div class="source"><strong>'+models[k]+'</strong><span>'+r.scores[k].toFixed(2)+'%</span><small>小时 MAE</small><b>'+mean(errors.map(Math.abs)).toFixed(2)+' MW</b><small>小时 RMSE</small><b>'+Math.sqrt(mean(errors.map(e=>e*e))).toFixed(2)+' MW</b></div>'
   }
   $('list').innerHTML+='<p class="note">日准确率采用原生 10 分钟广西研究代理评分，图表和误差按小时均值展示。</p>'
   $('note').textContent=task==='ultra'?'曲线汇集目标日各时刻提前 '+lead+' 分钟发布的滚动预测。单一提前量的日分与全部提前量综合分不同。':

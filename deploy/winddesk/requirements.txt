@@ -1,0 +1,4 @@
+numpy>=2,<3
+httpx[socks]>=0.28,<1
+eccodes>=2.42
+tzdata

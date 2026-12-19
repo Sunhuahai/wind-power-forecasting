@@ -45,9 +45,9 @@ def test_future_weather_requires_full_on_time_batch(monkeypatch):
     issue, _, cutoff = live.data.day_times(target, 18)
     slots = [dict(lead=h, source="gfs_18z", target_day=str(target), status="ok",
                   issued_at=issue.isoformat(), received_at=cutoff.isoformat()) for h in range(22, 46)]
-    monkeypatch.setattr(live.nwp_sync, "inspect_cached_tile",
+    monkeypatch.setattr(view.nwp_sync, "inspect_cached_tile",
                         lambda *_: ("ok", {"issued": issue.isoformat()}, None))
-    monkeypatch.setattr(live.nwp_sync, "_check_wind", lambda s, r, t, h: np.full((3, 3, 2), h))
+    monkeypatch.setattr(view.nwp_sync, "_check_wind", lambda s, r, t, h: np.full((3, 3, 2), h))
     assert live.tomorrow_uv(dict(slots=slots[:-1]), target) is None
     uv = live.tomorrow_uv(dict(slots=slots[::-1]), target)
     np.testing.assert_array_equal(uv[:, 0], np.arange(22, 46))
