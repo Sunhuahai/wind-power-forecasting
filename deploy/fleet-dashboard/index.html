@@ -2,135 +2,42 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>风迹 · 广西风电预测</title>
-<style>
-*{box-sizing:border-box}
-:root{--ink:#102e41;--muted:#607989;--green:#007d71;--line:#dfe8ed}
-body{margin:0;color:var(--ink);background:#f2f6f8;font:14px/1.55 Inter,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
-main,nav{width:min(1280px,94%);margin:auto}
-header{background:white;border-bottom:1px solid var(--line)}
-nav,.row,.brand,.tabs,.key,.date{display:flex;align-items:center;gap:12px}
-nav{height:74px;gap:42px}
-.brand{font-size:20px;font-weight:750;white-space:nowrap}
-.brand small{font:700 11px/1.2 Arial;letter-spacing:2px;color:var(--green)}
-.brand svg{width:38px}
-button,select{font:inherit;cursor:pointer;color:inherit;border:0;background:none;border-radius:8px;padding:7px 13px}
-button:hover,select:hover{background:#eaf4f4}
-button:focus-visible,select:focus-visible{outline:2px solid #13b4a3}
-.tabs{height:100%;gap:22px}
-.tabs button{height:100%;border-radius:0;padding:0 6px;border-bottom:3px solid transparent;color:var(--muted);font-weight:600}
-.tabs .on{border-color:var(--green);color:var(--green)}
-#clock{margin-left:auto;color:var(--muted);font-size:13px}
-#clock b{color:var(--ink);font:600 16px monospace}
-main{margin-top:24px}
-.hero{position:relative;isolation:isolate;overflow:hidden;background:linear-gradient(105deg,#09293b 0%,#10435a 48%,#348b97 78%,#98cec6);color:white;border-radius:20px;padding:28px 36px}
-.scene{position:absolute;bottom:0;right:0;width:64%;height:100%;z-index:-1}
-.badge{display:inline-flex;align-items:center;gap:7px;border:1px solid #ffffff38;padding:4px 11px;border-radius:18px;color:#b5ffeb;background:#0b464e90;font-size:12px}
-.badge:before,.status:before{content:"";width:7px;height:7px;background:#37deb2;box-shadow:0 0 0 4px #39efbe17;border-radius:50%;display:inline-block}
-.warn:before{background:#ffb946}
-h1{font-size:clamp(24px,2.3vw,34px);margin:13px 0 5px;letter-spacing:1px}
-#desc{color:#d1e4ea;font-size:14px}
-#stats{display:flex;margin-top:24px}
-.stat{border-left:1px solid #ffffff35;padding:0 30px}
-.stat:first-child{padding-left:0;border:0}
-.stat span{display:block;color:#c1dee6;font-size:13px}
-.stat b{font-size:29px;line-height:1.3;letter-spacing:.3px}
-.stat small{font-size:14px;color:#c1dee6;margin-left:5px}
-.grid{display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:18px;margin-top:18px}
-article{background:white;border-radius:16px;border:1px solid var(--line);padding:23px 25px;min-width:0;box-shadow:0 3px 9px #233d5104}
-h2{margin:0;font-size:18px;letter-spacing:.3px}
-.row{justify-content:space-between;flex-wrap:wrap}
-p,footer{font-size:13px;color:var(--muted);margin:5px 0}
-#legend{display:flex;flex-wrap:wrap;gap:6px;margin:18px 0}
-.key{gap:7px;border:1px solid var(--line);font-size:12px;padding:6px 10px}
-.key i{width:9px;height:9px;background:var(--c);border-radius:50%}
-.off{opacity:.65;background:#f1f5f7}
-#plot{position:relative;height:290px;touch-action:pan-y}
-#chart{width:100%;height:100%;overflow:visible}
-#tip{position:absolute;top:5px;background:#0b293bf5;color:white;border-radius:10px;box-shadow:0 6px 24px #0b253129;font-size:12px;padding:11px 14px;pointer-events:none;line-height:1.9;min-width:148px}
-#tip b{float:right;margin-left:15px}
-#tip i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
-#aside{padding:23px}
-.source{display:grid;grid-template-columns:1fr auto;align-items:center;border-bottom:1px solid #edf1f3;padding:11px 0;gap:2px 6px}
-.source:last-child{border:0}
-.source small{color:var(--muted);font-size:12px}
-.source strong{font-size:14px}
-.status{color:var(--green);font-weight:600;font-size:13px;text-align:right}
-.status:before{margin-right:7px;background:#18b19b}
-.status.warn{color:#a6600b}
-.status.warn:before{background:#eca637}
-.note{border-top:1px solid var(--line);padding-top:14px;margin-top:12px;line-height:1.8}
-select,#refresh{border:1px solid var(--line);background:white;font-size:13px}
-#refresh{margin-left:-24px}
-#refresh:hover{color:var(--green)}
-footer{padding:14px 1px 24px}
-[hidden]{display:none!important}
-#error{padding:12px;background:#fff1cf;color:#704705}
-@media(max-width:1020px){.grid{grid-template-columns:1fr}.scene{right:-9%}.stat{padding:0 16px}nav{gap:20px}#refresh{margin:0}#list{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}}
-@media(max-width:720px){
-nav{flex-wrap:wrap;height:auto;gap:0;padding-top:12px}.brand{font-size:17px;gap:6px}.brand svg{width:31px}.brand small{display:none}
-.tabs{order:4;width:100%;height:48px;margin-top:5px;gap:15px}.tabs button{font-size:14px}
-#clock{font-size:11px;margin-right:10px}#clock b{font-size:12px}#refresh{padding:5px 8px}
-main{margin-top:12px}.hero{padding:18px 16px;border-radius:14px}.scene{width:100%;right:-23%;opacity:.54}
-#desc{font-size:12px;max-width:86%}.stat{padding:0 10px}.stat b{font-size:21px}.stat small,.stat span{font-size:11px}.stat small{margin-left:2px}
-.grid{gap:12px;margin-top:12px}article,#aside{padding:16px}#list{display:block}h2{font-size:16px}
-#plot{height:230px}.key{font-size:11px;padding:5px 7px}#legend{margin:14px 0}p,footer{font-size:12px}
-}
-#controls{display:flex;flex-wrap:wrap;gap:12px 24px;margin-top:16px;padding:14px 20px}
-#controls label{color:var(--muted);font-size:13px}#controls select{margin-left:6px;color:var(--ink)}
-#list .source{column-gap:12px}
-@media(max-width:720px){#controls{padding:10px;gap:7px}#controls select{padding:6px 4px}#stats{flex-wrap:wrap;row-gap:8px}.stat b{font-size:19px}}
-.confidence{padding:14px;background:#eff7f6;border-radius:10px;margin-top:12px;grid-column:1/-1}
-.confidence b{color:var(--green);font-size:21px}
-.confidence small{color:#546b77}
-@media(max-width:720px){.stat span{max-width:87px;line-height:1.4}.stat{padding:0 7px}#stats{align-items:flex-end}}
-</style>
-<header><nav>
-<div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" fill="#007e74" rx="12"/><path d="M7 16h16a4 4 0 1 0-4-4M7 21h23M11 26h12a4 4 0 1 1-4 4" stroke="white" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>风迹 <small>WIND<br>ATLAS</small></div>
-<div class="tabs"><button id="power" class="on">日前功率</button><button id="live">气象采集</button><button id="past">功率回放</button></div>
-<div id="clock"></div><button id="refresh">↻ 刷新</button>
-</nav></header>
-<main><p id="error" hidden></p>
-<section class="hero">
-<svg class="scene" viewBox="0 0 740 260" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
-<defs>
-<linearGradient id="fade"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".55" stop-color="#fff"/></linearGradient>
-<mask id="range"><rect width="740" height="260" fill="url(#fade)"/></mask>
-<radialGradient id="sun"><stop stop-color="#ffefd0" stop-opacity=".74"/><stop offset="1" stop-color="#ffe7a7" stop-opacity="0"/></radialGradient>
-<path id="blade" d="M-2 0L-5-15Q-3-56 1-81Q3-84 3-71L2-16L2 0Z"/>
-<g id="mill" fill="#efffff"><path d="M-1.7 0L-4 118H4L1.7 0Z"/><g transform="rotate(14)"><use href="#blade"/><use href="#blade" transform="rotate(120)"/><use href="#blade" transform="rotate(240)"/></g><circle r="5"/><circle r="2" fill="#a0c8ce"/></g>
-</defs>
-<g mask="url(#range)">
-<circle cx="608" cy="143" r="162" fill="url(#sun)"/>
-<g stroke="#d2ffff" fill="none" opacity=".18"><path id="flow" d="M0 128C260 190 360 -50 740 33"/><use href="#flow" y="9"/><use href="#flow" y="18"/><use href="#flow" y="27"/><use href="#flow" y="36"/></g>
-<path fill="#669ea7" d="M0 210L350 167 400 183 505 145 552 164 590 154 679 177 740 144V260H0Z"/>
-<path fill="#3b7987" d="M0 202L230 164 340 190 430 170 553 196 650 163 740 188V260H0Z"/>
-<use href="#mill" transform="translate(672 123) scale(.54)" opacity=".8"/>
-<use href="#mill" transform="translate(399 147) scale(.44)" opacity=".75"/>
-<path fill="#235c70" d="M0 227Q240 148 460 211T740 156V260H0Z"/>
-<use href="#mill" transform="translate(570 103) scale(.94)"/>
-<use href="#mill" transform="translate(315 146) scale(.7)"/>
-<path fill="#124156" d="M0 218C230 271 326 257 474 220S630 222 740 184V260H0Z"/>
-<path fill="#10364b" d="M0 225Q225 183 433 231T740 209V260H0Z"/>
-</g></svg>
-<span class="badge" id="badge">广西 · 十机风场</span>
-<h1 id="title">正在载入预报</h1><div id="desc"></div><div id="stats"></div>
-</section>
+<meta name="theme-color" content="#041224">
+<title>风迹 · 广西风电预测中控台</title>
+<link rel="stylesheet" href="screen.css">
+<header>
+<div class="brand"><svg viewBox="0 0 44 44" aria-hidden="true"><path d="M22 2 40 12V32L22 42 4 32V12Z" fill="#0c3860" stroke="#38ceff"/><path d="M11 18H25a4 4 0 1 0-4-4M10 23h24M14 28h11a4 4 0 1 1-4 4" stroke="#77efff" stroke-width="2.4" fill="none"/></svg>风迹 <small>WIND ATLAS</small></div>
+<div class="mast"><strong>广西风电预测中控台</strong><small>WIND POWER FORECASTING</small></div>
+<div class="tools"><div id="clock"></div><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button><button id="full" aria-label="全屏显示" title="全屏显示"><svg width="18" height="18" viewBox="0 0 20 20"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></div>
+</header>
+<main><p id="error" role="alert" hidden></p>
+<nav><div class="tabs"><button id="power" class="on">日前功率</button><button id="live">气象采集</button><button id="past">功率回放</button></div>
+<span id="desc"></span><span class="badge" id="badge">正在载入</span></nav>
 <article id="controls" hidden>
 <label>任务 <select id="task"><option value="ultra">超短期</option><option value="day" selected>日前</option><option value="medium">中期</option></select></label>
 <label id="leadBox">提前量 <select id="lead"></select></label>
 <label>算法 <select id="algorithm"></select></label>
 </article>
+
 <div class="grid">
-<article>
-<div class="row"><h2 id="heading"></h2><select id="choice" aria-label="选择日期或预报源"></select></div>
-<p id="sub"></p><div id="legend"></div>
-<div id="plot"><svg id="chart"></svg><div id="tip" hidden></div></div>
-<p class="note" id="note"></p>
+<article id="station">
+<div class="row"><h2>风场概览</h2><small>QK / GX</small></div>
+<div id="scene"></div><div id="siteInfo"></div>
+</article>
+<article id="center">
+<div class="row"><h1 id="title">正在加载</h1><select id="choice" aria-label="选择算法、日期或预报源"></select></div>
+<div id="stats"></div>
+<div class="row"><h2 id="heading"></h2><div id="legend"></div></div>
+<div id="plot"><svg id="chart" role="img" aria-label="逐小时趋势图"></svg><div id="tip" hidden></div></div>
+<div id="sub"></div>
 </article>
 <article id="aside"><h2 id="side"></h2><p id="sideNote"></p><div id="list"></div></article>
+<article id="leftBottom"></article>
+<article id="matrix"></article>
+<article id="rightBottom"></article>
 </div>
-<footer class="row"><span>广西十机风电预测研究 · 北京时间 UTC+8</span><span id="foot"></span></footer>
+<footer><span id="note"></span><span id="foot"></span></footer>
 </main>
+<script src="instruments.js"></script>
 <script src="app.js"></script>
 </html>

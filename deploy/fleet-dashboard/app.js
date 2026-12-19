@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id)
 const names = ['IFS 12Z','AIFS 12Z','AIFS 18Z','GFS 18Z','GEFS 18Z','IFS ENS 00Z','AIFS ENS 12Z']
-const colors = ['#087f87','#7486b1','#7054d7','#e18a29','#b33a6a','#1884cf','#6d9138']
+const colors = ['#4ae9ff','#93aaff','#bf95ff','#ffbc65','#ff84ae','#55edb8','#edec88']
 const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
@@ -47,17 +47,13 @@ function renderForecast(){
   const values=f.curves[primary],peak=Math.max(...values),low=Math.min(...values)
   $('stats').innerHTML=stat('预计发电量',(mean(values)*24).toFixed(1),'MWh')+
     stat('平均功率',mean(values).toFixed(1),'MW')+stat('最高功率',peak.toFixed(1),'MW')
-  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:['#007e74','#8651ca'][i],points:points(f.curves[k])}))
+  series=Object.keys(liveNames).map((k,i)=>({label:liveNames[k],color:['#44efff','#a995ff'][i],points:points(f.curves[k])}))
   $('side').textContent=liveNames[primary]+' · 出力概览'
   $('sideNote').textContent='生成于 '+local(f.generated)+' · 目标日 '+target
   const items=[['峰值时段',hour(values.indexOf(peak)),peak],['低谷时段',hour(values.indexOf(low)),low]]
-  for(let i=0;i<24;i+=6)items.push(['平均功率',hour(i)+' – '+(i===18?'24:00':hour(i+6)),mean(values.slice(i,i+6))])
+
   const c=f.confidence?.[primary]
-  const confidence=c&&c.probability!==null?
-    '<div class="confidence"><div class="row"><strong>预测可信度 · 历史达标率</strong><b>'+(c.probability*100).toFixed(1)+'%</b></div>'+
-    '<p>两模型平均分歧 '+f.disagreement.toFixed(2)+' MW。相似分歧的 '+c.days+' 天里，'+c.hits+' 天达到 60% 日准确率。</p>'+
-    '<small>10 分钟研究代理 · 分组效果尚不稳定，仅供参考</small></div>':
-    '<p>暂无足够的可信度样本</p>'
+  const confidence=dial(c)
   $('list').innerHTML=confidence+items.map(([label,time,v])=>'<div class="source"><strong>'+time+'</strong><b>'+v.toFixed(2)+' MW</b><small>'+label+'</small></div>').join('')+
     '<p class="note">使用 '+f.samples.toLocaleString()+' 个历史小时拟合，训练截至 '+f.trainEnd+'。模型未接入实时 SCADA，未考虑临时停机与限电。</p>'
   $('note').textContent='两套模型均使用 100 米风速、风向分量与时刻。主模型决定上方统计，另一条曲线用于对比。结果仅供研究演示。'
@@ -89,8 +85,8 @@ function renderHistory(){
   $('stats').innerHTML=keys.map(k=>stat(models[k]+' · 日准确率',r.scores[k].toFixed(2),'%')).join('')
   $('heading').textContent='预测与实测 · MW'
   $('sub').textContent='目标日 '+day+' · 十机总功率小时均值'
-  series=[{label:'实测',color:'#193951',points:points(r.actual)},...keys.map(k=>({
-    label:models[k],color:['#00a38e','#d89136','#8651ca'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
+  series=[{label:'实测',color:'#edf7ff',points:points(r.actual)},...keys.map(k=>({
+    label:models[k],color:['#39e4ff','#ffbe64','#a995ff'][Object.keys(models).indexOf(k)],points:points(r.curves[k])
   }))]
   $('side').textContent=spec.title+'模型 · '+horizon
   $('sideNote').textContent=day+' · 单日误差'+(duplicate?' · 相同预测已合并':'')
@@ -139,6 +135,7 @@ function render(){
     })
     $('note').textContent='数据来自 ECMWF 与 NOAA。圆点为原始预报，连线为线性插值，缺失时次留空。IFS ENS 使用集合平均风速，GEFS 与 AIFS ENS 使用控制成员，其余展示中心格点。到达记录包含跨日边界时次。'
   }
+  instruments()
   $('legend').innerHTML=series.map((s,i)=>'<button class="key '+(selected.has(i)?'':'off')+'" aria-pressed="'+selected.has(i)+'" style="--c:'+s.color+'"><i></i>'+s.label+'</button>').join('')
   Array.from($('legend').children).forEach((button,i)=>button.onclick=()=>{
     if(selected.has(i)&&series.filter((_,j)=>selected.has(j)).length===1)return
@@ -167,9 +164,10 @@ function draw(){
   const low=Math.floor(floor/step)*step, high=Math.ceil(peak/step)*step
   x=h=>35+h*(width-55)/23
   y=v=>12+(high-v)*(height-44)/(high-low)
-  let html='<defs><clipPath id="bounds"><rect x="31" width="'+(width-46)+'" height="'+height+'"/></clipPath></defs>'
+  let html='<defs><linearGradient id="under" x2="0" y2="1"><stop stop-color="'+(shown[0]?.color||'#00bcff')+'" stop-opacity=".29"/><stop offset="1" stop-color="#0574ff" stop-opacity=".015"/></linearGradient></defs>'
+  for(let i=0;i<24;i+=3)html+='<path d="M'+x(i)+' 12V'+y(low)+'" stroke="#153856"/>'
   for(let v=low;v<=high;v+=step){
-    html+='<path d="M35 '+y(v)+'H'+x(23)+'" stroke="#dfe8ed" stroke-dasharray="4 4"/><text x="25" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'
+    html+='<path d="M35 '+y(v)+'H'+x(23)+'" stroke="#254766" stroke-dasharray="4 4"/><text x="25" y="'+(y(v)+4)+'" text-anchor="end">'+v+'</text>'
   }
   for(const h of width<510?[0,6,12,18,23]:[0,3,6,9,12,15,18,21,23])
     html+='<text x="'+x(h)+'" y="'+(height-7)+'" text-anchor="middle">'+hour(h)+'</text>'
@@ -179,12 +177,14 @@ function draw(){
       const v=value(s,h)
       if(v===null)continue
       path+=(h===0||value(s,h-1)===null?'M':'L')+x(h)+' '+y(v)+' '
-      if(s.points.some(p=>p[0]===h))dots+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="3" fill="'+s.color+'" stroke="white"/>'
+      if(s.points.some(p=>p[0]===h))dots+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="2.7" fill="#041c35" stroke="'+s.color+'" stroke-width="1.6"/>'
     }
+    if(s===shown[0]&&path&&s.points.length===24&&s.points[0][0]===0)
+      html+='<path d="'+path+'L'+x(23)+' '+y(low)+'H'+x(0)+'Z" fill="url(#under)"/>'
     html+='<path d="'+path+'" stroke="'+s.color+'" fill="none" stroke-linejoin="round" stroke-width="2.6"/>'+dots
   }
   if(!shown.some(s=>s.points.length))html+='<text x="50%" y="50%" text-anchor="middle">暂无有效预报</text>'
-  svg.innerHTML='<g font-size="11" fill="#64808e">'+html+'</g><g id="cursor"></g>'
+  svg.innerHTML='<g font-size="11" fill="#90b2d3">'+html+'</g><g id="cursor"></g>'
 }
 $('plot').onpointermove=$('plot').onpointerdown=e=>{
   if(!data)return
@@ -196,12 +196,14 @@ $('plot').onpointermove=$('plot').onpointerdown=e=>{
     tip+='<div><i style="background:'+s.color+'"></i>'+s.label+'<b>'+(v===null?'—':v.toFixed(2))+'</b></div>'
     if(v!==null)markers+='<circle cx="'+x(h)+'" cy="'+y(v)+'" r="4" fill="'+s.color+'" stroke="white"/>'
   })
+  document.querySelectorAll('.heat .lit').forEach(cell=>cell.classList.remove('lit'))
+  document.querySelectorAll('.heat [data-h="'+h+'"]').forEach(cell=>cell.classList.add('lit'))
   $('cursor').innerHTML=markers
   $('tip').innerHTML=tip
   $('tip').hidden=false
   $('tip').style.left=Math.max(0,Math.min(width-$('tip').offsetWidth,x(h)+(x(h)>width/2?-$('tip').offsetWidth-11:11)))+'px'
 }
-$('plot').onpointerleave=()=>{$('tip').hidden=true;if($('cursor'))$('cursor').replaceChildren()}
+$('plot').onpointerleave=()=>{document.querySelectorAll('.heat .lit').forEach(cell=>cell.classList.remove('lit'));$('tip').hidden=true;if($('cursor'))$('cursor').replaceChildren()}
 $('choice').onchange=e=>{
   if(power){primary=e.target.value;selected=new Set([0,1])}
   else if(past)day=e.target.value
@@ -255,6 +257,17 @@ async function refresh(){
   }finally{$('refresh').disabled=false}
 }
 $('refresh').onclick=refresh
-window.onresize=draw
+$('scene').innerHTML=landscape()
+$('full').onclick=async()=>{
+  try{
+    if(document.fullscreenElement)await document.exitFullscreen()
+    else await document.documentElement.requestFullscreen()
+  }catch{
+    $('error').hidden=false
+    $('error').textContent='当前浏览器不支持全屏。'
+  }
+}
+if(!document.fullscreenEnabled)$('full').hidden=true
+new ResizeObserver(draw).observe($('plot'))
 refresh()
 setInterval(refresh,60000)
