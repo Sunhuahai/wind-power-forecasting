@@ -2,7 +2,7 @@
 
 ## 1. 先跑离线预测
 
-使用独立可写目录解压，在命令行执行 `python check.py`。接收软件只需要导入 wind_inference.py 和读取同目录的 model.json。输入和输出见 README.md。请先在示例库中试用。
+先读 README.md 并运行 START.cmd。软件端建议导入 winddesk_adapter.py，同目录保留 wind_inference.py 与 model.json。集成时先在示例库中试用。
 
 ## 2. 自动采集与出报
 

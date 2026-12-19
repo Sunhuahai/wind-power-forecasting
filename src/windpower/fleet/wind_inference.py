@@ -112,7 +112,7 @@ def predict(request, model=None):
     if selected not in (*NAMES, "all"):
         raise ValueError("Unknown algorithm")
     minutes = request.get("minutes", 60)
-    if minutes not in (15, 60):
+    if type(minutes) is not int or minutes not in (15, 60):
         raise ValueError("Expected 15 or 60 minutes")
     return dict(target_day=str(target), task="day", scope="fleet_sum", unit="MW", minutes=minutes,
                 method="hourly" if minutes == 60 else "hourly_hold",

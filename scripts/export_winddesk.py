@@ -113,9 +113,13 @@ def main():
                     weighted=False, LightGBM=cfg["model"]["params"],
                     Spline={k: json.loads(Path("configs/fleet_day_ahead_curve.json").read_text())[k]
                             for k in ("curve_quantile_knots", "curve_degree", "ridge_alpha")})
-    files = {name: (Path("deploy/winddesk")/name).read_bytes() for name in ("README.md", "check.py", "check_research.py", "collect.py",
+    files = {name: (Path("deploy/winddesk")/name).read_bytes() for name in ("README.md", "check.py", "demo.py", "START.cmd", "check_research.py", "collect.py",
                                                                            "requirements.txt", "requirements-research.txt", "INTEGRATION.md")}
     files.update(core_files())
+    files["START.cmd"] = files["START.cmd"].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    files["winddesk_adapter.py"] = Path("src/windpower/fleet/winddesk_adapter.py").read_bytes()
+    files["adapter-input.json"] = encode(dict(request=sample, algorithm="LightGBM", minutes=60,
+                                               target_day=sample["target_day"], as_of=sample["received_at"]))
     files.update({"wind_inference.py": Path(api.__file__).read_bytes(), "SOURCE_COMMIT": commit.encode(),
                   "configs/experiments/forecast.json": encode(settings), "validation.json": encode(validation),
                   "model.json": json.dumps(model, allow_nan=False, separators=(",", ":")).encode(),

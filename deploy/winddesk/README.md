@@ -1,21 +1,74 @@
-# 广西十机风电预测 · WindDesk 接入包
+# WindDesk 开发者接入指南
 
-先看 INTEGRATION.md。内容分为可直接调用的日前预测与可信度、定时气象采集、三类任务的优选训练核心。以下说明针对可直接运行的日前预测。
-
-目标是让软件在本机计算十机合计功率和预测可信度。包内有已拟合的数值参数，运行只需 Python 3.10 或更新版本的标准库。不联网，不加载 pickle，无需 Python 科学计算库或显卡。适用于 QK 十机指定格点。换场站须重新训练和校准。
-
-## 一分钟验收
-
-先完整解压。在当前目录打开终端执行以下命令。Windows 可将 python 换为 py -3。
+**先完整解压到可写目录。Windows 双击 START.cmd，或用 Python 3.10+ 依次运行下面两条命令。** 这一步离线运行，不安装依赖，不读业务数据库，不改原软件。两行 PASS 后会打印两套算法的首末功率点、日发电量和历史达标率。日期和气象来自固定样例。
 
 ```sh
 python check.py
-python wind_inference.py example.json > result.json
+python demo.py
 ```
 
-第一条输出 PASS。第二条的 JSON 应与 expected.json 按字段相同。样例用合成风场，仅用于接口验收。SHA256SUMS 列出文件摘要，SOURCE_COMMIT 记录代码来源。模型随包发布，接入时请保持 wind_inference.py 和 model.json 在同一目录。
+| 你的目标 | 需要的文件 | 入口 |
+|---|---|---|
+| 增加日前算法菜单和结果曲线 | winddesk_adapter.py、wind_inference.py、model.json 放在一起 | 下方示例和 demo.py |
+| 在其他语言中调用 | 同上，另配 Python 解释器 | adapter-input.json 和下方进程协议 |
+| 让采集端自动提供输入 | 保留完整目录，安装 requirements.txt | INTEGRATION.md 第 2 节 |
+| 研究超短期、日前和中期训练 | windpower、configs 和 requirements-research.txt | INTEGRATION.md 第 3 节 |
+| 对照底层数据字段、校准和验证结果 | example.json、expected.json、validation.json | 本文后半部分 |
 
-## 接入 WindDesk
+## 在原软件里接三处
+
+这是独立接口，以下为接入示例。宿主软件的按钮、数据表和图表由原开发者绑定。无需修改原模型加载器，也无需把文件改名成 .wdmodel。
+
+1. **菜单**　进入日前页时调用 `algorithms()`，显示 name、保存 id。只在场站合计模式启用，单机、超短期和中期页面保持原逻辑。
+2. **预测按钮**　在后台工作线程调用下方函数。首次联调用 demo.py。真实出报传软件选择的目标日、所选算法 id 和采集端 output 目录的绝对路径。每次切换日期或算法先清空旧曲线，完成时再核对当前选择，丢弃迟到的旧请求。
+3. **结果页**　横轴用 points 中的 time，纵轴用 mw。界面用 kW 时乘 1000。显示 confidence_text，标注“10 分钟研究代理”。保存起报、收到、出报三个时刻及算法 id。不要在页面打印原始请求、场站标识、格点或完整异常。
+
+```python
+from winddesk_adapter import ForecastError, algorithms, from_collection
+
+menu = algorithms()
+
+def on_forecast(output_dir, selected_id, selected_day):
+    try:
+        result = from_collection(output_dir, selected_id, target_day=selected_day)
+    except ForecastError as exc:
+        return {"points": [], "status": exc.code, "confidence_text": "暂无结果"}
+    return result
+```
+
+`from_collection` 按目标日读取 output/YYYY-MM-DD/request.json，使用本地模型重新计算。默认用当前北京时间判定数据是否已收到。历史回放必须显式传入当时的 `as_of`（带时区 ISO 时间），且输入应来自当时的真实存档。主动传气象时调用 `run(request, selected_id, target_day=selected_day, as_of=decision_time, minutes=60)`。外层算法和步长优先于 request 中的同名项。软件负责确定目标日，禁止用样例日期或最近一次成功日期替代。
+
+## 其他语言调用
+
+以下命令在 Windows **cmd.exe** 的解压目录中执行。第一条列菜单，第二条模拟一次单算法调用。
+
+```bat
+py -3 winddesk_adapter.py --list
+py -3 winddesk_adapter.py < adapter-input.json > series.json
+```
+
+正式调用时启动独立 Python 进程，参数传脚本绝对路径。按 adapter-input.json 将一份 UTF-8 JSON 写入 stdin 后关闭输入，同时读取 stdout 和 stderr。建议设置 15 秒超时。成功退出码 0，stdout 为一份 JSON。失败退出码 2，stderr 为含 code 和 message 的 JSON。其他退出码、超时或解析失败按运行环境故障处理。打包版软件不应假设自身 exe 可充当 Python 解释器。若在 Python 工程内直接导入，打包时将 model.json 当作数据文件放在 wind_inference.py 所在目录。
+
+| code | 软件动作 |
+|---|---|
+| NOT_READY / UNAVAILABLE | 显示“等待气象”，下轮采集完成后重试 |
+| DAY / TIME | 核对目标日、接收时间和时区，暂停出报 |
+| FORMAT / INPUT | 核对 JSON、18Z 批次、24 个连续时次和 100 米 U/V 风分量 |
+| ALGORITHM / INTERVAL | 重新读取菜单，步长用整数 60 或 15 |
+| READ / MODEL | 检查文件权限和完整性，重新解压后跑 check.py |
+
+## 联调验收
+
+- 两个菜单项分别与 expected.json 的同名曲线逐点一致。底层接口用 stamps 和 power 两个数组，接入层将它们配成 points。
+- 60 分钟返回 24 点。15 分钟返回 96 点，按小时保持，日发电量相等。日发电量 MWh 为功率之和乘以分钟步长再除以 60。
+- 删除任一小时、选择错误日期或把出报时间提前至接收前，均应无曲线。历史样本不足显示“样本不足”，禁止用 0% 替代。
+- 首次联调只做并排展示。现场比较需使用同场站、同截止时刻、相同时间点与实测口径。可信度不能直接解释为明日准确率。
+
+本包面向授权开发者。配置和模型包含场站适配信息，请勿直接放到网站静态目录或转发给演示访客。
+
+## 底层预测接口
+
+目标是让软件在本机计算十机合计功率和预测可信度。包内有已拟合的数值参数，运行只需 Python 3.10 或更新版本的标准库。不联网，不加载 pickle，无需 Python 科学计算库或显卡。适用于 QK 十机指定格点。换场站须重新训练和校准。
 
 1. 在日前模型菜单增加“风速梯度树”和“风速样条曲线”，稳定标识分别为 LightGBM 和 Spline。把它们接到独立的 Python 调用分支。不要交给原有的 .wdmodel 校验器。
 2. 读取带起报时刻的 GFS 原始向量，按 example.json 组织请求。可直接 import，也可以用子进程将一份 UTF-8 JSON 写入标准输入。标准输出是一份 JSON，失败时退出码 2，错误写到标准错误。超时或拒绝时应明确标记失败，不用零值替代。
