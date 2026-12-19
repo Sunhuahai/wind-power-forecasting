@@ -40,7 +40,7 @@ small,.k{color:var(--sub);font-size:12px}small{letter-spacing:1.2px}main{display
 <script>
 const $=id=>document.getElementById(id)
 const pad=n=>String(n).padStart(2,'0'), sum=a=>a.reduce((s,x)=>s+x,0)
-let tab='week',index=3,model=0,state={},manual=null,series=null,hover=-1,last='',frame=0,loading=false,clockTimer=0,refreshTimer=0
+let tab='week',index=3,model=0,state={},manual=null,series=null,hover=-1,last='',frame=0,loading=false,clockTimer=0,pollTimer=0,fastUntil=0
 const ultra=()=>tab==='ultra'
 const names=()=>ultra()?['功率滞后树','持续性基线']:['风速梯度树','风速样条曲线']
 const active=()=>ultra()?manual||state.ultra:state.week?.days[tab==='day'?0:index]
@@ -61,7 +61,7 @@ async function refresh(){
   const r=await fetch('/state');if(!r.ok)throw Error()
   const payload=await r.text()
   const next=JSON.parse(payload)
-  const {now,...rest}=next,signature=JSON.stringify(rest)
+  const signature=next.revision+'|'+next.expired
   state=next
   if(signature!==last){last=signature;$('arrival').textContent=state.week?.received.slice(5,16)||'—'
    $('auto').textContent=state.enabled?'已启用':'已暂停'
@@ -72,6 +72,15 @@ async function refresh(){
    show()}
  }catch{last='';if($('error'))$('error').textContent='本地服务断开，请重新启动程序。'}
  finally{loading=false}
+}
+function nextDelay(){
+ if(state.busy||Date.now()<fastUntil)return 250
+ if(!document.hidden&&ultra()&&!manual)return 1000
+ return 5000
+}
+function schedule(delay){
+ clearTimeout(pollTimer)
+ if(!document.hidden)pollTimer=setTimeout(async()=>{await refresh();schedule(nextDelay())},delay)
 }
 function setup(){
  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab))
@@ -138,13 +147,13 @@ function draw(){
 $('chart').onpointermove=e=>{hover=Math.max(0,Math.min(23,Math.round((e.offsetX-35)*23/($('chart').clientWidth-63))));redraw()}
 $('chart').onpointerleave=()=>{hover=-1;redraw()}
 new ResizeObserver(redraw).observe($('chart'))
-document.querySelector('nav').onclick=e=>{if(e.target.dataset.tab){tab=e.target.dataset.tab;setup()}}
+document.querySelector('nav').onclick=e=>{if(e.target.dataset.tab){tab=e.target.dataset.tab;setup();schedule(nextDelay())}}
 $('days').onclick=e=>{const b=e.target.closest('button');if(b){index=Number(b.dataset.i);show()}}
 $('algorithm').onchange=e=>{model=+e.target.value;show()}
-for(const [id,op] of [['auto','toggle'],['sync','sync']])$(id).onclick=async()=>{try{await post(op);await refresh()}catch(e){$('error').textContent=e.message}}
-$('run').onclick=async()=>{try{manual=await post('ultra',$('values').value);$('notice').textContent='';show()}catch(e){manual=null;$('notice').textContent=e.message;show()}}
+for(const [id,op] of [['auto','toggle'],['sync','sync']])$(id).onclick=async()=>{try{if(op==='sync')fastUntil=Date.now()+3000;await post(op);await refresh();schedule(nextDelay())}catch(e){$('error').textContent=e.message}}
+$('run').onclick=async()=>{try{manual=await post('ultra',$('values').value);$('notice').textContent='';show();schedule(nextDelay())}catch(e){manual=null;$('notice').textContent=e.message;show();schedule(nextDelay())}}
 $('csv').onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>1048576){$('notice').textContent='文件不得超过 1 MB';return}$('values').value=await f.text();$('run').click()}
-$('live').onclick=()=>{manual=null;$('notice').textContent='';show()}
+$('live').onclick=()=>{manual=null;$('notice').textContent='';show();refresh().finally(()=>schedule(nextDelay()))}
 $('export').onclick=()=>{
  const lines=[]
  if(ultra()){
@@ -158,6 +167,7 @@ $('export').onclick=()=>{
  }
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+lines.map(r=>r.join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));a.download='WindAtlas-'+tab+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
 }
-$('quit').onclick=async()=>{try{await post('quit');clearInterval(clockTimer);clearInterval(refreshTimer);if(series)cancelAnimationFrame(frame);series=null;document.body.innerHTML='<p style="padding:24px;color:#93a2b7">Wind Atlas 已退出，可关闭此页面。</p>'}catch(e){$('error').textContent=e.message}}
-setup();refresh();refreshTimer=setInterval(()=>{if(!document.hidden)refresh()},5000)
+$('quit').onclick=async()=>{try{await post('quit');clearInterval(clockTimer);clearTimeout(pollTimer);if(series)cancelAnimationFrame(frame);series=null;document.body.innerHTML='<p style="padding:24px;color:#93a2b7">Wind Atlas 已退出，可关闭此页面。</p>'}catch(e){$('error').textContent=e.message}}
+setup();refresh().finally(()=>schedule(nextDelay()))
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(pollTimer);else refresh().finally(()=>schedule(nextDelay()))})
 </script></html>

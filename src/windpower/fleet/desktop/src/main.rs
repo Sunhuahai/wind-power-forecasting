@@ -2,6 +2,7 @@ mod model;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime};
 use model::{Models, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -18,6 +19,8 @@ const NORMAL: i64 = 6 * 3600;
 const RETRY: i64 = 900;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_SCADA_AGE: i64 = 1800;
+const SCADA_CHECK_SECS: u64 = 1;
+const LOOP_TIMEOUT_MS: u64 = 1000;
 const DOWNLOAD_URL: &str = "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&hourly=wind_speed_100m,wind_direction_100m&wind_speed_unit=ms&timezone=Asia%2FShanghai&forecast_days=8&models=gfs_global";
 
 fn now() -> NaiveDateTime {
@@ -95,6 +98,7 @@ fn download(models: &Models) -> Result<Value> {
             "1",
             "--retry-delay",
             "1",
+            "--compressed",
             "--max-filesize",
             "262144",
             &url,
@@ -174,6 +178,61 @@ fn due_at(feed: &Value, at: NaiveDateTime) -> bool {
 
 fn expired_at(feed: &Value, at: NaiveDateTime) -> bool {
     !feed.is_null() && due_at(feed, at)
+}
+
+#[derive(Serialize)]
+struct StateBody<'a> {
+    week: &'a Value,
+    enabled: bool,
+    busy: bool,
+    error: &'a str,
+    expired: bool,
+    now: String,
+    ultra: Option<&'a Value>,
+    reason: Option<&'a str>,
+    revision: u64,
+}
+
+fn state_json(
+    feed: &Value,
+    enabled: bool,
+    busy: bool,
+    error: &str,
+    at: NaiveDateTime,
+    obs: &Result<Value>,
+    revision: u64,
+) -> String {
+    let body = StateBody {
+        week: feed,
+        enabled,
+        busy,
+        error,
+        expired: expired_at(feed, at),
+        now: at.to_string(),
+        ultra: obs.as_ref().ok(),
+        reason: obs.as_ref().err().map(String::as_str),
+        revision,
+    };
+    serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScadaStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn scada_stamp(dir: &Path) -> Option<ScadaStamp> {
+    let meta = fs::metadata(dir.join("scada.csv")).ok()?;
+    Some(ScadaStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+enum Reply {
+    Json(Value),
+    Raw(String),
 }
 
 fn scada(models: &Models, dir: &Path, at: NaiveDateTime) -> Result<Value> {
@@ -323,6 +382,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut next = Instant::now();
     let mut next_obs = Instant::now();
     let mut obs: Result<Value> = Err("等待实测".to_string());
+    let mut scada_seen: Option<Option<ScadaStamp>> = None;
+    let mut revision = 1u64;
+    let mut cached_state: Option<(u64, String, String)> = None;
     let models = Arc::new(models);
     let pending: Arc<Mutex<Option<Result<Value>>>> = Arc::new(Mutex::new(None));
     let mut busy = false;
@@ -330,11 +392,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     loop {
         if let Some(result) = pending.lock().unwrap().take() {
             busy = false;
+            revision += 1;
             match result {
                 Ok(v) => {
                     feed = v;
                     error = save(&cache, &feed).err().unwrap_or_default();
                     next = Instant::now() + StdDuration::from_secs(30);
+                    revision += 1;
                 }
                 Err(e) => {
                     error = e;
@@ -346,6 +410,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             busy = true;
             force = false;
             error.clear();
+            revision += 1;
             let slot = pending.clone();
             let m = models.clone();
             thread::spawn(move || {
@@ -354,10 +419,21 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             });
         }
         if Instant::now() >= next_obs {
-            obs = scada(&models, &dir, now());
-            next_obs = Instant::now() + StdDuration::from_secs(10);
+            let at = now();
+            let stamp = scada_stamp(&dir);
+            if scada_seen != Some(stamp) {
+                scada_seen = Some(stamp);
+                obs = scada(&models, &dir, at);
+                revision += 1;
+            } else if obs.as_ref().is_ok_and(|value| {
+                age_at(value["issue"].as_str().unwrap_or(""), at) > MAX_SCADA_AGE
+            }) {
+                obs = Err("实测已超过 30 分钟，暂停实时滚动".into());
+                revision += 1;
+            }
+            next_obs = Instant::now() + StdDuration::from_secs(SCADA_CHECK_SECS);
         }
-        let Some(mut req) = server.recv_timeout(StdDuration::from_millis(300))? else {
+        let Some(mut req) = server.recv_timeout(StdDuration::from_millis(LOOP_TIMEOUT_MS))? else {
             continue;
         };
         let method = req.method().clone();
@@ -380,31 +456,36 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let html = allowed && method == Method::Get && url == "/";
-        let response: Result<Value> = if !allowed {
+        let response: Result<Reply> = if !allowed {
             Err("来源不匹配".into())
         } else {
             match (&method, url.as_str()) {
-                (&Method::Get, "/") => Ok(Value::Null),
+                (&Method::Get, "/") => Ok(Reply::Json(Value::Null)),
                 (&Method::Get, "/state") => {
                     let at = now();
-                    Ok(json!({
-                        "week": feed,
-                        "enabled": enabled,
-                        "busy": busy,
-                        "error": error,
-                        "expired": expired_at(&feed, at),
-                        "now": at.to_string(),
-                        "ultra": obs.as_ref().ok(),
-                        "reason": obs.as_ref().err()
-                    }))
+                    let stamp = at.to_string();
+                    let body = match &cached_state {
+                        Some((rev, when, body)) if *rev == revision && *when == stamp => {
+                            body.clone()
+                        }
+                        _ => {
+                            let body = state_json(&feed, enabled, busy, &error, at, &obs, revision);
+                            cached_state = Some((revision, stamp, body.clone()));
+                            body
+                        }
+                    };
+                    Ok(Reply::Raw(body))
                 }
                 (&Method::Post, "/sync") => {
                     if !busy {
                         force = true;
                         next = Instant::now();
-                        error.clear();
+                        if !error.is_empty() {
+                            error.clear();
+                            revision += 1;
+                        }
                     }
-                    Ok(json!(true))
+                    Ok(Reply::Json(json!(true)))
                 }
                 (&Method::Post, "/toggle") => {
                     let path = dir.join("paused");
@@ -419,16 +500,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     };
                     result.map(|_| {
                         enabled = !enabled;
+                        revision += 1;
                         if enabled {
                             next = Instant::now();
                             error.clear();
                         }
-                        json!(enabled)
+                        Reply::Json(json!(enabled))
                     })
                 }
                 (&Method::Post, "/quit") => {
                     quit = true;
-                    Ok(json!(true))
+                    Ok(Reply::Json(json!(true)))
                 }
                 (&Method::Post, "/ultra") => {
                     let mut input = String::new();
@@ -440,7 +522,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                             .is_ok()
                         && input.len() <= MAX_BODY
                     {
-                        models.rolling(&input, now())
+                        models.rolling(&input, now()).map(Reply::Json)
                     } else {
                         Err("输入为空或过大".into())
                     }
@@ -449,8 +531,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         };
         let (status, body) = match response {
-            Ok(_) if html => (200, include_str!("../index.html").to_string()),
-            Ok(v) => (200, v.to_string()),
+            Ok(Reply::Json(_)) if html => (200, include_str!("../index.html").to_string()),
+            Ok(Reply::Json(v)) => (200, v.to_string()),
+            Ok(Reply::Raw(body)) => (200, body),
             Err(e) => (400, json!({"error": e}).to_string()),
         };
         let mime = if html && status == 200 {
@@ -575,6 +658,63 @@ mod tests {
             host,
             origin
         ));
+    }
+
+    #[test]
+    fn state_body_serialization_keeps_contract_and_revision() {
+        let at = parse_stamp("2026-12-19 22:00:00").unwrap();
+        let feed = feed_at("2026-12-19 20:00:00");
+        let obs = Ok(json!({"issue": "2026-12-19 21:50:00", "tree": [1.0]}));
+        let body: Value =
+            serde_json::from_str(&state_json(&feed, true, false, "", at, &obs, 7)).unwrap();
+        assert_eq!(body["revision"], 7);
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["busy"], false);
+        assert_eq!(body["expired"], false);
+        assert_eq!(body["now"], "2026-12-19 22:00:00");
+        assert_eq!(body["ultra"]["tree"][0], 1.0);
+        assert!(body["reason"].is_null());
+        let failed: Value = serde_json::from_str(&state_json(
+            &Value::Null,
+            false,
+            true,
+            "气象下载失败",
+            at,
+            &Err("等待实测".to_string()),
+            8,
+        ))
+        .unwrap();
+        assert_eq!(failed["revision"], 8);
+        assert!(failed["week"].is_null());
+        assert!(failed["ultra"].is_null());
+        assert_eq!(failed["reason"], "等待实测");
+        assert_eq!(failed["error"], "气象下载失败");
+    }
+
+    #[test]
+    fn scada_stamp_tracks_file_presence_and_size() {
+        let dir = env::temp_dir().join(format!(
+            "wind-atlas-stamp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(scada_stamp(&dir).is_none());
+        fs::write(dir.join("scada.csv"), "time,power_mw\n").unwrap();
+        let first = scada_stamp(&dir).unwrap();
+        assert_eq!(first.len, 14);
+        fs::write(
+            dir.join("scada.csv"),
+            "time,power_mw\n2026-12-19 22:00,18.0\n",
+        )
+        .unwrap();
+        let second = scada_stamp(&dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second.len, first.len + 22);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
