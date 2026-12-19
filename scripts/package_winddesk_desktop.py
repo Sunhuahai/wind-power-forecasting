@@ -212,7 +212,9 @@ def main() -> int:
             write_package(output, f"WindAtlas-{variant}", files,
                           {f"{app}/MacOS/wind-atlas": 0o755})
 
-    write_package(output, "WindAtlas-source", source_files(root))
+    source = source_files(root)
+    source["SOURCE_COMMIT"] = (commit + "\n").encode()
+    write_package(output, "WindAtlas-source", source)
     return 0
 
 
