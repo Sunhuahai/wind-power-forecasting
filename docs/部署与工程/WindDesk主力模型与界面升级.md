@@ -192,3 +192,12 @@ uv run python scripts/package_winddesk_champion.py
   - 推理曲线：V7 固定 24 档默认 60→70 复用结果且曲线变化（导出时验证最大差 0.0007 kW）；V7 模拟实时 24 步（0.0004 kW，无拆分下拉）；V38 1,440 点（0.0061 kW）；V33 7 档默认 D+4→D+1 复用结果（0.0317 kW）且 `champion_infer` 请求计数不增加。
   - 任务隔离：V7 提交后立即切日前，延迟返回的超短期结果不显示在日前面板；切回超短期恢复已运行曲线与下拉。
 - **交付与边界**：WebStyle 新包命名 `WindDesk-Tauri-WebStyle-win-x64-Cockpit.zip`（含外置 `候选模型/` 4 文件）；旧 `WindDesk-Tauri-WebStyle-win-x64-Models.zip` 与全部旧包保留不覆盖；`WindDesk-Tauri-OriginalStyle-win-x64-Models.zip` 保留。仍为 Linux 交叉构建与 Chromium 等效验证，未在 Windows 真机/WebView2 启动验收、未签名；仅 validation、`test_unlocked=false`、固定验证切片、无生产实时 SCADA、无 ONNX。
+
+
+## 16. EnergyFix：可携带推理电量显式步长、中期日单位与重打两版（2026-12-20 追加）
+
+- **P1 根因与修复**：旧 `champion-inline.js` 把非 `hourly_mean` 可携带功率统一按 0.25 h 积分，而 V7 实际每点 10 分钟，导致默认 60 分钟 144 点电量由 305.5 误报为 458.3 MWh、模拟实时 24 点由 56.3 误报为 84.4 MWh（高估 50%）。`winddesk_extension._curve_step_metadata` 与 `champion_runtime._curve_step_metadata` 为每条曲线显式输出 `step_minutes`/`step_hours`：V7 固定与模拟单次起报每点 10 分钟（1/6 h，与提前量无关）；日前/中期 `hourly_mean` 每点 1 h。两版共享 `champion-inline.js` 及恢复的 `atlas-cockpit-app.js` 统一通过 `step_hours`（缺省由 `step_minutes/60`）积分，缺失/未知/非正步长返回 null 并显示 “— MWh”，不回退 0.25 h；原生 WindDesk `ui.js` 的 15 分钟预测保持 `×0.25 h`。
+- **中期/日前单位修正**：后端超短期曲线继续输出 `lead_minutes` + `lead_unit=minute`；日前/中期曲线改输出 `lead_days` + `lead_unit=day`，不再把中期提前日误写为 `lead_minutes`；两版界面下拉/单曲线标签统一按分钟或 `D+0`～`D+7` 显示。
+- **实际包曲线验证**：`scripts/verify_winddesk_webstyle.py` 捕获真实 `champion_job` 结果并按后端步长计算期望电量，与两版及三栏界面显示值比对：V7 固定默认 60 分钟 144 点 **305.5 MWh**（切 70 分钟 305.6），模拟实时 24 步 **56.3 MWh**，V38 1,440 样本/24 小时点 **68.3 MWh**，V33 D+4 24 小时点 **67.5 MWh**（切 D+1 后 81.3 MWh）；同时断言 V7 `step_minutes=10, step_hours=1/6`、V38/V33 `step_minutes=60, step_hours=1`、V33 `lead_days=4, lead_unit=day` 且无 `lead_minutes`。
+- **恒功率与缺步长回归**：新增 `constant_power_energy` 套件，在 WebStyle、OriginalStyle 与 `atlas-cockpit.html` 三视图分别用 10 MW×4 点注入：显式 10 分钟步长显示 **6.7 MWh**、显式 1 小时步长显示 **40.0 MWh**、缺失/未知步长显示 **— MWh**（不显示 0 或按 0.25 h 误算）；两版与三栏均无报错/脱敏通过。
+- **重打两版**：`WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix.zip`、`WindDesk-Tauri-WebStyle-win-x64-EnergyFix.zip`（均含外置 `候选模型/` 4 文件与相同 sidecar 电量修复；旧 `-Models.zip`、`-Cockpit.zip` 等全部保留不覆盖）；实际大小/SHA-256/`SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json` 与最终汇报为准。仍为 Linux 交叉构建与 Chromium 等效验证，未在 Windows 真机/WebView2 启动验收；仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX。

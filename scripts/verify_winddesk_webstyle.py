@@ -298,10 +298,237 @@ def close_modal(page):
         page.wait_for_timeout(150)
 
 
+
+def expected_energy_mwh(series):
+    if not isinstance(series, dict):
+        return None
+    step = series.get("step_hours")
+    if step is None and series.get("step_minutes") is not None:
+        step = float(series["step_minutes"]) / 60.0
+    if step is None:
+        return None
+    values = [float(v) for v in (series.get("values_mw") or []) if v is not None]
+    if not values:
+        return None
+    return sum(values) * float(step)
+
+
+def parse_energy_text(text, label="电量"):
+    match = re.search(re.escape(label) + r".*?(\d+(?:\.\d+)?|—)\s*MWh", text, re.S)
+    if not match:
+        return None
+    return None if match.group(1) == "—" else float(match.group(1))
+
+
+def install_champion_job_capture(page):
+    page.add_init_script(
+        """(() => {
+          if (window.__championJobResults) return;
+          window.__championJobResults = [];
+          const original = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await original(...args);
+            try {
+              const input = args[0], init = args[1];
+              if (String(input).includes('/api/atlas') && init && typeof init.body === 'string'
+                  && init.body.includes('champion_job')) {
+                const data = await response.clone().json();
+                if (data && data.state === 'done') window.__championJobResults.push(data);
+              }
+            } catch (e) {}
+            return response;
+          };
+        })()"""
+    )
+
+
+def latest_done_job(page):
+    return page.evaluate("() => (window.__championJobResults || []).slice(-1)[0] || null")
+
+
+def install_constant_power_hook(page):
+    page.add_init_script(
+        """(() => {
+          if (window.__constantPowerHook) return;
+          window.__constantPowerHook = true;
+          const original = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await original(...args);
+            try {
+              const input = args[0], init = args[1];
+              if (!String(input).includes('/api/atlas') || !init || typeof init.body !== 'string'
+                  || !init.body.includes('champion_job') || !window.__constantPowerCurve) {
+                return response;
+              }
+              const data = await response.json();
+              const headers = new Headers(response.headers);
+              headers.delete('content-length');
+              if (data && data.state === 'done') {
+                const fake = window.__constantPowerCurve;
+                data.result = {...(data.result || {}), ...fake.result};
+                data.comparison = {...(data.comparison || {}), ...(fake.comparison || {})};
+              }
+              return new Response(JSON.stringify(data), {
+                status: response.status, statusText: response.statusText, headers,
+              });
+            } catch (e) {
+              return response;
+            }
+          };
+        })()"""
+    )
+
+
+def set_constant_power_curve(page, spec):
+    page.evaluate(
+        """(spec) => {
+          const series = {
+            labels: spec.labels, values_mw: spec.values_mw, unit: 'MW',
+            aggregation: spec.aggregation || 'future_24_steps',
+          };
+          if (spec.step_hours !== undefined) series.step_hours = spec.step_hours;
+          if (spec.step_minutes !== undefined) series.step_minutes = spec.step_minutes;
+          window.__constantPowerCurve = {
+            result: {
+              mode: 'portable_db_free', issue_at: null, future_steps: null, live_steps: null,
+              series,
+              series_by_lead: spec.by_lead ? { '60': series } : {},
+              leads: spec.by_lead ? [60] : [],
+              default_lead: spec.by_lead ? 60 : null,
+            },
+            comparison: { max_abs_diff_kw: 0.0007, samples: spec.values_mw.length,
+                          comparison_reference_label: '导出时验证最大差' },
+          };
+        }""", spec,
+    )
+
+
+def constant_power_suite(browser, base_url, workspace, report):
+    """Constant-power energy math across both versions and restored cockpit view."""
+    result = {}
+    cases = (
+        ("10min_constant", {
+            "labels": ["00:00", "00:10", "00:20", "00:30"],
+            "values_mw": [10, 10, 10, 10], "step_minutes": 10,
+            "aggregation": "future_24_steps",
+        }, "6.7"),
+        ("1h_constant", {
+            "labels": ["00:00", "01:00", "02:00", "03:00"],
+            "values_mw": [10, 10, 10, 10], "step_hours": 1,
+            "aggregation": "hourly_mean", "by_lead": True,
+        }, "40.0"),
+        ("missing_step", {
+            "labels": ["00:00", "00:10", "00:20", "00:30"],
+            "values_mw": [10, 10, 10, 10], "aggregation": "unknown_step",
+        }, None),
+    )
+    for path, label in (("/atlas.html", "webstyle"), ("/", "originalstyle")):
+        context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+        page = context.new_page()
+        recorder = Recorder(page)
+        install_constant_power_hook(page)
+        page.goto(base_url + path, wait_until="domcontentloaded")
+        if path == "/atlas.html":
+            wait_boot(page)
+            page.click('#nav a[href="#forecast"]')
+            wait_page(page, "forecast")
+        else:
+            page.wait_for_function(
+                "() => document.querySelectorAll('#nav a').length>=12 && "
+                "document.querySelectorAll('#championInline .ci-card').length>=3 && "
+                "document.querySelector('#ciRun') && !document.querySelector('#ciRun').disabled",
+                timeout=30000,
+            )
+            page.wait_for_timeout(300)
+        entries = {}
+        for name, spec, expected in cases:
+            set_constant_power_curve(page, spec)
+            page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }",
+                                   timeout=10000)
+            page.click("#ciRun")
+            if expected is None:
+                page.wait_for_function(
+                    "() => { const h=document.querySelector('#championInline .ci-curve-head'); "
+                    "return h && h.textContent.includes('电量 — MWh') && h.textContent.includes('4 点') "
+                    "&& document.querySelector('#championInline .ci-curve svg'); }", timeout=30000,
+                )
+                head = page.locator("#championInline .ci-curve-head").inner_text()
+                value = parse_energy_text(head)
+                check(value is None and "电量 — MWh" in head, f"{label} {name}: missing step wrongly rendered: {head}")
+                entries[name] = {"energy_mwh": None, "display": "— MWh"}
+            else:
+                page.wait_for_function(
+                    "(exp) => { const h=document.querySelector('#championInline .ci-curve-head'); "
+                    "return h && h.textContent.includes('电量 ' + exp + ' MWh') && "
+                    "h.textContent.includes('4 点') && document.querySelector('#championInline .ci-curve svg'); }",
+                    arg=expected, timeout=30000,
+                )
+                head = page.locator("#championInline .ci-curve-head").inner_text()
+                value = parse_energy_text(head)
+                check(value is not None and abs(value - float(expected)) < 0.051,
+                      f"{label} {name}: constant power energy expected {expected}, got {head}")
+                entries[name] = {"energy_mwh": value, "expected": float(expected)}
+        assert_masked(page, workspace)
+        recorder.assert_clean(f"{label} constant-power energy")
+        result[label] = entries
+        context.close()
+
+    # Cockpit view uses the same explicit step contract in its stats row.
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    install_constant_power_hook(page)
+    page.goto(base_url + "/atlas-cockpit.html", wait_until="domcontentloaded")
+    page.wait_for_function(
+        "() => document.querySelector('#chart path') && document.querySelectorAll('#matrix .heat i').length>=24",
+        timeout=30000,
+    )
+    page.click('#nav button[data-task="ultra_short"]')
+    page.wait_for_function("() => document.querySelector('#title').textContent.includes('超短期')", timeout=15000)
+    page.wait_for_timeout(200)
+    page.click('#modeSwitch button[data-mode="run"]')
+    page.wait_for_function("() => document.querySelector('#runInfer') && !document.querySelector('#runInfer').disabled",
+                           timeout=15000)
+    entries = {}
+    for name, spec, expected in cases:
+        set_constant_power_curve(page, spec)
+        page.click("#runInfer")
+        if expected is None:
+            page.wait_for_function(
+                "() => { const s=document.querySelector('#stats'); "
+                "return s && s.textContent.includes('预计电量') && s.textContent.includes('—MWh'); }",
+                timeout=30000,
+            )
+            page.wait_for_timeout(150)
+            text = page.locator("#stats").inner_text()
+            value = parse_energy_text(text, label="预计电量")
+            check(value is None and "预计电量" in text and "—MWh" in text.replace("\n", ""),
+                  f"cockpit {name}: missing step wrongly rendered: {text}")
+            entries[name] = {"energy_mwh": None, "display": "— MWh"}
+        else:
+            page.wait_for_function(
+                "(exp) => { const s=document.querySelector('#stats'); "
+                "return s && s.textContent.includes('预计电量') && "
+                "s.textContent.includes(exp) && s.textContent.includes('MWh'); }",
+                arg=expected, timeout=30000,
+            )
+            page.wait_for_timeout(150)
+            text = page.locator("#stats").inner_text()
+            value = parse_energy_text(text, label="预计电量")
+            check(value is not None and abs(value - float(expected)) < 0.051,
+                  f"cockpit {name}: constant power energy expected {expected}, got {text}")
+            entries[name] = {"energy_mwh": value, "expected": float(expected)}
+    assert_masked(page, workspace)
+    recorder.assert_clean("cockpit constant-power energy")
+    result["cockpit"] = entries
+    context.close()
+    report["constant_power_energy"] = result
+
 def functional_suite(browser, base_url, workspace, proc, work, report):
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
+    install_champion_job_capture(page)
     ops = report["operations"]
 
     page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
@@ -621,30 +848,64 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
         check(match is not None, f"{label}: missing reference diff in {tag}")
         value = float(match.group(1))
         check(value < 0.1, f"{label}: diff too large {value}")
-        champ[label] = {"max_abs_diff_kw": value, "job": page.locator("#championInline .ci-job").last.inner_text(), "tag": tag}
-        return tag
+        job = latest_done_job(page)
+        check(job and job.get("result"), f"{label}: champion_job result was not captured")
+        result = job["result"]
+        series = result.get("series") or {}
+        expected_energy = expected_energy_mwh(series)
+        check(expected_energy is not None, f"{label}: backend series missing explicit step metadata: {series}")
+        head = page.locator("#championInline .ci-curve-head").inner_text()
+        ui_energy = parse_energy_text(head)
+        check(ui_energy is not None and abs(ui_energy - expected_energy) < 0.051,
+              f"{label}: curve energy {ui_energy} != backend step energy {expected_energy:.2f} ({head})")
+        champ[label] = {
+            "max_abs_diff_kw": value, "job": page.locator("#championInline .ci-job").last.inner_text(),
+            "tag": tag, "energy_mwh": ui_energy, "expected_energy_mwh": round(expected_energy, 4),
+            "step_minutes": series.get("step_minutes"), "step_hours": series.get("step_hours"),
+            "lead_unit": series.get("lead_unit"), "lead_days": series.get("lead_days"),
+            "lead_minutes": series.get("lead_minutes"),
+        }
+        return tag, result
 
-    run_champ("34560 点", "V7_fixed")
+    _, v7_result = run_champ("34560 点", "V7_fixed")
+    v7_series = v7_result["series"]
+    check(v7_series.get("step_minutes") == 10 and abs(v7_series.get("step_hours") - 1 / 6) < 1e-9,
+          f"V7 fixed backend step must be 10 min / 1/6 h: {v7_series.get('step_minutes')}/{v7_series.get('step_hours')}")
+    check(v7_series.get("lead_unit") == "minute" and v7_series.get("lead_minutes") == 60, "V7 lead unit wrong")
+    check(abs(champ["V7_fixed"]["energy_mwh"] - 305.5) <= 0.1,
+          f"V7 fixed default energy expected 305.5 MWh, got {champ['V7_fixed']['energy_mwh']}")
     check(page.locator("#ciLead option").count() == 24, "V7 fixed should expose all 24 output leads")
     check(page.locator("#ciLead").input_value() == "60", "V7 fixed default lead should remain 60 min")
     points_before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
     calls_before = len(infer_requests)
     page.select_option("#ciLead", "70")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(180)
     points_after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
     check(points_before and points_after and points_before != points_after, "V7 fixed lead switch did not update curve")
     check(len(infer_requests) == calls_before, "V7 fixed lead switch reran inference instead of reusing job result")
     check(page.locator("#championInline .ci-actions .ci-tag.ok").inner_text() == champ["V7_fixed"]["tag"],
           "V7 fixed lead switch changed the reference diff tag")
-    check("144 点" in page.locator("#championInline .ci-curve-head").inner_text(), "V7 fixed curve point count missing")
+    v7_lead70_head = page.locator("#championInline .ci-curve-head").inner_text()
+    v7_lead70_expected = expected_energy_mwh(v7_result["series_by_lead"]["70"])
+    v7_lead70_energy = parse_energy_text(v7_lead70_head)
+    check(v7_lead70_energy is not None and abs(v7_lead70_energy - v7_lead70_expected) < 0.051,
+          f"V7 fixed 70min energy mismatch: {v7_lead70_energy} vs {v7_lead70_expected} ({v7_lead70_head})")
+    check("144 点" in v7_lead70_head, "V7 fixed curve point count missing")
     champ["V7_fixed"]["lead_selection"] = {
         "options": 24, "default": "60", "switched": "70", "curve_changed": True, "reused_result": True,
+        "energy_mwh_70": v7_lead70_energy,
     }
 
     page.click("#ciLiveMode")
     page.wait_for_timeout(200)
     check("模拟实时起报 10-21 12:00" in page.locator("#championInline").inner_text(), "live issue chip missing")
-    run_champ("240 点", "V7_simulated_live")
+    _, v7_live_result = run_champ("240 点", "V7_simulated_live")
+    v7_live_series = v7_live_result["series"]
+    check(v7_live_series.get("step_minutes") == 10
+          and abs(v7_live_series.get("step_hours") - 1 / 6) < 1e-9,
+          f"V7 live backend step must be 10 min / 1/6 h: {v7_live_series}")
+    check(abs(champ["V7_simulated_live"]["energy_mwh"] - 56.3) <= 0.1,
+          f"V7 live energy expected 56.3 MWh, got {champ['V7_simulated_live']['energy_mwh']}")
     check(page.locator("#ciLead").count() == 0, "simulated live issue should not split its single-issue curve by lead")
     live_curve = page.locator("#championInline .ci-curve").inner_text()
     check("保留 24 步" in live_curve and "24 点" in live_curve, f"live curve lost 24 steps: {live_curve}")
@@ -652,25 +913,48 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
 
     page.locator('#ciTasks button[data-task="day_ahead"]').click()
     page.wait_for_timeout(250)
-    run_champ("1440 点", "V38_day_ahead")
+    _, v38_result = run_champ("1440 点", "V38_day_ahead")
+    v38_series = v38_result["series"]
+    check(v38_series.get("step_minutes") == 60 and v38_series.get("step_hours") == 1.0,
+          f"V38 backend step must be hourly 1 h: {v38_series.get('step_minutes')}/{v38_series.get('step_hours')}")
+    check(v38_series.get("lead_unit") == "day" and v38_series.get("lead_days") == 0
+          and "lead_minutes" not in v38_series, f"V38 lead metadata mislabeled: {v38_series}")
+    check(abs(champ["V38_day_ahead"]["energy_mwh"] - 68.3) <= 0.1,
+          f"V38 energy expected 68.3 MWh, got {champ['V38_day_ahead']['energy_mwh']}")
+    check("提前日 D+0" in page.locator("#championInline .ci-curve-head").inner_text(),
+          "day-ahead lead unit label should be day D+0, not minutes")
     check(page.locator("#ciLead").count() == 0, "day-ahead has only lead 0 and should not show a lead dropdown")
+
     page.locator('#ciTasks button[data-task="medium_term"]').click()
     page.wait_for_timeout(250)
-    run_champ("10080 点", "V33_medium_term")
+    _, v33_result = run_champ("10080 点", "V33_medium_term")
+    v33_series = v33_result["series"]
+    check(v33_series.get("step_minutes") == 60 and v33_series.get("step_hours") == 1.0,
+          f"V33 backend step must be hourly 1 h: {v33_series.get('step_minutes')}/{v33_series.get('step_hours')}")
+    check(v33_series.get("lead_unit") == "day" and v33_series.get("lead_days") == 4
+          and "lead_minutes" not in v33_series, f"V33 lead metadata mislabeled: {v33_series}")
+    check(abs(champ["V33_medium_term"]["energy_mwh"] - 67.5) <= 0.1,
+          f"V33 D+4 energy expected 67.5 MWh, got {champ['V33_medium_term']['energy_mwh']}")
     check(page.locator("#ciLead option").count() == 7, "V33 should expose D+1 through D+7 leads")
     check(page.locator("#ciLead").input_value() == "4", "V33 default lead should remain D+4")
     medium_before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
     calls_before = len(infer_requests)
     page.select_option("#ciLead", "1")
-    page.wait_for_timeout(150)
+    page.wait_for_timeout(180)
     medium_after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
     check(medium_before and medium_after and medium_before != medium_after, "V33 lead switch did not update D1 curve")
     check(len(infer_requests) == calls_before, "V33 lead switch reran inference instead of reusing job result")
     check(page.locator("#championInline .ci-actions .ci-tag.ok").inner_text() == champ["V33_medium_term"]["tag"],
           "V33 lead switch changed the reference diff tag")
-    check("24 点" in page.locator("#championInline .ci-curve-head").inner_text(), "V33 hourly curve point count missing")
+    v33_d1_head = page.locator("#championInline .ci-curve-head").inner_text()
+    v33_d1_expected = expected_energy_mwh(v33_result["series_by_lead"]["1"])
+    v33_d1_energy = parse_energy_text(v33_d1_head)
+    check(v33_d1_energy is not None and abs(v33_d1_energy - v33_d1_expected) < 0.051,
+          f"V33 D+1 energy mismatch: {v33_d1_energy} vs {v33_d1_expected} ({v33_d1_head})")
+    check("24 点" in v33_d1_head, "V33 hourly curve point count missing")
     champ["V33_medium_term"]["lead_selection"] = {
         "options": 7, "default": "4", "switched": "1", "curve_changed": True, "reused_result": True,
+        "energy_mwh_d1": v33_d1_energy,
     }
     check(page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"),
           "champion curve caused horizontal overflow")
@@ -1220,6 +1504,7 @@ def cockpit_suite(browser, base_url, workspace, report):
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
+    install_champion_job_capture(page)
 
     def wait_cockpit_ready():
         page.wait_for_function(
@@ -1229,6 +1514,19 @@ def cockpit_suite(browser, base_url, workspace, report):
             timeout=30000,
         )
         page.wait_for_timeout(400)
+
+    def energy_check(label, series=None):
+        job = latest_done_job(page)
+        check(job and job.get("result"), f"cockpit {label}: champion_job result was not captured")
+        if series is None:
+            series = job["result"].get("series") or {}
+        expected = expected_energy_mwh(series)
+        check(expected is not None, f"cockpit {label}: missing explicit backend step metadata: {series}")
+        stats_text = page.locator("#stats").inner_text()
+        actual = parse_energy_text(stats_text, label="预计电量")
+        check(actual is not None and abs(actual - expected) < 0.051,
+              f"cockpit {label}: energy {actual} != backend step energy {expected:.2f} ({stats_text})")
+        return actual, expected, series
 
     page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
     wait_boot(page)
@@ -1323,6 +1621,10 @@ def cockpit_suite(browser, base_url, workspace, report):
     check(page.locator("#inferLead").input_value() == "60", "cockpit V7 fixed default lead should be 60")
     check("导出时验证最大差 0.0007 kW" in page.locator("#sub").inner_text(),
           f"cockpit V7 reference diff label missing: {page.locator('#sub').inner_text()}")
+    v7_energy, _, v7_series = energy_check("V7_fixed")
+    check(v7_series.get("step_minutes") == 10 and abs(v7_series.get("step_hours") - 1 / 6) < 1e-9,
+          f"cockpit V7 backend step must be 10 min / 1/6 h: {v7_series}")
+    check(abs(v7_energy - 305.5) <= 0.1, f"cockpit V7 fixed energy expected 305.5, got {v7_energy}")
     before_fixed = page.locator("#chart").inner_html()
     calls_before = len(infer_requests)
     page.select_option("#inferLead", "70")
@@ -1331,7 +1633,13 @@ def cockpit_suite(browser, base_url, workspace, report):
         "document.querySelector('#chart').innerHTML !== prev", arg=before_fixed, timeout=10000,
     )
     check(len(infer_requests) == calls_before, "cockpit V7 lead switch reran inference instead of reusing result")
-    result["V7_fixed"] = {"leads": 24, "default": "60", "switched": "70", "curve_changed": True, "reused_result": True}
+    v7_job70 = latest_done_job(page)
+    v7_70_energy, _, _ = energy_check("V7_fixed_70", v7_job70["result"]["series_by_lead"]["70"])
+    result["V7_fixed"] = {
+        "leads": 24, "default": "60", "switched": "70", "curve_changed": True, "reused_result": True,
+        "energy_mwh": v7_energy, "energy_mwh_70": v7_70_energy,
+        "step_minutes": v7_series.get("step_minutes"), "step_hours": v7_series.get("step_hours"),
+    }
 
     # V7 simulated live issue: single 24-step future curve, no lead split.
     page.select_option("#choice", "2025-10-21")
@@ -1349,9 +1657,15 @@ def cockpit_suite(browser, base_url, workspace, report):
     check("导出时验证最大差 0.0004 kW" in page.locator("#sub").inner_text(),
           f"cockpit V7 live reference diff label missing: {page.locator('#sub').inner_text()}")
     check(page.locator("#matrix .heat i").count() >= 24, "cockpit V7 live hourly heatmap missing")
+    v7_live_energy, _, v7_live_series = energy_check("V7_simulated_live")
+    check(v7_live_series.get("step_minutes") == 10
+          and abs(v7_live_series.get("step_hours") - 1 / 6) < 1e-9,
+          f"cockpit V7 live backend step must be 10 min / 1/6 h: {v7_live_series}")
+    check(abs(v7_live_energy - 56.3) <= 0.1, f"cockpit V7 live energy expected 56.3, got {v7_live_energy}")
     result["V7_simulated_live"] = {
         "live_steps": 24, "no_lead_split": True,
         "sub": page.locator("#sub").inner_text(),
+        "energy_mwh": v7_live_energy, "step_minutes": v7_live_series.get("step_minutes"),
     }
 
     # V38 day-ahead inference curve.
@@ -1370,10 +1684,17 @@ def cockpit_suite(browser, base_url, workspace, report):
     )
     page.wait_for_timeout(250)
     check(not page.locator("#inferLead").count(), "cockpit V38 day-ahead should not show a multi-lead selector")
+    v38_energy, _, v38_series = energy_check("V38_day_ahead")
+    check(v38_series.get("step_minutes") == 60 and v38_series.get("step_hours") == 1.0,
+          f"cockpit V38 backend step must be hourly 1 h: {v38_series}")
+    check(v38_series.get("lead_unit") == "day" and v38_series.get("lead_days") == 0
+          and "lead_minutes" not in v38_series, f"cockpit V38 lead metadata mislabeled: {v38_series}")
+    check(abs(v38_energy - 68.3) <= 0.1, f"cockpit V38 energy expected 68.3, got {v38_energy}")
     result["V38_day_ahead"] = {
         "sub": page.locator("#sub").inner_text(),
         "stats": page.locator("#stats").inner_text().replace("\n", " | "),
         "chart_paths": page.locator("#chart path").count(),
+        "energy_mwh": v38_energy, "step_minutes": v38_series.get("step_minutes"),
     }
 
     # V33 medium-term inference curve with 7 leads, default D+4, switch to D+1 without rerun.
@@ -1393,6 +1714,12 @@ def cockpit_suite(browser, base_url, workspace, report):
     page.wait_for_timeout(250)
     check(page.locator("#inferLead option").count() == 7, "cockpit V33 should expose 7 leads")
     check(page.locator("#inferLead").input_value() == "4", "cockpit V33 default lead should be D+4")
+    v33_energy, _, v33_series = energy_check("V33_medium_term")
+    check(v33_series.get("step_minutes") == 60 and v33_series.get("step_hours") == 1.0,
+          f"cockpit V33 backend step must be hourly 1 h: {v33_series}")
+    check(v33_series.get("lead_unit") == "day" and v33_series.get("lead_days") == 4
+          and "lead_minutes" not in v33_series, f"cockpit V33 lead metadata mislabeled: {v33_series}")
+    check(abs(v33_energy - 67.5) <= 0.1, f"cockpit V33 D+4 energy expected 67.5, got {v33_energy}")
     before_medium_run = page.locator("#chart").inner_html()
     calls_before = len(infer_requests)
     page.select_option("#inferLead", "1")
@@ -1401,9 +1728,13 @@ def cockpit_suite(browser, base_url, workspace, report):
         "document.querySelector('#chart').innerHTML !== prev", arg=before_medium_run, timeout=10000,
     )
     check(len(infer_requests) == calls_before, "cockpit V33 lead switch reran inference instead of reusing result")
+    v33_job = latest_done_job(page)
+    v33_d1_energy, _, _ = energy_check("V33_medium_term_D1", v33_job["result"]["series_by_lead"]["1"])
     result["V33_medium_term"] = {
         "leads": 7, "default": "D+4", "switched": "D+1", "curve_changed": True,
         "reused_result": True, "sub": page.locator("#sub").inner_text(),
+        "energy_mwh": v33_energy, "energy_mwh_d1": v33_d1_energy,
+        "step_minutes": v33_series.get("step_minutes"),
     }
     recorder.assert_clean("cockpit full flow")
 
@@ -1526,6 +1857,7 @@ def main() -> int:
                 original_style_suite(browser, base_url, workspace, report)
                 model_management_suite(browser, base_url, candidate_models, report)
                 cockpit_suite(browser, base_url, workspace, report)
+                constant_power_suite(browser, base_url, workspace, report)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()
@@ -1560,7 +1892,19 @@ def main() -> int:
                 "responsive": sorted(report["cockpit_view"]["responsive"]),
             },
             "database_isolation": report["database_isolation"],
-            "champion": {k: v["max_abs_diff_kw"] for k, v in report["operations"]["champion"].items()},
+            "constant_power_energy": {
+                "webstyle": report["constant_power_energy"]["webstyle"],
+                "originalstyle": report["constant_power_energy"]["originalstyle"],
+                "cockpit": report["constant_power_energy"]["cockpit"],
+            },
+            "champion": {k: {"max_abs_diff_kw": v["max_abs_diff_kw"], "energy_mwh": v["energy_mwh"]}
+                         for k, v in report["operations"]["champion"].items()},
+            "cockpit_energy": {
+                "V7_fixed": report["cockpit_view"]["V7_fixed"]["energy_mwh"],
+                "V7_simulated_live": report["cockpit_view"]["V7_simulated_live"]["energy_mwh"],
+                "V38_day_ahead": report["cockpit_view"]["V38_day_ahead"]["energy_mwh"],
+                "V33_medium_term": report["cockpit_view"]["V33_medium_term"]["energy_mwh"],
+            },
             "output": str(args.output),
         }, ensure_ascii=False, indent=2))
         return 0

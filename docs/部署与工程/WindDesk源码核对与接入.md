@@ -46,3 +46,9 @@ Windows 上用 64 位 CPython 3.14 安装生成目录的 requirements.txt，运�
 
 - WebStyle 保持 `/atlas.html` 的 12 个完整功能模块不变，同时新增独立可达的黑色航电三栏预测主视图 `/atlas-cockpit.html`（`deploy/winddesk/ui-atlas/atlas-cockpit.html`、`atlas-cockpit-app.js`），顶栏“航电三栏主视图”与三栏页“完整功能 12 模块 ↗”在同一黑色界面双向切换，不跳回蓝白界面。三栏页支持验证回放/提前量、热力图、V7/V38/V33 可携带推理曲线与全部已输出提前量复用、模拟单次起报 24 步和提交上下文隔离。
 - 回归已验证 V7 固定 24 档、V7 模拟实时 24 步、V38 与 V33 7 档曲线、验证回放 168 色块热力图、响应式与任务隔离；新 WebStyle Windows 包命名为 `WindDesk-Tauri-WebStyle-win-x64-Cockpit.zip`，旧包保留不覆盖。
+
+
+## 2026-12-20 EnergyFix 电量步长与中期日单位
+
+- `winddesk_extension._curve_step_metadata` 与 `champion_runtime._curve_step_metadata` 显式输出 `step_minutes`/`step_hours`：V7 超短期曲线每点 10 分钟（1/6 h），日前/中期小时均值每点 1 h；中期/日前曲线使用 `lead_days`/`lead_unit=day`，不再写入 `lead_minutes`。两版 `champion-inline.js` 与恢复三栏 `atlas-cockpit-app.js` 缺失/未知步长显示 —；原生 `ui.js` 15 分钟预测保持 0.25 h。
+- 回归捕获实际包曲线检查 V7 固定 305.5 MWh、V7 模拟实时 56.3 MWh、V38 68.3 MWh、V33 D+4 67.5 MWh，并用恒功率 6.7/40.0/— MWh 覆盖三视图；重打两版新包 `WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix.zip` 与 `WindDesk-Tauri-WebStyle-win-x64-EnergyFix.zip`，旧包保留不覆盖。

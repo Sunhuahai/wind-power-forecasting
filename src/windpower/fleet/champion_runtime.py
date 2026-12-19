@@ -533,6 +533,12 @@ def live_validation_config(task: str, target: date, out_dir: Path) -> Path:
     return path
 
 
+def _curve_step_metadata(task: str) -> dict:
+    """Explicit displayed-point step: 10 min raw for ultra-short, 1 h hourly means otherwise."""
+    minutes = 10 if task == "ultra_short" else 60
+    return {"step_minutes": minutes, "step_hours": minutes / 60.0}
+
+
 def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: int = 120) -> Path:
     """Run DB-free portable inference in the isolated torch-free worker and compare with frozen day."""
     status = input_status(task, target)
@@ -612,6 +618,7 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
         values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
         series_block = {"labels": labels, "values_mw": values, "unit": "MW",
                         "aggregation": "future_24_steps",
+                        **_curve_step_metadata(task),
                         "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
     elif leads_list:
         for lead_value in leads_list:
@@ -621,7 +628,9 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
                 labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
                 values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
                 series_by_lead[str(lead_value)] = {
-                    "lead_minutes": lead_value, "labels": labels, "values_mw": values,
+                    "lead_minutes": lead_value, "lead_unit": "minute",
+                    **_curve_step_metadata(task),
+                    "labels": labels, "values_mw": values,
                     "unit": "MW", "note": "十机合计，可携带权重在验证输入切片上的实际新推理",
                 }
             else:
@@ -631,7 +640,8 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
                 labels = [stamp.strftime("%H:%M") for stamp in hourly["hour"].to_list()]
                 values = [round(float(value), 4) for value in hourly["mw"].to_list()]
                 series_by_lead[str(lead_value)] = {
-                    "lead": lead_value, "lead_minutes": lead_value,
+                    "lead": lead_value, "lead_days": lead_value, "lead_unit": "day",
+                    **_curve_step_metadata(task),
                     "labels": labels, "values_mw": values, "unit": "MW",
                     "aggregation": "hourly_mean",
                     "note": "十机合计小时均值，可携带权重在固定验证输入切片上的实际新推理",

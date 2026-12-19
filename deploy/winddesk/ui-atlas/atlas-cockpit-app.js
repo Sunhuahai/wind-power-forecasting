@@ -84,7 +84,7 @@
     if (keys.length) {
       const key = contextKey()
       let chosen = state.leadChoices.get(key)
-      const fallback = result.default_lead ?? result.series?.lead_minutes ?? result.series?.lead ?? keys[0]
+      const fallback = result.default_lead ?? result.series?.lead_days ?? result.series?.lead_minutes ?? result.series?.lead ?? keys[0]
       if (chosen === undefined || !keys.includes(String(chosen))) chosen = String(fallback)
       if (!keys.includes(chosen)) chosen = keys[0]
       return {
@@ -97,8 +97,26 @@
   function formatLeadLabel(task, value) {
     const number = Number(value)
     if (task === 'ultra_short') return number + ' 分钟'
-    if (task === 'medium_term') return 'D+' + number
-    return 'D+0'
+    if (task === 'medium_term' || task === 'day_ahead') return 'D+' + number
+    return String(number)
+  }
+  function stepHoursFromSeries(series) {
+    const hours = series?.step_hours
+    if (hours !== null && hours !== undefined && hours !== '' && Number.isFinite(Number(hours)) && Number(hours) > 0) {
+      return Number(hours)
+    }
+    const minutes = series?.step_minutes
+    if (minutes !== null && minutes !== undefined && minutes !== '' && Number.isFinite(Number(minutes)) && Number(minutes) > 0) {
+      return Number(minutes) / 60
+    }
+    return null
+  }
+  function energyFromSeries(series, values) {
+    const stepHours = stepHoursFromSeries(series)
+    if (stepHours === null) return null
+    const finite = (values || []).filter(value => value !== null && value !== undefined && Number.isFinite(Number(value))).map(Number)
+    if (!finite.length) return null
+    return finite.reduce((sum, value) => sum + value, 0) * stepHours
   }
   function referenceDiffText(result) {
     const value = result?.comparison?.max_abs_diff_kw
@@ -548,7 +566,7 @@
     html += `<div class="at-kv"><span>${liveDay ? '模拟实时起报切片' : '固定验证切片'}</span><b class="${fixedReady || liveReady ? 'at-ok' : 'at-warn'}">${liveReady ? '就绪（历史SCADA+NWP，无未来实测 · 未来 24 步）' : fixedReady ? '就绪（固定历史验证）' : '未导出 / 不可用'}</b></div>`
     html += `<div class="at-kv"><span>当前实时采集 D+1</span><b>${esc(input.nwp_sync?.target_day ? (input.nwp_sync.target_day + ' · ' + (input.nwp_sync.ok ? '七源齐备' : '未齐备') + ' · 未接入实时特征切片') : '未发现七源账本')}</b></div>`
     if (resultView?.leadKeys?.length > 1) {
-      html += `<div class="at-kv"><span>${state.task === 'medium_term' ? '提前日' : '提前量'}</span><b><select id="inferLead" aria-label="可携带推理提前量">` +
+      html += `<div class="at-kv"><span>${state.task === 'ultra_short' ? '提前量' : '提前日'}</span><b><select id="inferLead" aria-label="可携带推理提前量">` +
         resultView.leadKeys.map(key => `<option value="${esc(key)}" ${key === resultView.chosenLead ? 'selected' : ''}>${esc(formatLeadLabel(state.task, key))}</option>`).join('') +
         `</select></b></div>`
     } else if (resultIsLive && resultView?.liveSteps) {
@@ -801,10 +819,13 @@
       stats.push(['平均功率', meanValue.toFixed(1), 'MW', 'AVG POWER', limit])
       stats.push([`${curveNames[targetKey] || targetKey || '模型'} · 日准确率`, score == null ? '—' : Number(score).toFixed(2), '%', 'GX PROXY', 100])
     } else if (currentResultView()?.result) {
-      const result = currentResultView().result
+      const view = currentResultView()
+      const result = view.result
       const diff = result.comparison?.max_abs_diff_kw
+      const energy = energyFromSeries(view.series, view.series?.values_mw || [])
       stats.push(['十机平均功率', meanValue.toFixed(2), 'MW', 'AVG POWER', limit])
       stats.push(['峰值功率', peak.toFixed(2), 'MW', 'PEAK POWER', limit])
+      stats.push(['预计电量', energy === null ? '—' : energy.toFixed(1), 'MWh', 'ENERGY', energy === null ? 0 : Math.max(1, energy)])
       stats.push(['导出时验证最大差', diff != null ? fmt(diff, 4) : '—', 'kW', 'REFERENCE DIFF', Math.max(1e-6, Number(diff) || 0)])
     } else if (state.output?.output) {
       const out = state.output.output
@@ -962,7 +983,7 @@
       ).join('')
       $('heading').innerHTML = (liveResult ? '模拟实时起报（未来 24 步）' : '可携带主力推理') + micro(liveResult ? 'SIMULATED LIVE ISSUE' : 'PORTABLE DB-FREE')
       const leadSuffix = portable.leadKeys?.length > 1
-        ? ` · 当前${state.task === 'medium_term' ? '提前日 ' : '提前量 '}${formatLeadLabel(state.task, portable.chosenLead)}`
+        ? ` · 当前${state.task === 'ultra_short' ? '提前量 ' : '提前日 '}${formatLeadLabel(state.task, portable.chosenLead)}`
         : portable.liveSteps ? ` · 保留 ${portable.liveSteps} 步` : ''
       $('sub').textContent = liveResult
         ? `起报 ${String(portable.issue_at || '').slice(0, 16)} · 历史逐机SCADA+NWP因果输入 · 无未来实测 · 未来 ${portable.future_steps || 24} 步 × 10 机 · ${referenceDiffText(portable)}${leadSuffix}`

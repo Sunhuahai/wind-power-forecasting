@@ -164,6 +164,17 @@ def _portable_module():
         return None
 
 
+def _curve_step_metadata(task: str) -> dict:
+    """Explicit displayed-point step for front-end energy integration.
+
+    Ultra-short portable curves are 10-minute steps regardless of the selected
+    lead; day-ahead and medium-term curves are hourly means (1 h).  Native
+    WindDesk 15-minute forecasts keep their own 0.25 h contract in ui.js.
+    """
+    minutes = 10 if task == "ultra_short" else 60
+    return {"step_minutes": minutes, "step_hours": minutes / 60.0}
+
+
 def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
                              *, live_issue: bool = False) -> dict:
     """Parse one portable inference CSV and build all output-lead series once.
@@ -203,6 +214,7 @@ def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
         stamps = sorted(combined)
         series = {
             "aggregation": "future_24_steps",
+            **_curve_step_metadata(task),
             "labels": [stamp[11:16] for stamp in stamps],
             "values_mw": [round(combined[stamp] / 1000.0, 4) for stamp in stamps],
             "unit": "MW",
@@ -220,6 +232,8 @@ def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
         if task == "ultra_short":
             block = {
                 "lead_minutes": lead,
+                "lead_unit": "minute",
+                **_curve_step_metadata(task),
                 "labels": [stamp[11:16] for stamp in stamps],
                 "values_mw": [round(per_time[stamp] / 1000.0, 4) for stamp in stamps],
                 "unit": "MW",
@@ -232,7 +246,9 @@ def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
             hours = sorted(hourly)
             block = {
                 "lead": lead,
-                "lead_minutes": lead,
+                "lead_days": lead,
+                "lead_unit": "day",
+                **_curve_step_metadata(task),
                 "aggregation": "hourly_mean",
                 "labels": [hour[11:13] + ":00" for hour in hours],
                 "values_mw": [round(sum(hourly[hour]) / len(hourly[hour]) / 1000.0, 4)

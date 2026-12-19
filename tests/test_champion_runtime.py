@@ -102,3 +102,12 @@ def test_input_status_gives_actionable_missing_snapshot_prompt(monkeypatch):
     assert status["ready"] is False
     assert "缺少气象快照 abc" in status["missing"]
     assert "需先回补气象快照" in status["actions"]
+
+
+def test_portable_curve_step_metadata_contract():
+    assert cr._curve_step_metadata("ultra_short") == {"step_minutes": 10, "step_hours": 10 / 60}
+    assert cr._curve_step_metadata("day_ahead") == {"step_minutes": 60, "step_hours": 1.0}
+    assert cr._curve_step_metadata("medium_term") == {"step_minutes": 60, "step_hours": 1.0}
+    assert ext._curve_step_metadata("ultra_short") == {"step_minutes": 10, "step_hours": 10 / 60}
+    assert ext._curve_step_metadata("day_ahead") == {"step_minutes": 60, "step_hours": 1.0}
+    assert ext._curve_step_metadata("medium_term") == {"step_minutes": 60, "step_hours": 1.0}

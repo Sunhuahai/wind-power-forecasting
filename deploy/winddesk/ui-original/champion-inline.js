@@ -180,8 +180,32 @@
   function formatLeadLabel(task, value) {
     const number = Number(value)
     if (task === 'ultra_short') return `${number} 分钟`
-    if (task === 'medium_term') return `D+${number}`
+    if (task === 'medium_term' || task === 'day_ahead') return `D+${number}`
     return String(number)
+  }
+
+  function leadUnitTitle(task) {
+    return task === 'ultra_short' ? '提前量' : '提前日'
+  }
+
+  function stepHoursFromSeries(series) {
+    const hours = series?.step_hours
+    if (hours !== null && hours !== undefined && hours !== '' && Number.isFinite(Number(hours)) && Number(hours) > 0) {
+      return Number(hours)
+    }
+    const minutes = series?.step_minutes
+    if (minutes !== null && minutes !== undefined && minutes !== '' && Number.isFinite(Number(minutes)) && Number(minutes) > 0) {
+      return Number(minutes) / 60
+    }
+    return null
+  }
+
+  function energyFromSeries(series, values) {
+    const stepHours = stepHoursFromSeries(series)
+    if (stepHours === null) return null
+    const finite = values.filter(value => value !== null && Number.isFinite(value))
+    if (!finite.length) return null
+    return finite.reduce((sum, value) => sum + value, 0) * stepHours
   }
 
   function renderCurve(ctx, result) {
@@ -197,18 +221,17 @@
       leadControl = `<span class="ci-leadnote">模拟单次起报 · 保留 ${esc(steps)} 步（不按提前量拆分）</span>`
     } else if (keys.length) {
       const remembered = state.leadChoices.get(ctx.key)
-      const fallback = result.default_lead ?? result.series?.lead_minutes ?? result.series?.lead ?? keys[0]
+      const fallback = result.default_lead ?? result.series?.lead_days ?? result.series?.lead_minutes ?? result.series?.lead ?? keys[0]
       const preferred = remembered !== undefined && keys.includes(String(remembered))
         ? String(remembered) : String(fallback)
       const chosen = keys.includes(preferred) ? preferred : keys[0]
       series = map[chosen] || series
       if (keys.length > 1) {
-        const label = ctx.task === 'medium_term' ? '提前日' : '提前量'
-        leadControl = `<label class="ci-lead">${label}<select id="ciLead" aria-label="可携带推理提前量">` +
+        leadControl = `<label class="ci-lead">${esc(leadUnitTitle(ctx.task))}<select id="ciLead" aria-label="可携带推理提前量">` +
           keys.map(key => `<option value="${esc(key)}" ${key === chosen ? 'selected' : ''}>${esc(formatLeadLabel(ctx.task, key))}</option>`).join('') +
           '</select></label>'
       } else {
-        leadControl = `<span class="ci-leadnote">提前量 ${esc(formatLeadLabel(ctx.task, keys[0]))}</span>`
+        leadControl = `<span class="ci-leadnote">${esc(leadUnitTitle(ctx.task))} ${esc(formatLeadLabel(ctx.task, keys[0]))}</span>`
       }
     }
     const labels = Array.isArray(series?.labels) ? series.labels : []
@@ -224,7 +247,7 @@
     const y = value => top + (H - top - bottom) * (1 - (value - low) / span)
     const points = values.map((value, index) => value === null ? null : `${x(index).toFixed(1)},${y(value).toFixed(1)}`)
       .filter(Boolean).join(' ')
-    const energy = finite.reduce((sum, value) => sum + value, 0) * (series?.aggregation === 'hourly_mean' ? 1 : 0.25)
+    const energy = energyFromSeries(series, finite)
     const peak = Math.max(...finite)
     return `<div class="ci-curve" aria-label="可携带推理曲线">
       <div class="ci-curve-head"><b>${liveResult ? '模拟实时起报曲线' : '可携带推理曲线'}</b>${leadControl}<span class="ci-leadnote">峰值 ${fmt(peak, 2)} MW · 电量 ${fmt(energy, 1)} MWh · ${labels.length} 点</span></div>

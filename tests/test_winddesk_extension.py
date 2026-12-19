@@ -77,11 +77,13 @@ def test_series_from_csv_lead_filter_and_live_aggregation(tmp_path):
     path = tmp_path / "fixed.csv"
     path.write_text(headers + "".join(rows), encoding="utf-8")
     fixed = ext._series_from_csv(path, task="ultra_short", lead_minutes=60)
-    assert fixed["lead_minutes"] == 60
+    assert fixed["lead_minutes"] == 60 and fixed["lead_unit"] == "minute"
+    assert fixed["step_minutes"] == 10 and fixed["step_hours"] == pytest.approx(1 / 6)
     assert fixed["labels"] == ["00:10", "00:20"]
     assert fixed["values_mw"] == [3.0, 8.0]
     live = ext._series_from_csv(path, task="ultra_short", lead_minutes=60, live_issue=True)
     assert live["aggregation"] == "future_24_steps"
+    assert live["step_minutes"] == 10 and live["step_hours"] == pytest.approx(1 / 6)
     assert live["labels"] == ["00:10", "00:20"]
     assert live["values_mw"] == [8.0, 8.0]
 
@@ -97,7 +99,10 @@ def test_series_from_csv_lead_filter_and_live_aggregation(tmp_path):
     medium = tmp_path / "medium.csv"
     medium.write_text(headers + "".join(medium_rows), encoding="utf-8")
     hourly = ext._series_from_csv(medium, task="medium_term", lead_minutes=4)
-    assert hourly["lead"] == 4 and hourly["aggregation"] == "hourly_mean"
+    assert hourly["lead"] == 4 and hourly["lead_days"] == 4 and hourly["lead_unit"] == "day"
+    assert hourly["aggregation"] == "hourly_mean"
+    assert hourly["step_minutes"] == 60 and hourly["step_hours"] == pytest.approx(1.0)
+    assert "lead_minutes" not in hourly
     assert hourly["labels"] == ["00:00", "01:00"]
     assert hourly["values_mw"] == [4.0, 2.0]
 
@@ -166,6 +171,8 @@ def test_series_bundle_keeps_all_leads_and_live_keeps_24_steps(tmp_path):
     assert bundle["series_by_lead"]["70"]["values_mw"] == [5.0, 6.0]
     assert bundle["series"] == bundle["series_by_lead"]["60"]
     assert ext._series_from_csv(ultra, task="ultra_short", lead_minutes=70)["values_mw"] == [5.0, 6.0]
+    assert all(series["step_minutes"] == 10 and series["step_hours"] == pytest.approx(1 / 6)
+               and series["lead_unit"] == "minute" for series in bundle["series_by_lead"].values())
     with pytest.raises(ValueError, match="提前量"):
         ext._series_from_csv(ultra, task="ultra_short", lead_minutes=80)
 
@@ -181,8 +188,13 @@ def test_series_bundle_keeps_all_leads_and_live_keeps_24_steps(tmp_path):
     assert medium_bundle["series_by_lead"]["1"]["values_mw"] == [1.0, 1.5]
     assert medium_bundle["series_by_lead"]["4"]["values_mw"] == [4.0, 4.5]
     assert medium_bundle["series_by_lead"]["7"]["values_mw"] == [7.0, 7.5]
-    assert ext._series_from_csv(medium, task="medium_term", lead_minutes=1)["lead_minutes"] == 1
-    assert ext._series_from_csv(medium, task="medium_term", lead_minutes=1)["values_mw"] == [1.0, 1.5]
+    assert all(block["lead_days"] == int(key) and block["lead_unit"] == "day"
+               and block["step_minutes"] == 60 and block["step_hours"] == pytest.approx(1.0)
+               and "lead_minutes" not in block
+               for key, block in medium_bundle["series_by_lead"].items())
+    medium_lead = ext._series_from_csv(medium, task="medium_term", lead_minutes=1)
+    assert medium_lead["lead_days"] == 1 and "lead_minutes" not in medium_lead
+    assert medium_lead["values_mw"] == [1.0, 1.5]
 
     live = tmp_path / "live.csv"
     start = datetime(2025, 10, 21, 12, 10)
@@ -197,6 +209,8 @@ def test_series_bundle_keeps_all_leads_and_live_keeps_24_steps(tmp_path):
     assert live_bundle["live_steps"] == 24
     assert len(live_bundle["series"]["labels"]) == 24
     assert live_bundle["series"]["aggregation"] == "future_24_steps"
+    assert live_bundle["series"]["step_minutes"] == 10
+    assert live_bundle["series"]["step_hours"] == pytest.approx(1 / 6)
     assert live_bundle["series"]["labels"][0] == "12:10" and live_bundle["series"]["labels"][-1] == "16:00"
     assert live_bundle["series"]["values_mw"][0] == 1.0 and live_bundle["series"]["values_mw"][-1] == 24.0
 
@@ -261,3 +275,7 @@ def test_packaged_champion_infer_exposes_leads_and_reference_label(tmp_path, mon
     assert result["default_lead"] == 60 and result["leads"] == [10, 60]
     assert set(result["series_by_lead"]) == {"10", "60"}
     assert result["series"]["values_mw"] == [3.0, 4.0]
+    assert result["series"]["step_minutes"] == 10 and result["series"]["step_hours"] == pytest.approx(1 / 6)
+    assert result["series_by_lead"]["10"]["step_hours"] == pytest.approx(1 / 6)
+    assert result["series_by_lead"]["60"]["lead_minutes"] == 60
+    assert result["series_by_lead"]["60"]["lead_unit"] == "minute"

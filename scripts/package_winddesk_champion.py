@@ -416,23 +416,24 @@ def build(args) -> dict:
             "WebView2Loader.dll": webview.read_bytes(),
         }
         variants = {
-            "WindDesk-Tauri-OriginalStyle-win-x64-Models": ("WindDesk-Tauri-OriginalStyle", {
+            "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix": ("WindDesk-Tauri-OriginalStyle", {
                 "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 增强版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包（Models）
-复用原版 WindDesk 1.5 浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测和原有暗色主题，仅在综合驾驶舱/功率预测原位补紧凑的算法选择、可信度、推荐与输入就绪说明。
+                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包（Models / EnergyFix）
+复用原版 WindDesk 1.5 浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测和原有暗色主题，仅在综合驾驶舱/功率预测原位补紧凑的算法选择、可信度、推荐与输入就绪说明；可携带推理电量按后端显式步长计算（V7 每点 10 分钟/1/6 h、日前/中期小时均值 1 h，未知步长显示 —），中期提前日不再误标为分钟；原生 WindDesk 15 分钟预测仍按 0.25 h。
 同包含内嵌 CPython 的原版 sidecar 与 WebView2Loader.dll；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”无需开发环境，自动启动同目录 WindDesk-Champion.exe 并在退出时结束。
 “启动 WindDesk 增强版.cmd”默认进入独立历史示例库（演示脱敏）；“启动 WindDesk 增强版（本机工作区）.cmd”使用本机工作区模式（不注入演示种子，按本机实际工作区显示）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """ + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64-Cockpit": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-EnergyFix": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（Cockpit / Models）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（Cockpit / Models / EnergyFix）
 与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
 顶栏“航电三栏主视图”进入 /atlas-cockpit.html：恢复原风迹航电三栏预测主视图（日前/超短期/中期七日、验证回放与提前量控制、三栏仪表、验证回放风速/误差热力图、V7/V38/V33 可携带推理曲线及不同提前量复用），与 12 个完整模块同属黑色航电视图并可互相切换，不跳回蓝白界面。
+两版及三栏主视图统一按后端显式步长计算电量：V7 固定/模拟单次起报每点 10 分钟（1/6 h，与提前量无关，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh）；日前/中期小时均值每点 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 — 而不按 0.25 h 误报；中期提前量按 D+1～D+7 日单位显示，不再标注为分钟。
 所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；Cockpit 包含全部已输出提前量选择与复用、模拟单次起报 24 步、导出时验证最大差标注，以及延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
 “启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。

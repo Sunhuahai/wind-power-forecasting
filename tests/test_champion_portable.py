@@ -77,6 +77,11 @@ def test_ported_v7_matches_frozen_validation_and_uses_no_database(tmp_path, monk
     assert report["database_required"] is False and report["training_required"] is False
     assert report["default_lead"] == 60 and len(report["series_by_lead"]) == 24
     assert report["comparison_reference_label"] == "导出时验证最大差"
+    assert report["series"]["step_minutes"] == 10
+    assert report["series"]["step_hours"] == pytest.approx(1 / 6)
+    assert report["series"]["lead_minutes"] == 60 and report["series"]["lead_unit"] == "minute"
+    assert all(block["step_minutes"] == 10 and block["step_hours"] == pytest.approx(1 / 6)
+               and block["lead_unit"] == "minute" for block in report["series_by_lead"].values())
 
 
 @pytest.mark.skipif(not (ARTIFACT / "weights.npz").is_file() or not INPUT.is_file(),

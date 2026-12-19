@@ -47,6 +47,10 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "v !== null && v !== undefined" in original_js
     assert "ciLead" in original_js and "series_by_lead" in original_js
     assert "renderCurve" in original_js and "live_steps" in original_js
+    assert "stepHoursFromSeries" in original_js and "energyFromSeries" in original_js
+    assert "step_minutes" in original_js and "step_hours" in original_js and "lead_days" in original_js
+    assert "hourly_mean' ? 1 : 0.25" not in original_js
+    assert "leadUnitTitle" in original_js
     assert "maskText" not in web_js and "applyShellMask" not in web_js
     assert "clockDate.nodeValue" in web_js
     assert "/api/atlas" in web_js
@@ -70,10 +74,13 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     for token in ("series_by_lead", "currentResultView", "state.contexts",
                   "job_id !== submission.jobId", "referenceDiffText",
                   "导出时验证最大差", "renderMatrix", "cellColor",
-                  "state.leadChoices", "formatLeadLabel", "renderCurve"):
-        if token == "renderCurve":
-            continue
+                  "state.leadChoices", "formatLeadLabel",
+                  "stepHoursFromSeries", "energyFromSeries", "step_hours",
+                  "step_minutes", "lead_days", "预计电量"):
         assert token in cockpit_js
+    assert "hourly_mean' ? 1 : 0.25" not in cockpit_js
+    # Native WindDesk 15-minute forecast energy keeps its explicit 0.25 h step.
+    assert "p.reduce((v,x)=>v+x,0)/4" in original_ui
     for page_id in ("workspace", "units", "data", "library", "settings", "analysis",
                     "auto", "gx", "stage15", "month14", "lab", "championInline",
                     "actionBar", "runBar", "progressBox", "liveFlag", "modal"):
@@ -99,11 +106,12 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "stop_child(&mut child)" in tauri_main and "MIN_STARTUP_TIMEOUT" in sidecar_rs
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "WindDesk-Tauri-OriginalStyle-win-x64-Models" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-Cockpit" in package
+    assert "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix" in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-EnergyFix" in package
     assert '"WindDesk-Tauri-OriginalStyle-win-x64-Perf":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-FullLeadFix":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-Models":' not in package
+    assert '"WindDesk-Tauri-WebStyle-win-x64-Cockpit":' not in package
     assert "atlas-cockpit.html" in package and "atlas-cockpit-app.js" in package
     assert "--candidate-models-dir" in package and "候选模型" in package
     assert "runs/winddesk15/original/候选模型" in package
@@ -133,7 +141,10 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
                   "cockpit_suite", "atlas-cockpit.html", "cockpit_view",
                   "task_isolation", "replay_day_ahead", "replay_ultra_leads",
                   "replay_medium_leads", "V7_fixed", "V38_day_ahead",
-                  "V33_medium_term", "stale ultra-short result"):
+                  "V33_medium_term", "stale ultra-short result",
+                  "constant_power_suite", "constant_power_energy",
+                  "expected_energy_mwh", "missing_step", "energy_mwh",
+                  "305.5", "56.3", "6.7", "40.0", "lead_days"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",
@@ -141,6 +152,7 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
         assert label in doc
     for token in ("原版独立入口", "atlas-full.css", "atlas-app.js",
                   "atlas-cockpit.html", "atlas-cockpit-app.js", "航电三栏",
+                  "step_hours", "lead_days", "305.5", "56.3", "EnergyFix",
                   "verify_winddesk_webstyle.py", "Windows", "未验证"):
         assert token in doc
 
