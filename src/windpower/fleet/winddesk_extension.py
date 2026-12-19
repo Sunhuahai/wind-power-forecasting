@@ -7,12 +7,17 @@ import math
 import os
 import sqlite3
 import subprocess
+import threading
+import uuid
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
 from .forecast_advice import recommend
 from .wind_inference import BJ, predict
+
+_JOBS: dict[str, dict] = {}
+_JOB_LOCK = threading.Lock()
 
 
 def _json(value):
@@ -60,11 +65,87 @@ def launch_desktop(directory: Path):
     return {"launched": True}
 
 
+
+def _champion_module():
+    try:
+        from windpower.fleet import champion_runtime
+        return champion_runtime
+    except Exception:
+        return None
+
+
+def champion_status():
+    """Return verified champion status; degrade honestly outside the project environment."""
+    runtime = _champion_module()
+    if runtime is not None:
+        return runtime.status_payload()
+    catalog_path = Path(__file__).with_name("champion_catalog.json")
+    if catalog_path.is_file():
+        payload = json.loads(catalog_path.read_text(encoding="utf-8"))
+        payload["degraded_runtime"] = "当前为内部试用包，未随包提供 TimescaleDB/训练快照；仅展示已冻结模型目录与历史校准，新数据推理回退原软件模型。"
+        return payload
+    return {
+        "models": {}, "decisions": {}, "inputs": {}, "recommendations": {},
+        "degraded_runtime": "未找到主力模型运行时及模型目录；当前使用原软件既有模型。",
+        "test_unlocked": False,
+    }
+
+
+def _start_champion_infer(params: dict):
+    runtime = _champion_module()
+    if runtime is None:
+        raise ValueError("当前环境没有主力模型推理运行时（需要项目 Python 环境、训练快照与本地数据库）")
+    task = params.get("task")
+    if task not in runtime.CHAMPIONS:
+        raise ValueError("任务须为 ultra_short、day_ahead 或 medium_term")
+    try:
+        target = date.fromisoformat(str(params.get("target_day")))
+    except ValueError as exc:
+        raise ValueError("目标日期须为 YYYY-MM-DD") from exc
+    status = runtime.input_status(task, target)
+    if not status["ready"]:
+        raise ValueError("输入未就绪：" + "；".join(status["missing"] + status["actions"]))
+    job_id = uuid.uuid4().hex[:12]
+    out_dir = Path(os.environ.get("WIND_ATLAS_PROJECT_ROOT", Path.cwd())) / "runs" / "champion_jobs" / job_id
+    with _JOB_LOCK:
+        _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(), "out_dir": str(out_dir)}
+    def run():
+        with _JOB_LOCK:
+            _JOBS[job_id]["state"] = "running"
+        try:
+            runtime.run_live_validation(task, target, out_dir)
+            comparison = json.loads((out_dir / "comparison.json").read_text(encoding="utf-8"))
+            with _JOB_LOCK:
+                _JOBS[job_id].update(state="done", comparison=comparison)
+        except Exception as exc:
+            with _JOB_LOCK:
+                _JOBS[job_id].update(state="error", error=str(exc))
+    threading.Thread(target=run, name=f"champion-{job_id}", daemon=True).start()
+    return {"job_id": job_id, "state": "queued", "task": task, "target_day": target.isoformat()}
+
+
+def _champion_job(params: dict):
+    job_id = str(params.get("job_id", ""))
+    if len(job_id) != 12 or any(c not in "0123456789abcdef" for c in job_id):
+        raise ValueError("任务编号无效")
+    with _JOB_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise ValueError("未找到该推理任务")
+        return dict(job_id=job_id, **job)
+
+
 def dispatch(directory: Path, workspace: Path, params: dict):
     """Return only calculated series. Never serve model weights or raw weather inputs."""
     if not isinstance(params, dict):
         raise ValueError("请求格式错误")
     action = params.get("action")
+    if action == "champions":
+        return champion_status()
+    if action == "champion_infer":
+        return _start_champion_infer(params)
+    if action == "champion_job":
+        return _champion_job(params)
     if action == "replay":
         task = params["task"]
         lead = params["lead"]

@@ -1,0 +1,280 @@
+"""Build the Windows x64 WindDesk 1.5 enhanced compatibility package and source archive.
+
+This is explicitly a compatibility build around the existing WindDesk 1.5
+service/web assets with the local Python sidecar; it does not pretend to be a
+Tauri WebView build.  The separate Tauri 2 shell sources live in
+deploy/winddesk/tauri and must be built on Windows with WebView2/Rust.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+STAMP = (2026, 12, 19, 0, 0, 0)
+PRIVATE_MARKERS = (b"/" + b"home/", b"/" + b"Users/", b"postgres" + b"ql://", b"windpower" + b"_local", b"PRIVATE " + b"KEY")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_bytes(name: str, data: bytes):
+    for marker in PRIVATE_MARKERS:
+        if marker in data:
+            raise ValueError(f"Private marker {marker!r} found in {name}")
+
+
+def zip_entry(archive: ZipFile, name: str, data: bytes, mode: int = 0o644):
+    info = ZipInfo(name, date_time=STAMP)
+    info.create_system = 3
+    info.external_attr = (0o100000 | mode) << 16
+    info.compress_type = ZIP_DEFLATED
+    archive.writestr(info, data, compresslevel=9)
+
+
+def write_zip(path: Path, prefix: str, files: dict[str, bytes], modes=None) -> dict:
+    modes = modes or {}
+    content = dict(files)
+    content["SHA256SUMS"] = "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(content.items())).encode()
+    for name, data in content.items():
+        safe_bytes(name, data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(path, "w") as archive:
+        for name, data in sorted(content.items()):
+            zip_entry(archive, f"{prefix}/{name}", data, modes.get(name, 0o644))
+    with ZipFile(path) as archive:
+        if archive.testzip() is not None:
+            raise ValueError(f"Corrupt archive: {path}")
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": sha256(path.read_bytes())}
+
+
+def refresh_candidate(source_candidate: Path, destination: Path):
+    """Copy the restored WindDesk tree and overlay the champion extension files."""
+    if destination.resolve() == source_candidate.resolve():
+        raise ValueError("Use a separate destination for the refreshed candidate tree")
+    shutil.rmtree(destination, ignore_errors=True)
+    shutil.copytree(source_candidate, destination,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.log", "*.sqlite3*"))
+    for name in ("payload.zip", "manifest"):
+        (destination / "build" / name).unlink(missing_ok=True)
+    (destination / "build").mkdir(exist_ok=True)
+    if not (destination / "build" / "demo12.seed").exists() and (destination / "demo12.seed").exists():
+        shutil.copyfile(destination / "demo12.seed", destination / "build" / "demo12.seed")
+    atlas = destination / "atlas"
+    atlas.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "src/windpower/fleet/winddesk_extension.py", atlas / "winddesk_extension.py")
+    shutil.copyfile(ROOT / "deploy/winddesk/atlas.js", destination / "web/atlas.js")
+    shutil.copyfile(ROOT / "deploy/winddesk/atlas.css", destination / "web/atlas.css")
+    # Generate a safe frozen catalog for the package sidecar (no weights, data, station or credentials).
+    from windpower.fleet import champion_runtime
+
+    payload = champion_runtime.status_payload()
+    compact = {
+        "models": payload["models"],
+        "inputs": payload["inputs"],
+        "recommendations": payload["recommendations"],
+        "scope": payload["scope"],
+        "test_unlocked": False,
+    }
+    data = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    safe_bytes("atlas/champion_catalog.json", data)
+    (atlas / "champion_catalog.json").write_bytes(data)
+
+
+def _payload(exe: bytes) -> ZipFile:
+    end = exe.rfind(b"PK\x05\x06")
+    if end < 0:
+        raise ValueError("Expected an embedded payload ZIP")
+    stop = end + 22 + struct.unpack_from("<H", exe, end + 20)[0]
+    return ZipFile(io.BytesIO(exe[:stop]))
+
+
+def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path) -> Path:
+    candidate, tools, build_dir, base_payload = (candidate.resolve(), tools.resolve(), build_dir.resolve(),
+                                                 base_payload.resolve())
+    build_dir.mkdir(parents=True, exist_ok=True)
+    if not base_payload.is_file():
+        raise ValueError(f"缺少原版运行时基础 payload: {base_payload}")
+    overrides = {}
+    for path in sorted(candidate.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(candidate).as_posix()
+        if any(part in {"__pycache__", "build"} for part in Path(rel).parts) or path.suffix in {".pyc", ".pyo", ".log"}:
+            continue
+        if rel.endswith("workspace.sqlite3") or ".sqlite3" in path.name:
+            continue
+        overrides[rel] = path.read_bytes()
+    entries = {}
+    order = []
+    with ZipFile(base_payload) as base:
+        for name in base.namelist():
+            if name.endswith("/"):
+                continue
+            order.append(name)
+            entries[name] = overrides.get(name, base.read(name))
+    for name in sorted(overrides):
+        if name not in entries:
+            order.append(name)
+            entries[name] = overrides[name]
+    payload_path = build_dir / "payload.zip"
+    manifest_path = build_dir / "manifest"
+    included = list(order)
+    with ZipFile(payload_path, "w", ZIP_DEFLATED, compresslevel=2) as archive, manifest_path.open("w") as manifest:
+        for rel in order:
+            data = entries[rel]
+            if rel in overrides and rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd")):
+                safe_bytes(rel, data)
+            archive.writestr(rel, data)
+            manifest.write(f"{sha256(data)}\n")
+    refs = tools / "microsoft.netframework.referenceassemblies.net48/build/.NETFramework/v4.8"
+    compiler = tools / "microsoft.net.compilers.toolset/tasks/netcore/bincore/csc.dll"
+    launcher = candidate / "tests" / "Launcher.cs"
+    if not launcher.is_file() or not compiler.is_file():
+        raise ValueError("Missing Launcher.cs or local .NET compiler toolset")
+    exe = build_dir / "WindDesk-Champion.exe"
+    subprocess.run(
+        ["dotnet", str(compiler), "/nologo", "/platform:x64", "/optimize+", "/nostdlib+", "/deterministic+",
+         *["/r:" + str(refs / (lib + ".dll")) for lib in ("mscorlib", "System", "System.Core", "System.IO.Compression")],
+         "/resource:" + str(payload_path) + ",payload", "/resource:" + str(manifest_path) + ",manifest",
+         "/out:" + str(exe), str(launcher)],
+        cwd=build_dir, env={**__import__("os").environ, "DOTNET_ROLL_FORWARD": "Major"}, check=True,
+    )
+    data = exe.read_bytes()
+    embedded = _payload(data)
+    if embedded.testzip() is not None or set(embedded.namelist()) != set(included):
+        raise ValueError("Embedded payload verification failed")
+    manifest_lines = manifest_path.read_text().splitlines()
+    if len(manifest_lines) != len(included) or "python314.dll" not in entries or "Lib/os.py" not in entries:
+        raise ValueError("Embedded payload manifest or Python runtime is incomplete")
+    return exe
+
+
+def source_files(commit: str) -> dict[str, bytes]:
+    names = [
+        "src/windpower/fleet/champion_runtime.py",
+        "src/windpower/fleet/winddesk_extension.py",
+        "src/windpower/fleet/desktop/src/main.rs",
+        "src/windpower/fleet/desktop/index.html",
+        "scripts/verify_champions.py",
+        "scripts/champion_infer.py",
+        "scripts/package_winddesk_champion.py",
+        "scripts/build_winddesk_extension.py",
+        "scripts/package_winddesk_desktop.py",
+        "deploy/winddesk/atlas.js",
+        "deploy/winddesk/atlas.css",
+        "deploy/winddesk/README.md",
+        "deploy/winddesk/INTEGRATION.md",
+        "docs/部署与工程/WindAtlas跨平台客户端.md",
+        "docs/部署与工程/WindDesk源码核对与接入.md",
+        "docs/部署与工程/WindDesk主力模型与界面升级.md",
+        "tests/test_champion_runtime.py",
+        "tests/test_winddesk_extension.py",
+        "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json",
+        "configs/experiments/v38_d1_01_season_upwind_timexer.json",
+        "configs/experiments/v33_med_01_d4_oof_weights.json",
+    ]
+    files = {}
+    for name in names:
+        path = ROOT / name
+        if path.is_file():
+            files[name] = path.read_bytes()
+    for path in sorted((ROOT / "deploy/winddesk/tauri").rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            rel = path.relative_to(ROOT).as_posix()
+            files[rel] = path.read_bytes()
+    files["README-增强版.md"] = """# WindDesk 1.5 主力模型增强版源码包
+
+本包包含三套验证 Champion 的运行时注册、独立校准/推荐、输入校验与回退逻辑，
+以及现有 WindDesk 1.5 网页接入层 `deploy/winddesk/atlas.js` / `atlas.css`
+和 Rust Wind Atlas 服务的性能改进源码。**不包含**真实 SCADA、模型权重、演示库、
+`.env`、站点坐标或任何私有凭据。
+
+## 范围与边界
+
+- 主力模型：`v7_us_01_ifs_spatial_3x3_rolling`（超短期）、
+  `v38_d1_01_season_upwind_timexer`（日前）、`v33_med_01_d4_oof_weights`（中期 D+4）。
+- 仅使用训练窗/验证窗；不读取测试集，`test_unlocked=false`，`official_site_accuracy=null`。
+- 现有 WindDesk 1.5 原有模型、批次、安全、备份与兼容接口保留。
+- Tauri 2 外壳源码位于 `deploy/winddesk/tauri/`；在 Linux 上仅完成源码核对，
+  未在 Windows WebView2 真机构建，不能把兼容版 EXE 宣称为 Tauri 构建。
+- 本包里的兼容版 Windows 程序是 WindDesk 原版 Python/Web 服务加增强覆盖层，
+  不替换原版 `WindDesk.exe`，也不覆盖用户工作区。
+
+## 复核命令
+
+```bash
+cd src/windpower/fleet/desktop && cargo test --offline --locked
+uv run pytest -q
+uv run python scripts/check_repository.py
+uv run python scripts/verify_champions.py --rerun-root runs/winddesk15/champion_verify
+```
+
+完整数据推理需要本机授权训练/验证归档（TimescaleDB + PyTorch `.venv-torch`），
+详见 `docs/部署与工程/WindDesk主力模型与界面升级.md`。
+""".encode("utf-8")
+    files["SOURCE_COMMIT"] = (commit + "\n").encode()
+    return files
+
+
+def build(args) -> dict:
+    candidate = args.candidate
+    refreshed = args.build_root / "champion_candidate"
+    refresh_candidate(candidate, refreshed)
+    exe = build_exe(refreshed, args.tools, args.build_root / "champion_build", args.base_payload)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    out = args.output
+    out.mkdir(parents=True, exist_ok=True)
+    launcher = b'@echo off\r\ncd /d "%~dp0"\r\nWindDesk-Champion.exe --demo\r\n'
+    readme = """风迹 · WindDesk 1.5 主力模型增强版（Windows x64 兼容版）
+含原版内部示例库与本地模型，仅限内部评审；未在 Windows 真机启动验证，未签名。
+这是兼容版：原版 Python/Web 服务 + 新增强覆盖层，不是 Tauri WebView 构建。
+解压到独立目录，双击“启动风迹增强版.cmd”使用独立历史工作区副本。
+原版工作区和原版安装包不被覆盖。导出或转发前请自行脱敏，不要外发真实 SCADA、数据库或凭据。
+主力模型新数据推理需要项目环境、授权训练/验证归档和 PyTorch sidecar；缺少时会明确显示降级原因并回退原软件模型，不伪造概率或精度。
+""".encode("utf-8-sig")
+    win = write_zip(
+        out / "WindDesk-Champion-compat-win-x64.zip",
+        "WindDesk-Champion",
+        {
+            "WindDesk-Champion.exe": exe.read_bytes(),
+            "启动风迹增强版.cmd": launcher,
+            "使用说明.txt": readme,
+            "SOURCE_COMMIT": (commit + "\n").encode(),
+        },
+        {"WindDesk-Champion.exe": 0o755},
+    )
+    source = write_zip(out / "WindDesk-Champion-source.zip", "WindDesk-Champion-source", source_files(commit))
+    return {"commit": commit, "windows_compat": win, "source": source, "exe": str(exe.resolve()),
+            "candidate": str(refreshed.resolve())}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", type=Path, default=Path("runs/winddesk15/candidate"))
+    parser.add_argument("--tools", type=Path, default=Path("runs/winddesk15/tools"))
+    parser.add_argument("--base-payload", type=Path, default=Path("runs/winddesk15/build/payload.zip"))
+    parser.add_argument("--build-root", type=Path, default=Path("runs/winddesk15/champion_package"))
+    parser.add_argument("--output", type=Path,
+                        default=Path("周进展/2026-W51（12-14～12-20）/归档/本地交付"))
+    args = parser.parse_args()
+    result = build(args)
+    report = args.build_root / "package-report.json"
+    report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

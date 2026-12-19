@@ -86,6 +86,19 @@ def build(source, dest, desktop_dir=None):
 
     for name in ("atlas.js", "atlas.css"):
         shutil.copyfile(Path("deploy/winddesk") / name, dest / "web" / name)
+    try:
+        from windpower.fleet import champion_runtime
+        payload = champion_runtime.status_payload()
+        catalog = json.dumps({
+            "models": payload["models"], "inputs": payload["inputs"],
+            "recommendations": payload["recommendations"], "scope": payload["scope"],
+            "test_unlocked": False,
+        }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        (root / "champion_catalog.json").write_text(catalog, encoding="utf-8")
+    except Exception:
+        # The source build can still be produced on a machine without local archives;
+        # the package sidecar will report the missing runtime and fall back honestly.
+        pass
     server = dest / "server.py"
     replace(server, "import reports", "import reports\nfrom atlas import winddesk_extension")
     replace(server, "'dashboard','forecast','analysis'", "'dashboard','forecast','atlas','analysis'")

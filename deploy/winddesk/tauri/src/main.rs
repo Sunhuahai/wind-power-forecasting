@@ -1,0 +1,76 @@
+//! Windows Tauri 2 shell: reuse the existing WindDesk 1.5 web UI and Python sidecar.
+//! The compatibility EXE is built from the existing host launcher; this binary is
+//! only produced on Windows with WebView2 + Rust after `cargo tauri build`.
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+
+struct Sidecar(Mutex<Option<Child>>);
+
+fn sidecar_root() -> PathBuf {
+    if let Ok(root) = std::env::var("WINDDESK_SIDECAR_ROOT") {
+        return PathBuf::from(root);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
+    let root = sidecar_root();
+    let python = std::env::var("WINDDESK_PYTHON").unwrap_or_else(|_| {
+        let bundled = root.join("python").join("python.exe");
+        if bundled.is_file() { bundled.to_string_lossy().into_owned() } else { "python".into() }
+    });
+    let server = root.join("server.py");
+    if !server.is_file() {
+        return Err(format!("未找到 WindDesk 服务文件：{}（请将 sidecar 与 python 放在程序同目录）", server.display()).into());
+    }
+    let mut child = Command::new(python)
+        .arg(&server)
+        .args(["--no-browser", "--port", "0"])
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("无法读取本地服务输出")?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let url = line
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .ok_or_else(|| format!("本地服务未返回回环地址：{line}"))?;
+    Ok((Url::parse(url)?, child))
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let (url, child) = start_sidecar().map_err(|e| e.to_string())?;
+            app.manage(Sidecar(Mutex::new(Some(child))));
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("WindDesk 增强版")
+                .inner_size(1366.0, 768.0)
+                .min_inner_size(1180.0, 700.0)
+                .build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("WindDesk Tauri 启动失败")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                if let Some(sidecar) = app.try_state::<Sidecar>() {
+                    if let Ok(mut guard) = sidecar.0.lock() {
+                        if let Some(child) = guard.as_mut() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+        });
+}
