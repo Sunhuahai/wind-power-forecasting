@@ -10,6 +10,7 @@ export RUSTUP_HOME="$C/rustup" CARGO_HOME="$C/cargo"
 export CARGO_TARGET_DIR="$C/target-tauri"
 export PATH="$TOOLCHAIN/bin:$C/tc/bin:$C/links:$PATH"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$C/links/x86_64-pc-windows-gnu-tauri"
+export RUSTFLAGS="--remap-path-prefix=$ROOT=/src --remap-path-prefix=$HOME=/build ${RUSTFLAGS:-}"
 cd "$ROOT/deploy/winddesk/tauri"
 cargo build --release --target x86_64-pc-windows-gnu --offline
 file "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/winddesk-champion.exe"
