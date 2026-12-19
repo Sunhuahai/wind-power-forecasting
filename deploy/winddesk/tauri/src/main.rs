@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Windows Tauri 2 shell: reuse the existing WindDesk 1.5 web UI and Python sidecar.
 //! The compatibility EXE is built from the existing host launcher; this binary is
 //! only produced on Windows with WebView2 + Rust after `cargo tauri build`.
@@ -19,13 +20,28 @@ fn sidecar_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn packaged_sidecar(root: &std::path::Path) -> Option<PathBuf> {
+    for candidate in [
+        root.join("WindDesk-Champion.exe"),
+        root.join("winddesk-sidecar.exe"),
+        root.join("sidecar").join("WindDesk-Champion.exe"),
+        root.join("sidecar").join("winddesk-sidecar.exe"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn start_sidecar() -> Result<(Url, Child), Box<dyn std::error::Error>> {
     let root = sidecar_root();
     let mut command;
-    if let Ok(sidecar_exe) = std::env::var("WINDDESK_SIDECAR_EXE") {
-        // Preferred packaged path: the verified WindDesk-Champion.exe launcher embeds
-        // the full CPython runtime and server; no python.exe path is required.
-        let exe = PathBuf::from(sidecar_exe);
+    let configured = std::env::var("WINDDESK_SIDECAR_EXE").ok().map(PathBuf::from);
+    let discovered = configured.or_else(|| packaged_sidecar(&root));
+    if let Some(exe) = discovered {
+        // Preferred packaged path: WindDesk-Champion.exe embeds the full CPython
+        // runtime and server; no python.exe path is required for ordinary users.
         if !exe.is_file() {
             return Err(format!("未找到 sidecar 可执行文件：{}", exe.display()).into());
         }

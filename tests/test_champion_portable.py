@@ -75,3 +75,24 @@ def test_ported_v7_matches_frozen_validation_and_uses_no_database(tmp_path, monk
     assert report["samples"] == 34560
     assert report["max_abs_diff_kw"] < 0.002
     assert report["database_required"] is False and report["training_required"] is False
+
+
+@pytest.mark.skipif(not (ARTIFACT / "weights.npz").is_file() or not INPUT.is_file(),
+                    reason="local exported V7 portable artifact not present")
+def test_features_only_use_strictly_past_rows_for_each_issue():
+    meta, stats = portable.verify_artifact(ARTIFACT)
+    data, time_axis, issues, idx = portable._check_slice(meta, INPUT)
+    history, clock, wind, latest, capacity = portable._build_ultra_features(meta, stats, data, issues, idx)
+    first = int(idx[0])
+    raw = {name: np.array(data[name], copy=True) for name in ("power", "nacelle", "gfs_reference", "ifs_reference")}
+    # Perturb future actual SCADA observations at/after the first issue time;
+    # issue-time forecast references and weather are legitimately available at
+    # issue and must stay unchanged. First-issue features must be identical.
+    raw["power"][first:] = 0.0
+    raw["nacelle"][first:] = 0.0
+    changed = {name: raw[name] for name in raw}
+    changed.update(gfs_reference=data["gfs_reference"], ifs_reference=data["ifs_reference"],
+                   weather=data["weather"])
+    h2, c2, w2, l2, cap2 = portable._build_ultra_features(meta, stats, changed, issues, idx)
+    assert np.array_equal(history[0], h2[0]) and np.array_equal(latest[0], l2[0])
+    assert np.array_equal(clock[0], c2[0]) and np.array_equal(wind[0], w2[0]) and np.array_equal(capacity, cap2)

@@ -198,6 +198,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "scripts/champion_infer.py",
         "scripts/export_champion_artifacts.py",
         "scripts/build_winddesk_sidecar.py",
+        "scripts/build_winddesk_tauri_windows.sh",
         "scripts/package_winddesk_champion.py",
         "scripts/build_winddesk_extension.py",
         "scripts/package_winddesk_desktop.py",
@@ -286,8 +287,33 @@ def build(args) -> dict:
         {"WindDesk-Champion.exe": 0o755},
     )
     source = write_zip(out / "WindDesk-Champion-source.zip", "WindDesk-Champion-source", source_files(commit))
-    return {"commit": commit, "windows_compat": win, "source": source, "exe": str(exe.resolve()),
-            "candidate": str(refreshed.resolve())}
+    tauri_result = None
+    tauri_exe = args.tauri_exe if args.tauri_exe else Path("runs/winddesk15/cross/target-tauri/x86_64-pc-windows-gnu/release/winddesk-champion.exe")
+    webview = args.webview2_dll if args.webview2_dll else Path(
+        "runs/winddesk15/cross/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webview2-com-sys-0.39.1/x64/WebView2Loader.dll")
+    if tauri_exe.is_file() and webview.is_file():
+        tauri_bytes = tauri_exe.read_bytes()
+        if b"WindDesk-Champion.exe" not in tauri_bytes:
+            raise ValueError("Tauri executable is missing bundled sidecar discovery path")
+        tauri_result = write_zip(
+            out / "WindDesk-Tauri-win-x64.zip", "WindDesk-Tauri",
+            {
+                "WindDesk-Champion-Tauri.exe": tauri_bytes,
+                "WindDesk-Champion.exe": exe.read_bytes(),
+                "WebView2Loader.dll": webview.read_bytes(),
+                "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · Windows x64 Tauri 2 外壳包
+含 Tauri 2 WebView 外壳与内嵌 CPython 的原版 WindDesk 兼容 sidecar；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”即可启动，无需安装 Python、Node 或开发环境。
+外壳会自动查找同目录 WindDesk-Champion.exe 并以 --demo --no-browser --port 0 启动内嵌本地服务，退出时结束 sidecar；保留原版 WindDesk 工作区与既有独立 EXE。
+运行依赖：Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime（Windows 11 通常内置；缺失时请安装 Evergreen Runtime）。本包为 Linux 交叉构建的 PE GUI，已检查 PE/导入表/嵌入清单，但尚未在 Windows 真机启动验证，未签名。
+数据边界：不读测试集，不访问云端；演示模式仅展示遮罩后的站名/机号；V7 可携带权重与固定验证输入切片随兼容 sidecar 提供，不代表实时预测。V38/V33 尚未导出可携带权重，明确降级。
+""".encode("utf-8-sig"),
+                "SOURCE_COMMIT": (commit + "\n").encode(),
+            },
+            {"WindDesk-Champion-Tauri.exe": 0o755, "WindDesk-Champion.exe": 0o755, "WebView2Loader.dll": 0o755},
+        )
+    return {"commit": commit, "windows_compat": win, "source": source,
+            "tauri": tauri_result, "exe": str(exe.resolve()), "candidate": str(refreshed.resolve())}
 
 
 def main() -> int:
@@ -295,6 +321,8 @@ def main() -> int:
     parser.add_argument("--candidate", type=Path, default=Path("runs/winddesk15/candidate"))
     parser.add_argument("--tools", type=Path, default=Path("runs/winddesk15/tools"))
     parser.add_argument("--base-payload", type=Path, default=Path("runs/winddesk15/build/payload.zip"))
+    parser.add_argument("--tauri-exe", type=Path, default=None)
+    parser.add_argument("--webview2-dll", type=Path, default=None)
     parser.add_argument("--build-root", type=Path, default=Path("runs/winddesk15/champion_package"))
     parser.add_argument("--output", type=Path,
                         default=Path("周进展/2026-W51（12-14～12-20）/归档/本地交付"))

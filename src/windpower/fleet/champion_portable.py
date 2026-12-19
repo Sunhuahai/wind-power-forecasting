@@ -223,8 +223,17 @@ def predict_ultra(artifact: Path, input_path: Path, output_path: Path) -> dict:
     history, clock, wind, latest, capacity = _build_ultra_features(meta, stats, data, issues, idx)
     weights = _load_numpy_model(artifact, meta)
     predictions = _forward_ultra_numpy(weights, meta["architecture"], history, clock, wind, latest, capacity)
-    target_day = meta["validation_target_day"]
-    target_start = datetime.strptime(target_day + " 00:00", "%Y-%m-%d %H:%M")
+    target_day = (str(data["target_day"].item()) if "target_day" in data.files
+                  else meta["validation_target_day"])
+    try:
+        target_start = datetime.strptime(target_day + " 00:00", "%Y-%m-%d %H:%M")
+    except ValueError as exc:
+        raise ValueError("目标日期格式须为 YYYY-MM-DD") from exc
+    if "target_day" in data.files and target_day != meta["validation_target_day"]:
+        # Raw/live input may name a new target date, but it must remain strictly after
+        # the frozen validation origin and be covered by the supplied causal slice.
+        if target_day <= meta["validation_target_day"]:
+            raise ValueError("输入目标日必须晚于制品验证基线日，避免回灌验证/测试标签")
     target_end = target_start + timedelta(days=1)
     valid_times = [stamp for stamp in time_axis if target_start <= stamp < target_end]
     if not valid_times:

@@ -103,6 +103,7 @@
       </div>
       <div class="atMeta" id="atMeta"></div>
       <div class="atGrid2">
+        <div class="atMainCol">
         <section class="panel">
           <div class="atChartHead"><h3 id="atChartTitle">日前功率预测</h3>
             <span id="atChartBadge" class="atBadge">预测试算</span></div>
@@ -115,11 +116,12 @@
           <div class="atStats" id="atStats"></div>
           <p class="atNote" id="atChartNote"></p>
         </section>
+        <section class="panel" id="atBatchCard"></section>
+        </div>
         <div class="atSide">
           <section class="panel" id="atModelCard"></section>
           <section class="panel" id="atTrustCard"></section>
           <section class="panel" id="atInputCard"></section>
-          <section class="panel" id="atBatchCard"></section>
         </div>
       </div>`
     el('Tasks').innerHTML = tasks.map(t => `<button type="button" data-task="${t.id}">${esc(t.name)}</button>`).join('')
@@ -254,16 +256,19 @@
     const info = taskInfo(state.task), model = selectedModel()
     const input = state.catalog?.inputs?.[state.task]
     const dataTime = input?.data_time
-    const stamp = state.mode === 'replay' ? (state.date || '未选择日期') : (state.output?.output?.received_at || state.output?.output?.generated || state.date || todayText())
-    const badge = state.mode === 'replay' ? '验证集回放' : '预测试算'
-    const shownDate = state.mode === 'replay' ? (state.date || '—') : (state.output?.output?.target_day || state.date || '待选择')
+    const pr = state.portableResults[state.task]
+    const stamp = state.mode === 'replay' ? (state.date || '未选择日期')
+      : (pr ? `固定验证切片 ${state.date}` : (state.output?.output?.received_at || state.output?.output?.generated || state.date || '—'))
+    const badge = state.mode === 'replay' ? '验证集回放' : (pr ? '可携带主力推理' : '预测试算')
+    const resultDate = state.mode === 'replay' ? state.date : (pr?.target_day || state.output?.output?.target_day || '—')
     el('Meta').innerHTML = `
       <span>任务 <b>${esc(info.name)}</b></span>
       <span>当前算法 <b>${esc(model?.name || '—')}</b></span>
-      <span>目标日期 <b>${esc(shownDate)}</b></span>
+      <span>验证目标日 <b>${esc(state.date || '—')}</b></span>
+      <span>目标结果日 <b>${esc(resultDate)}</b></span>
       <span>数据时间 <b>${esc(String(stamp).replace('T',' ').slice(0,16))}</b></span>
       <span>口径 <b>原生 10 分钟研究代理</b></span>
-      <span class="atBadge ${state.mode === 'replay' ? '' : 'live'}">${esc(badge)}</span>`
+      <span class="atBadge ${state.mode === 'replay' ? '' : (pr ? 'live' : 'warn')}">${esc(badge)}</span>`
   }
   function todayText() {
     const d = new Date(Date.now() + 28800000)
@@ -333,7 +338,15 @@
     return out.reverse()
   }
   function renderSide() {
-    const input = state.catalog?.inputs?.[state.task]
+    const baseInput = state.catalog?.inputs?.[state.task] || {}
+    const customMissing = []
+    if (!portableFor().available && portableFor().reason) customMissing.push(portableFor().reason)
+    const input = {...baseInput, target_day: state.date || baseInput.target_day,
+      ready: !!(portableFor().available && portableFor().target_day === state.date),
+      missing: (portableFor().available && portableFor().target_day === state.date) ? [] :
+        [`验证日 ${state.date || '—'} 尚无已导出的可携带输入切片与权重`],
+      actions: (portableFor().available && portableFor().target_day === state.date) ? [] :
+        ['当前仅 V7 超短期固定验证日具备可携带切片；请在授权开发环境导出该任务/目标日制品，不能把固定验证切片当作实时预测']}
     const model = selectedModel()
     const decision = decisionFor(model)
     const portable = portableFor()
@@ -379,13 +392,13 @@
     el('InputCard').innerHTML = `
       <div class="atCardTitle"><h4>输入与采集状态</h4><small>缺源提示</small></div>
       <div class="atList">
-        <div class="atKV"><span>验证窗输入</span><b class="${input?.ready ? 'atOk' : 'atWarn'}">${input?.ready ? '快照齐备（非在线主力）' : '未就绪'}</b></div>
-        <div class="atKV"><span>目标日</span><b>${esc(input?.target_day || state.date || '—')}</b></div>
-        <div class="atKV"><span>采集账本</span><b>${esc(input?.nwp_sync?.target_day ? `${input.nwp_sync.target_day} ${input.nwp_sync.ok ? '齐备' : '未齐备'}` : '本机未发现')}</b></div>
+        <div class="atKV"><span>验证目标日切片</span><b class="${input.ready ? 'atOk' : 'atWarn'}">${input.ready ? '可携带切片就绪（固定历史验证）' : '未导出 / 不可用'}</b></div>
+        <div class="atKV"><span>验证目标日</span><b>${esc(state.date || '—')}</b></div>
+        <div class="atKV"><span>当前实时采集 D+1</span><b>${esc(baseInput.nwp_sync?.target_day ? `${baseInput.nwp_sync.target_day} · ${baseInput.nwp_sync.ok ? '七源齐备' : '未齐备'} · 未接入实时特征切片` : '本机未发现七源账本')}</b></div>
       </div>
-      ${(input?.missing || []).map(x => `<div class="atWarn">${esc(x)}</div>`).join('')}
-      ${(input?.actions || []).slice(0, 3).map(x => `<p class="atNote">${esc(x)}</p>`).join('')}
-      ${input?.ready ? '<p class="atNote">冻结验证窗内输入已验证可用；实时新日期需持续接入七源气象与逐机 SCADA。</p>' : ''}`
+      ${(input.missing || []).map(x => `<div class="atWarn">${esc(x)}</div>`).join('')}
+      ${(input.actions || []).slice(0, 2).map(x => `<p class="atNote">${esc(x)}</p>`).join('')}
+      ${input.ready ? '<p class="atNote">当前为固定历史验证目标日与验证输入切片；它不等同于实时预测，也不读取未来实测标签。</p>' : '<p class="atNote">当前实时采集仅表示气象源账本状态，尚未接入实时逐机 SCADA/特征 builder，不宣称可实时主力预测。</p>'}`
     el('BatchCard').innerHTML = `
       <div class="atCardTitle"><h4>本机批次</h4><small>预测与回放分离</small></div>
       <div class="atActions"><label>历史批次 <select id="atHistory">${state.history.map(r => `<option value="${r.id}" ${state.output?.id === r.id ? 'selected' : ''}>#${r.id} · ${esc(r.target || '示例')} · ${esc(String(r.created || '').slice(5,16).replace('T',' '))}</option>`).join('') || '<option value="">暂无</option>'}</select></label></div>

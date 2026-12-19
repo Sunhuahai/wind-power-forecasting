@@ -15,7 +15,11 @@
 #atlas .atBadge.warn{color:var(--at-warn);border-color:var(--at-warn)}
 #atlas .atMeta{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--at-muted);margin:6px 0 10px;line-height:1.6}
 #atlas .atMeta b{color:inherit;font-weight:600}
-#atlas .atGrid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,326px);gap:12px;align-items:start}
+#atlas .atGrid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(272px,314px);gap:10px;align-items:start}
+#atlas .atMainCol{display:grid;gap:10px;min-width:0}
+#atlas .atSide .panel{padding:11px 13px}
+#atlas .atSide{font-size:12px}
+#atlas .atCardTitle{margin-bottom:6px}
 #atlas .atChartHead{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px}
 #atlas .atChartHead h3{margin:0;font-size:14px;margin-right:auto}
 #atlas .atChips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 8px}

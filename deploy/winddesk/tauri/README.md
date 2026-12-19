@@ -5,6 +5,14 @@ Rust 负责进程生命周期与调度入口，Python sidecar 保留原服务兼
 本目录只是外壳源码，**未在 Linux 上交叉构建**；需要用 Windows WebView2 + Rust/Tauri CLI 构建，
 不得把 `WindDesk-Champion-compat-win-x64.zip`（原版 Python/Web 启动器兼容版）宣称为 Tauri 构建。
 
+## 已验证的 Linux 交叉构建（本地隔离工具链）
+
+已在 `runs/winddesk15/cross` 内安装 Rust 1.92.0（不改全局），并补齐本机 `x86_64-w64-mingw32-windres`/`dlltool` 与 WebView2Loader 导入库，实际执行：
+`scripts/build_winddesk_tauri_windows.sh`（等价 `cargo build --release --target x86_64-pc-windows-gnu`）。
+产物为 PE32+ Windows GUI `winddesk-champion.exe`（5.2 MB），导入表包含 `WebView2Loader.dll` 与标准 Windows 系统 DLL；
+已打包 `WindDesk-Tauri-win-x64.zip`（同包含兼容版 `WindDesk-Champion.exe` sidecar、`WebView2Loader.dll` 与启动脚本）。
+外壳会自动查找同目录 sidecar，无需环境变量。**尚未在 Windows 真机启动验收，未签名，未做 NSIS 安装器**；运行需要 WebView2 Runtime。
+
 ## Windows 构建步骤
 
 1. 安装 Rust stable、Node.js、Microsoft C++ Build Tools、WebView2 Runtime 与 `cargo install tauri-cli --version "^2"`。
