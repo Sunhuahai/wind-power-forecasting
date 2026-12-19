@@ -13,16 +13,22 @@ const pages={
  settings:['系统设置','M3 6h5m5 0h8M3 17h10m5 0h3 M8 6a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M13 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0']
 }
 const local=location.protocol==='file:',defaults={task:'ultra',theme:'light',compare:false}
-let config
-const catalog=[...new Set([...dates,...Object.keys(days)])].sort().map(day=>{
- const slots=times.filter(t=>t.startsWith(day)),g=days[day]
- const n=g?total(ids.map(t=>g.a[t])).filter(Number.isFinite).length:null
- return {day,slots,n,issue:g?.issue}
-})
+let config,catalog=null
 const columns=['日期','超短期起报批次','日前 GFS 起报','日前集群有效实测点']
 const tableHTML=(labels,rows)=>'<div class="scroll"><table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
-$('month').innerHTML=opt('','全部月份')+[...new Set(catalog.map(r=>r.day.slice(0,7)))].map(s=>opt(s,s)).join('')
+function ensureCatalog(){
+ if(catalog)return catalog
+ if(typeof days==='undefined')throw Error('日前数据尚未加载')
+ catalog=[...new Set([...dates,...Object.keys(days)])].sort().map(day=>{
+  const slots=times.filter(t=>t.startsWith(day)),g=days[day]
+  const n=g?total(ids.map(t=>g.a[t])).filter(Number.isFinite).length:null
+  return {day,slots,n,issue:g?.issue}
+ })
+ $('month').innerHTML=opt('','全部月份')+[...new Set(catalog.map(r=>r.day.slice(0,7)))].map(s=>opt(s,s)).join('')
+ return catalog
+}
 function records(){
+ ensureCatalog()
  const a=$('archiveFrom').value,b=$('archiveTo').value
  return catalog.filter(r=>(!a||r.day>=a)&&(!b||r.day<=b)&&r.day.startsWith($('month').value)&&(!$('missing').checked||r.n!=null&&r.n<96))
 }
@@ -35,10 +41,10 @@ function showData(){
 }
 $('catalog').onclick=()=>download('WindDesk-catalog.csv','\ufeff'+[columns,...records().map(r=>[r.day,r.slots.length,r.issue,r.n])].map(r=>r.join(',')).join('\r\n'))
 $('archiveFrom').onchange=$('archiveTo').onchange=$('month').onchange=$('missing').onchange=showData
-$('records').onclick=e=>{
+$('records').onclick=async e=>{
  const {slot,day}=e.target.dataset
  if(!slot&&!day)return
- $('target').value='cluster';mode(!!slot)
+ $('target').value='cluster';await mode(!!slot)
  $('date').value=day||slot.slice(0,10);hours()
  if(slot)$('hour').value=slot.slice(11)
  render();go('forecast')
@@ -59,7 +65,7 @@ function showModels(){
  flag?'超短期':'日前',versions[flag],flag?'XGBoost B':'ExtraTrees','10 台单机'+(flag?' + 集群整体':'求和'),flag?'16 点':'96 点','<button data-pack="'+flag+'">导入与对比</button>'
  ]))+'<h2>历史对照</h2><p>日前 V1 至 V4 为归档结果，供集群回放对照。日前单机模型是试验基线。</p><p>超短期整体模型保留原有 51.27 MW 限幅。台账装机合计 52.16 MW，现场使用前需核实。</p>'
 }
-$('modelList').onclick=e=>{if(e.target.dataset.pack){mode(e.target.dataset.pack==='true');showModels();$('models').click()}}
+$('modelList').onclick=async e=>{if(e.target.dataset.pack){await mode(e.target.dataset.pack==='true');showModels();$('models').click()}}
 $('modal').addEventListener('close',()=>{if(document.body.dataset.page==='models')showModels()})
 function route(){
  const k=config.access.features.includes(location.hash.slice(1))?location.hash.slice(1):'dashboard'
@@ -74,14 +80,19 @@ function route(){
   $('target').value='cluster';$('actual').checked=true;methods()
   if(!local&&autoState?.enabled&&autoState.last&&$('follow').checked&&savedRun?.id!==autoState.last.id)openRecord(autoState.last.id)
  }
- if(k==='stage15')validation15()
- if(k==='month14')monthReview()
- if(k==='lab')showLab()
- if(k==='gx')loadGX()
- if(k==='analysis')openAnalysis()
- if(k==='units')showUnits()
- if(k==='data')showData()
- if(k==='models')showModels()
+ const lazy={
+  stage15:[['results15.js','validate15.js'],()=>validation15()],
+  month14:[['nov14.js','month.js'],()=>monthReview()],
+  lab:[['year13.js','lab.js'],()=>showLab()],
+  data:[['day-data.js'],()=>showData()],
+ }
+ if(lazy[k]){
+  const [scripts,run]=lazy[k]
+  ensureScripts(scripts).then(()=>{if(document.body.dataset.page===k)run()}).catch(e=>notice(e.message))
+ }else if(k==='gx')loadGX()
+ else if(k==='analysis')openAnalysis()
+ else if(k==='units')showUnits()
+ else if(k==='models')showModels()
  sourceTagUpdate()
  if(k==='settings'){
   $('theme').value=config.prefs.theme;$('task').value=config.prefs.task;$('overlay').checked=config.prefs.compare;$('saved').textContent=''
@@ -111,12 +122,12 @@ async function boot(){
   config={prefs:prefs||defaults,turbines:Object.fromEntries(ids.map(t=>[t,Math.round(cap(t)*1000)])),access:{features:Object.keys(pages)}}
  }else config=await (await fetch('/api/workspace')).json()
  if(Object.keys(config.turbines).length!==ids.length||ids.some(t=>Math.abs(config.turbines[t]/1000-cap(t))>1e-6||!config.turbines[t]))throw Error('台账与模型不一致')
- $('nav').innerHTML=config.access.features.map(k=>'<a href="#'+k+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+pages[k][1]+'"/></svg>'+pages[k][0]+'</a>').join('')
  $('service').textContent=local?'离线预览 · 浏览器':'本地服务 · 已连接'
  $('system').textContent=local?'独立预览模式。设置保存在当前浏览器，使用启动脚本可连接本机数据库。':'Python 本地服务已连接，设置、机组台账及导入的观测与气象数据保存在本机 SQLite 数据库中。'
  document.body.dataset.theme=config.prefs.theme
  $('compare').checked=config.prefs.compare
- mode(config.prefs.task==='ultra')
+ await mode(config.prefs.task==='ultra')
+ $('nav').innerHTML=config.access.features.map(k=>'<a href="#'+k+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+pages[k][1]+'"/></svg>'+pages[k][0]+'</a>').join('')
  if(!local)await startRecords()
  if(config.demo)mountHistory()
  if(!local)startAuto()

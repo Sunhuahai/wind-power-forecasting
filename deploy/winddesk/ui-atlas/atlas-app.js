@@ -42,6 +42,7 @@
     workspace: null, catalog: null, catalogError: '',
     output: null, outputs: {}, portableResults: {}, history: [], job: null, jobTimer: 0,
     error: '', notice: '', series: [], chart: null, mask: {active:false, station:'', map:{}, scheduled:false},
+    replaySeq: 0, cursor: null, hoverIdx: -1, heatByHour: new Map(), litHeat: [], tipWidths: new Map(),
   }
   let width = 0, height = 0
   let clockTimer = null
@@ -83,6 +84,7 @@
     return new Date(Date.now() + 28800000).toISOString().slice(0, 10)
   }
   function tickClock() {
+    if (document.hidden) return
     const d = new Date(Date.now() + 28800000)
     $('clock').innerHTML = '<span>' + d.toISOString().slice(0, 10) + '</span> ' + d.toISOString().slice(11, 19) + ' <small>CST</small>'
   }
@@ -246,20 +248,28 @@
 
   async function loadReplay() {
     if (!taskInfo(state.task)) return
+    const seq = ++state.replaySeq
     state.loadingReplay = true
-    render()
+    // Lightweight loading state; full render runs once when the replay arrives.
+    renderHeader()
+    renderControls()
+    $('title').textContent = taskInfo(state.task).label + '验证回放'
     try {
       const lead = currentLead()
       const data = await api({action:'replay', task:taskInfo(state.task).replayTask, lead:Number(lead)})
+      if (seq !== state.replaySeq) return
       state.replay = data
       syncDate()
       state.error = ''
     } catch (e) {
+      if (seq !== state.replaySeq) return
       state.replay = null
       state.error = e.message
     } finally {
-      state.loadingReplay = false
-      if (state.mode === 'replay') render()
+      if (seq === state.replaySeq) {
+        state.loadingReplay = false
+        if (state.mode === 'replay') render()
+      }
     }
   }
 
@@ -588,10 +598,11 @@
     render()
   }
 
-  function pollJob() {
+  function pollJob(delay = 60) {
     clearTimeout(state.jobTimer)
     if (!state.job?.job_id) return
     state.jobTimer = setTimeout(async () => {
+      let retry = false
       try {
         state.job = await api({action:'champion_job', job_id:state.job.job_id})
         if (state.job.state === 'done') {
@@ -610,12 +621,11 @@
         } else if (state.job.state === 'error') {
           state.error = state.job.error || '推理失败'
           state.notice = ''
-        } else {
-          pollJob()
-        }
+        } else retry = true
       } catch (e) { state.error = e.message; state.notice = '' }
       render()
-    }, 1200)
+      if (retry) pollJob(Math.min(300, Math.max(100, Math.round(delay * 1.5))))
+    }, delay)
   }
 
   // ---- chart / stats ----
@@ -716,9 +726,12 @@
   function drawChart() {
     const svg = $('chart')
     const shown = state.series.filter(s => !s.hidden)
+    state.hoverIdx = -1
+    state.tipWidths.clear()
     if (!shown.length || !state.labels.length) {
       svg.innerHTML = '<text x="50%" y="50%" text-anchor="middle" fill="#64748B" font-size="12">暂无有效曲线</text>'
       $('tip').hidden = true
+      state.cursor = null
       return
     }
     width = svg.clientWidth || svg.parentElement?.clientWidth || 640
@@ -763,15 +776,17 @@
     }
     if (!shown.some(s => s.values.some(Number.isFinite))) html += '<text x="50%" y="50%" text-anchor="middle">暂无有效预报</text>'
     svg.innerHTML = `<g font-size="11" fill="#94A3B8">${html}</g><g id="cursor"></g>`
+    state.cursor = svg.querySelector('#cursor')
   }
 
   $('plot') && ($('plot').onpointermove = handlePlotPointer)
   $('plot') && ($('plot').onpointerdown = handlePlotPointer)
   $('plot') && ($('plot').onpointerleave = () => {
-    document.querySelectorAll('.heat .lit').forEach(cell => cell.classList.remove('lit'))
+    for (const cell of state.litHeat) cell.classList.remove('lit')
+    state.litHeat = []
+    state.hoverIdx = -1
     $('tip').hidden = true
-    const cursor = document.getElementById('cursor')
-    if (cursor) cursor.replaceChildren()
+    if (state.cursor) state.cursor.replaceChildren()
   })
 
   function handlePlotPointer(event) {
@@ -779,6 +794,8 @@
     const {x, y, n, width: w, height: h} = state.chart
     const box = $('chart').getBoundingClientRect()
     const idx = Math.max(0, Math.min(n - 1, Math.round((event.clientX - box.left - 36) * (n - 1) / Math.max(1, w - 56))))
+    if (state.hoverIdx === idx) return
+    state.hoverIdx = idx
     const shown = state.series.filter(s => !s.hidden)
     let tip = '<div>' + esc(state.labels[idx] ?? idx) + ' <small>CST</small></div>'
     let markers = ''
@@ -789,14 +806,21 @@
         markers += `<circle cx="${x(idx)}" cy="${y(v)}" r="2.5" fill="${s.color}"/>`
       }
     }
-    const cursor = document.getElementById('cursor')
-    if (cursor) cursor.innerHTML = `<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M${x(idx)} 8V${h - 32}"/>${markers}`
-    $('tip').innerHTML = tip
-    $('tip').hidden = false
-    $('tip').style.left = Math.max(0, Math.min(w - $('tip').offsetWidth, x(idx) > w / 2 ? x(idx) - $('tip').offsetWidth - 11 : x(idx) + 11)) + 'px'
-    $('tip').style.top = '4%'
-    document.querySelectorAll('.heat .lit').forEach(cell => cell.classList.remove('lit'))
-    document.querySelectorAll(`.heat [data-h="${idx}"]`).forEach(cell => cell.classList.add('lit'))
+    if (state.cursor) state.cursor.innerHTML = `<path stroke="#8ca5b4" stroke-dasharray="4 3" d="M${x(idx)} 8V${h - 32}"/>${markers}`
+    const tipEl = $('tip')
+    tipEl.innerHTML = tip
+    tipEl.hidden = false
+    let tipWidth = state.tipWidths.get(idx)
+    if (tipWidth === undefined) {
+      tipWidth = tipEl.offsetWidth
+      state.tipWidths.set(idx, tipWidth)
+    }
+    tipEl.style.left = Math.max(0, Math.min(w - tipWidth, x(idx) > w / 2 ? x(idx) - tipWidth - 11 : x(idx) + 11)) + 'px'
+    tipEl.style.top = '4%'
+    for (const cell of state.litHeat) cell.classList.remove('lit')
+    const lit = state.heatByHour.get(idx) || []
+    for (const cell of lit) cell.classList.add('lit')
+    state.litHeat = lit
   }
 
   function renderCenter() {
@@ -872,6 +896,18 @@
       : '本机 WindDesk 服务 · 历史/实时分离 · 演示仅遮罩显示'
   }
 
+  function indexHeatCells() {
+    state.heatByHour = new Map()
+    state.litHeat = []
+    state.hoverIdx = -1
+    $('matrix').querySelectorAll('.heat i[data-h]').forEach(cell => {
+      const h = Number(cell.dataset.h)
+      const list = state.heatByHour.get(h)
+      if (list) list.push(cell)
+      else state.heatByHour.set(h, [cell])
+    })
+  }
+
   function renderMatrix() {
     if (!state.replay || state.mode !== 'replay') {
       const values = state.series.find(s => !s.hidden)?.values || []
@@ -889,6 +925,7 @@
       })
       html += '</div><p id="read">悬停色块查看逐小时数值</p>'
       $('matrix').innerHTML = html
+      indexHeatCells()
       return
     }
     const dates = Object.keys(state.replay).sort().filter(d => d <= (state.date || '9999')).slice(-7)
@@ -915,6 +952,7 @@
     }
     html += '</div><p id="read">最近 ' + rows.length + ' 个验证日 · 点击/悬停色块查看小时绝对误差 · 单位 MW</p>'
     $('matrix').innerHTML = html
+    indexHeatCells()
     const grid = $('matrix').querySelector('.heat')
     grid.onpointermove = grid.onpointerdown = event => {
       if (event.target.dataset.info) $('read').textContent = event.target.dataset.info

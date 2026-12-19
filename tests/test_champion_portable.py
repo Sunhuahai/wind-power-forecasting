@@ -177,3 +177,58 @@ def test_simulated_live_v7_causal_input_matches_frozen_issue_without_future(tmp_
     assert joined.height == frozen.height == live.height == 240
     diff = joined.select((pl.col("prediction_kw_right") - pl.col("prediction_kw")).abs().max()).item()
     assert diff < 0.002
+
+
+@pytest.mark.skipif(not (ARTIFACT / "weights.npz").is_file() or not INPUT.is_file(),
+                    reason="local exported V7 portable artifact not present")
+def test_portable_cache_singleflight_and_content_invalidation(tmp_path, monkeypatch):
+    import shutil
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    portable._clear_caches()
+    artifact = tmp_path / "artifact"
+    shutil.copytree(ARTIFACT, artifact)
+    input_path = artifact / "input_validation_slice.npz"
+    calls = []
+    original_forward = portable._forward_ultra_numpy
+
+    def slow_forward(*args, **kwargs):
+        calls.append(threading.get_ident())
+        time.sleep(0.05)
+        return original_forward(*args, **kwargs)
+
+    monkeypatch.setattr(portable, "_forward_ultra_numpy", slow_forward)
+    outputs = [tmp_path / f"out-{index}.csv" for index in range(4)]
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            summaries = list(pool.map(
+                lambda output: portable.predict_artifact(artifact, input_path, output),
+                outputs,
+            ))
+        assert len(calls) == 1
+        payloads = [output.read_bytes() for output in outputs]
+        assert payloads[0] and all(payload == payloads[0] for payload in payloads)
+        assert all(summary["rows"] == 34560 for summary in summaries)
+        portable.predict_artifact(artifact, input_path, tmp_path / "again.csv")
+        assert len(calls) == 1
+
+        with np.load(input_path, allow_pickle=False) as data:
+            arrays = {name: np.array(data[name], copy=True) for name in data.files}
+        power = arrays["power"].astype(np.float64).copy()
+        finite = np.isfinite(power)
+        power[finite] *= 0.9
+        arrays["power"] = power
+        changed = artifact / "changed_input.npz"
+        np.savez_compressed(changed, **arrays)
+        changed_summary = portable.predict_artifact(artifact, changed, tmp_path / "changed.csv")
+        assert len(calls) == 2 and changed_summary["rows"] == 34560
+        assert (tmp_path / "changed.csv").read_bytes() != payloads[0]
+
+        metadata = artifact / "metadata.json"
+        metadata.write_text(metadata.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="校验失败"):
+            portable.verify_artifact(artifact)
+    finally:
+        portable._clear_caches()

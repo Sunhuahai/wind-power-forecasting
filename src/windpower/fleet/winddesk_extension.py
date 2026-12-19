@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import threading
 import uuid
+from collections import OrderedDict
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -18,6 +19,45 @@ from .wind_inference import BJ, predict
 
 _JOBS: dict[str, dict] = {}
 _JOB_LOCK = threading.Lock()
+_MAX_JOBS = 64
+_REPLAY_LOCK = threading.RLock()
+_REPLAY_CACHE: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
+_MAX_REPLAY_FILES = 4
+_CATALOG_LOCK = threading.RLock()
+_CATALOG_CACHE: tuple[tuple, dict] | None = None
+
+
+def _prune_jobs() -> None:
+    """Bound finished job records so long-lived sidecars do not leak memory."""
+    if len(_JOBS) <= _MAX_JOBS:
+        return
+    for job_id in list(_JOBS):
+        if len(_JOBS) <= _MAX_JOBS:
+            break
+        if _JOBS[job_id].get("state") in ("done", "error"):
+            _JOBS.pop(job_id, None)
+
+
+def _replay_payload(directory: Path, task: str, lead: int):
+    path = directory / f"{task}.json"
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                 getattr(stat, "st_ino", 0), getattr(stat, "st_dev", 0))
+    key = str(path.resolve())
+    with _REPLAY_LOCK:
+        entry = _REPLAY_CACHE.get(key)
+        if entry is not None and entry[0] == signature:
+            _REPLAY_CACHE.move_to_end(key)
+            data = entry[1]
+        else:
+            data = json.loads(path.read_bytes())
+            _REPLAY_CACHE[key] = (signature, data)
+            _REPLAY_CACHE.move_to_end(key)
+            while len(_REPLAY_CACHE) > _MAX_REPLAY_FILES:
+                _REPLAY_CACHE.popitem(last=False)
+    if str(lead) not in data:
+        raise ValueError("提前量超出范围")
+    return data[str(lead)]
 
 
 def _json(value):
@@ -92,13 +132,23 @@ def champion_status():
 
 
 def _packaged_catalog() -> dict:
+    global _CATALOG_CACHE
     path = Path(__file__).with_name("champion_catalog.json")
     if not path.is_file():
         return {}
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                 getattr(stat, "st_ino", 0), getattr(stat, "st_dev", 0))
+    with _CATALOG_LOCK:
+        if _CATALOG_CACHE is not None and _CATALOG_CACHE[0] == signature:
+            return _CATALOG_CACHE[1]
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE = (signature, data)
+    return data
 
 
 def _portable_module():
@@ -117,33 +167,46 @@ def _portable_module():
 def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 60,
                      *, live_issue: bool = False) -> dict:
     import csv
-    from datetime import datetime
     lead = lead_minutes if task == "ultra_short" else (4 if task == "medium_term" else 0)
-    by_time = {}
+    by_time: dict[str, float] = {}
     with path.open(encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if not live_issue and int(row["lead"]) != lead:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header is None:
+            raise ValueError("空预测文件")
+        try:
+            col_valid = header.index("valid_at")
+            col_lead = header.index("lead")
+            col_pred = header.index("prediction_kw")
+        except ValueError as exc:
+            raise ValueError("预测文件表头不完整") from exc
+        width = len(header)
+        wanted = None if live_issue else str(lead)
+        for row in reader:
+            if len(row) != width:
                 continue
-            stamp = datetime.strptime(row["valid_at"], "%Y-%m-%d %H:%M:%S")
-            by_time[stamp] = by_time.get(stamp, 0.0) + float(row["prediction_kw"])
+            if wanted is not None and row[col_lead] != wanted:
+                continue
+            stamp = row[col_valid]
+            by_time[stamp] = by_time.get(stamp, 0.0) + float(row[col_pred])
     stamps = sorted(by_time)
     if task == "ultra_short" and live_issue:
         return {"aggregation": "future_24_steps",
-                "labels": [s.strftime("%H:%M") for s in stamps],
+                "labels": [s[11:16] for s in stamps],
                 "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
                 "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
     if task == "ultra_short":
-        return {"lead_minutes": lead, "labels": [s.strftime("%H:%M") for s in stamps],
+        return {"lead_minutes": lead, "labels": [s[11:16] for s in stamps],
                 "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
                 "note": "十机合计，可携带权重在验证输入切片上的实际新推理"}
-    hourly = {}
+    hourly: dict[str, list[float]] = {}
     for stamp in stamps:
-        hour = stamp.replace(minute=0, second=0, microsecond=0)
+        hour = stamp[:13]
         hourly.setdefault(hour, []).append(by_time[stamp])
     hours = sorted(hourly)
     return {"lead": lead, "aggregation": "hourly_mean",
-            "labels": [s.strftime("%H:%M") for s in hours],
-            "values_mw": [round(sum(hourly[s]) / len(hourly[s]) / 1000.0, 4) for s in hours],
+            "labels": [h[11:13] + ":00" for h in hours],
+            "values_mw": [round(sum(hourly[h]) / len(hourly[h]) / 1000.0, 4) for h in hours],
             "unit": "MW", "note": "十机合计小时均值，可携带权重在验证输入切片上的实际新推理"}
 
 
@@ -166,6 +229,7 @@ def _start_champion_infer(params: dict):
         with _JOB_LOCK:
             _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(),
                              "out_dir": str(out_dir), "mode": "portable_db_free"}
+            _prune_jobs()
         def run():
             with _JOB_LOCK:
                 _JOBS[job_id]["state"] = "running"
@@ -200,6 +264,7 @@ def _start_champion_infer(params: dict):
     with _JOB_LOCK:
         _JOBS[job_id] = {"state": "queued", "task": task, "target_day": target.isoformat(),
                          "out_dir": str(out_dir), "mode": "portable_db_free"}
+        _prune_jobs()
     def run_packaged():
         with _JOB_LOCK:
             _JOBS[job_id]["state"] = "running"
@@ -265,10 +330,7 @@ def dispatch(directory: Path, workspace: Path, params: dict):
         lead = params["lead"]
         if task not in ("day", "medium", "ultra") or type(lead) is not int:
             raise ValueError("任务或提前量错误")
-        data = json.loads((directory / f"{task}.json").read_bytes())
-        if str(lead) not in data:
-            raise ValueError("提前量超出范围")
-        return data[str(lead)]
+        return _replay_payload(directory, task, lead)
     if action == "launch":
         return launch_desktop(directory)
     with closing(sqlite3.connect(workspace / "wind-atlas.sqlite3")) as db, db:

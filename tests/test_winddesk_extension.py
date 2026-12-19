@@ -61,3 +61,42 @@ def test_desktop_launch_reports_missing_bundle(tmp_path):
     with pytest.raises(ValueError, match="WindAtlas"):
         ext.dispatch(tmp_path / "atlas", tmp_path, {"action": "launch"})
     assert not (tmp_path / "wind-atlas.sqlite3").exists()
+
+
+def test_series_from_csv_lead_filter_and_live_aggregation(tmp_path):
+    from windpower.fleet import winddesk_extension as ext
+
+    headers = "turbine,valid_at,lead,prediction_kw\r\n"
+    rows = [
+        "F01,2025-10-20 00:10:00,60,1000\r\n",
+        "F02,2025-10-20 00:10:00,60,2000\r\n",
+        "F01,2025-10-20 00:10:00,10,5000\r\n",
+        "F01,2025-10-20 00:20:00,60,4000\r\n",
+        "F02,2025-10-20 00:20:00,60,4000\r\n",
+    ]
+    path = tmp_path / "fixed.csv"
+    path.write_text(headers + "".join(rows), encoding="utf-8")
+    fixed = ext._series_from_csv(path, task="ultra_short", lead_minutes=60)
+    assert fixed["lead_minutes"] == 60
+    assert fixed["labels"] == ["00:10", "00:20"]
+    assert fixed["values_mw"] == [3.0, 8.0]
+    live = ext._series_from_csv(path, task="ultra_short", lead_minutes=60, live_issue=True)
+    assert live["aggregation"] == "future_24_steps"
+    assert live["labels"] == ["00:10", "00:20"]
+    assert live["values_mw"] == [8.0, 8.0]
+
+    medium_rows = [
+        "F01,2026-04-19 00:00:00,4,1000\r\n",
+        "F02,2026-04-19 00:00:00,4,2000\r\n",
+        "F01,2026-04-19 00:30:00,4,2500\r\n",
+        "F02,2026-04-19 00:30:00,4,2500\r\n",
+        "F01,2026-04-19 01:10:00,4,1000\r\n",
+        "F02,2026-04-19 01:10:00,4,1000\r\n",
+        "F01,2026-04-19 00:00:00,5,9999\r\n",
+    ]
+    medium = tmp_path / "medium.csv"
+    medium.write_text(headers + "".join(medium_rows), encoding="utf-8")
+    hourly = ext._series_from_csv(medium, task="medium_term", lead_minutes=4)
+    assert hourly["lead"] == 4 and hourly["aggregation"] == "hourly_mean"
+    assert hourly["labels"] == ["00:00", "01:00"]
+    assert hourly["values_mw"] == [4.0, 2.0]

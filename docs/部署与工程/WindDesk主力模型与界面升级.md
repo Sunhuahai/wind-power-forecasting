@@ -127,3 +127,10 @@ uv run python scripts/package_winddesk_champion.py
 - `uv run pytest -q`：477 passed、36 skipped；`uv run python scripts/check_repository.py`：exit 0；`src/windpower/fleet/desktop`：`cargo fmt -- --check` 与 `cargo test --offline --locked` 10 passed。
 - Playwright 复核（打包 candidate + 模拟 packaged fallback）：WebStyle 的 V38/V33 预测试算均显示“可携带主力推理完成”，超短期 2025-10-21 模拟实时起报显示“未来 24 步、无未来实测”；OriginalStyle 原位面板完成 V7 模拟起报、V38 与 V33 运行并显示最大差；1366×768、1093×614、911×512 控制台错误 0、失败请求 0、横向溢出 0、脱敏文本无真实站名/机号/坐标。新增截图：`runs/winddesk15/screenshots/compare-web-dayahead-portable-1366x768.png`、`compare-web-medium-portable-1366x768.png`、`compare-web-ultra-live-1366x768.png`、`compare-original-ultra-live-1366x768.png`、`compare-original-dayahead-portable-1366x768.png`。
 - 边界：仍为 Linux 交叉构建/验证，未在 Windows 真机启动验收；未接入现场实时 SCADA 生产新日期；V38/V33 当前只导出目标验证日 2026-04-19 的固定切片（V33 含 7 个提前日），换目标日需重跑导出脚本；未生成 ONNX。
+
+## 10. 性能与代码整理（2026-12-20 追加）
+
+- 以 `3f0acd9` 为优化前基线，按同机、同数据、同视口（1366×768）和同一打包 candidate fallback 做 3 次复测取中位数：V7/V38/V33 首次推理分别约 400/497/1869 ms → 96/159/526 ms，重复推理命中内容寻址缓存约 8–14 ms，4 路混合并发 3.05 s → 27 ms，8 路回放并发 214 ms → 23 ms；两版 Tauri ZIP 各约减少 8 MB（约 -6%）。原版风格首屏 JS 堆 203 MB → 84 MB、冷启动约 454 ms → 271 ms；风迹风格图表悬停 120 次事件 20.7 ms → 10.2 ms、任务切换 57 ms → 50 ms。
+- 逐点核对保持相同 validation 样本与 `test_unlocked=false`：优化前后最大差 V7 固定 0.001221 kW、V7 模拟实时 0.000475 kW、V38 0.000046 kW、V33 0.000154 kW，均在既有测试阈值内；报告与复现命令见 `docs/部署与工程/WindDesk性能与代码整理基准.md`。
+- 新增新命名包（保留旧包不覆盖）：`WindDesk-Tauri-OriginalStyle-win-x64-Perf.zip`、`WindDesk-Tauri-WebStyle-win-x64-Perf.zip`、`WindDesk-Champion-compat-win-x64-Perf.zip`、`WindDesk-Champion-source-Perf.zip`；实际 SHA-256 与 `SOURCE_COMMIT` 以最终构建的 `runs/winddesk15/champion_package/package-report.json` 为准。
+- 仍为 Linux 交叉构建与 Linux Chromium 等效验证，未在 Windows 真机启动/计时；V38/V33 固定验证日、未接入生产实时 SCADA、未生成 ONNX 的边界不变。已知取舍：常驻 RSS 约 +11 MB（有界 LRU 缓存），风迹首屏 JS 堆约 +0.6 MB（热力/竞态状态）。

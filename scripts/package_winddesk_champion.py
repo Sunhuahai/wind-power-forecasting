@@ -21,6 +21,8 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 STAMP = (2026, 12, 19, 0, 0, 0)
 PRIVATE_MARKERS = (b"/" + b"home/", b"/" + b"Users/", b"postgres" + b"ql://", b"windpower" + b"_local", b"PRIVATE " + b"KEY")
 
@@ -86,14 +88,24 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     shutil.copyfile(ROOT / "src/windpower/fleet/champion_portable.py", atlas / "champion_portable.py")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.js", destination / "web/atlas.js")
     shutil.copyfile(ROOT / "deploy/winddesk/atlas.css", destination / "web/atlas.css")
-    # Original-style UI: pristine WindDesk 1.5 index/app plus compact in-place champion panel.
+    # Original-style UI: pristine WindDesk 1.5 plus compact in-place champion panel
+    # and lazy/binary asset loading for faster start-up and lower memory.
     for source_name, target_name in (
         ("ui-original/index.html", "index.html"),
         ("ui-original/app.js", "app.js"),
+        ("ui-original/engine.js", "engine.js"),
+        ("ui-original/ui.js", "ui.js"),
+        ("ui-original/records.js", "records.js"),
+        ("ui-original/live.js", "live.js"),
         ("ui-original/champion-inline.js", "champion-inline.js"),
         ("ui-original/champion-inline.css", "champion-inline.css"),
+        ("server.py", "server.py"),
     ):
-        shutil.copyfile(ROOT / "deploy/winddesk" / source_name, destination / "web" / target_name)
+        source_path = ROOT / "deploy/winddesk" / source_name
+        target_path = destination / ("server.py" if target_name == "server.py" else "web/" + target_name)
+        shutil.copyfile(source_path, target_path)
+    from scripts.prepare_winddesk_web_assets import prepare as prepare_web_assets
+    prepare_web_assets(destination)
     # Web/Atlas-style UI: black avionics three-column layout reusing fleet-dashboard assets.
     for source_name, target_name in (
         ("ui-atlas/atlas.html", "atlas.html"),
@@ -231,12 +243,20 @@ def source_files(commit: str) -> dict[str, bytes]:
         "scripts/package_winddesk_champion.py",
         "scripts/build_winddesk_extension.py",
         "scripts/package_winddesk_desktop.py",
+        "scripts/benchmark_winddesk.py",
+        "scripts/prepare_winddesk_web_assets.py",
+        "docs/部署与工程/WindDesk性能与代码整理基准.md",
         "deploy/winddesk/atlas.js",
         "deploy/winddesk/atlas.css",
         "deploy/winddesk/ui-original/index.html",
         "deploy/winddesk/ui-original/app.js",
+        "deploy/winddesk/ui-original/engine.js",
+        "deploy/winddesk/ui-original/ui.js",
+        "deploy/winddesk/ui-original/records.js",
+        "deploy/winddesk/ui-original/live.js",
         "deploy/winddesk/ui-original/champion-inline.js",
         "deploy/winddesk/ui-original/champion-inline.css",
+        "deploy/winddesk/server.py",
         "deploy/winddesk/ui-atlas/atlas.html",
         "deploy/winddesk/ui-atlas/atlas-app.js",
         "deploy/winddesk/ui-atlas/atlas-instruments.js",
@@ -313,7 +333,7 @@ def build(args) -> dict:
 主力模型新数据推理需要项目环境、授权训练/验证归档和 PyTorch sidecar；缺少时会明确显示降级原因并回退原软件模型，不伪造概率或精度。
 """.encode("utf-8-sig")
     win = write_zip(
-        out / "WindDesk-Champion-compat-win-x64.zip",
+        out / "WindDesk-Champion-compat-win-x64-Perf.zip",
         "WindDesk-Champion",
         {
             "WindDesk-Champion.exe": exe.read_bytes(),
@@ -323,7 +343,7 @@ def build(args) -> dict:
         },
         {"WindDesk-Champion.exe": 0o755},
     )
-    source = write_zip(out / "WindDesk-Champion-source.zip", "WindDesk-Champion-source", source_files(commit))
+    source = write_zip(out / "WindDesk-Champion-source-Perf.zip", "WindDesk-Champion-source", source_files(commit))
     tauri_result = None
     tauri_exe = args.tauri_exe if args.tauri_exe else Path("runs/winddesk15/cross/target-tauri/x86_64-pc-windows-gnu/release/winddesk-champion.exe")
     webview = args.webview2_dll if args.webview2_dll else Path(
@@ -338,7 +358,7 @@ def build(args) -> dict:
             "WebView2Loader.dll": webview.read_bytes(),
         }
         variants = {
-            "WindDesk-Tauri-OriginalStyle-win-x64": ("WindDesk-Tauri-OriginalStyle", {
+            "WindDesk-Tauri-OriginalStyle-win-x64-Perf": ("WindDesk-Tauri-OriginalStyle", {
                 "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 增强版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包
@@ -348,7 +368,7 @@ def build(args) -> dict:
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """.encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-Perf": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",

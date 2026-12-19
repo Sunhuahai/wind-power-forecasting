@@ -233,10 +233,11 @@
     render()
   }
 
-  function poll() {
+  function poll(delay = 60) {
     clearTimeout(state.timer)
     if (!state.job?.job_id) return
     state.timer = setTimeout(async () => {
+      let retry = false
       try {
         state.job = await call({action:'champion_job', job_id:state.job.job_id})
         if (state.job.state === 'done') {
@@ -250,10 +251,11 @@
           }
         } else if (state.job.state === 'error') {
           state.error = state.job.error || '推理失败'; state.notice = ''
-        } else poll()
+        } else retry = true
       } catch (e) { state.error = e.message; state.notice = '' }
       render()
-    }, 1200)
+      if (retry) poll(Math.min(300, Math.max(100, Math.round(delay * 1.5))))
+    }, delay)
   }
 
   async function init() {

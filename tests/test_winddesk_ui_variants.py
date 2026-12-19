@@ -34,3 +34,30 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     # The old Tauri package name is preserved (never overwritten by the new variants).
     assert 'out / "WindDesk-Tauri-win-x64.zip"' not in package
     assert "旗开风电场" not in original_html + original_js + web_js + web_html
+
+
+def test_prepare_web_assets_splits_binary_and_is_idempotent(tmp_path):
+    import base64
+    import json
+    import struct
+
+    from scripts.prepare_winddesk_web_assets import prepare
+
+    web = tmp_path / "web"
+    web.mkdir()
+    raw1 = struct.pack("<ff", 1.5, -2.25)
+    raw2 = struct.pack("<ff", 3.0, 4.5)
+    data = {
+        "F01": {"times": ["t1", "t2"], "x": base64.b64encode(raw1 + raw2).decode(), "a": [[1, 2]]},
+        "cluster": {"times": ["t1", "t2"], "x": base64.b64encode(raw2).decode(), "a": [[3, 4]]},
+    }
+    (web / "ultra-data.js").write_text("const samples=" + json.dumps(data) + ";", encoding="utf-8")
+    info = prepare(tmp_path)
+    assert info["prepared"] is True and info["files"] == 2
+    assert (web / "data/ultra-x/F01.f32").read_bytes() == raw1 + raw2
+    assert (web / "data/ultra-x/cluster.f32").read_bytes() == raw2
+    core = (web / "ultra-data.js").read_text(encoding="utf-8")
+    assert core.startswith("const samples={")
+    parsed = json.loads(core[len("const samples="):-1])
+    assert "x" not in parsed["F01"] and parsed["F01"]["a"] == [[1, 2]]
+    assert prepare(tmp_path)["prepared"] is False

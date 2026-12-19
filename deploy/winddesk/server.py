@@ -1,0 +1,325 @@
+"""WindDesk localhost launcher. CSV pipeline with pandas and NumPy."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import webbrowser
+import threading
+import logging
+from recovery import Safety
+import automation,guangxi
+import ingest
+import features
+import runs
+import operations
+import reports
+from atlas import winddesk_extension
+from predictor import digest
+
+UPLOAD = threading.RLock()
+SAFETY = None
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / 'web'
+DB = Path(os.environ.get('LOCALAPPDATA', str(ROOT))) / 'WindDesk-Atlas' / 'workspace.sqlite3'
+ASSETS = {p.name: p for p in WEB.iterdir() if p.suffix in {'.html', '.js', '.css', '.svg'}}
+STATIC_MIME = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.svg':'image/svg+xml',
+               '.f32':'application/octet-stream'}
+DEFAULT = {'theme':'light','task':'ultra','compare':False}
+
+
+def static_asset(path_name):
+    if path_name in ('', '/'):
+        path_name = '/index.html'
+    clean = path_name[1:] if path_name.startswith('/') else path_name
+    if '/' in clean:
+        parts = clean.split('/')
+        if (len(parts) == 3 and parts[0] == 'data' and parts[1] == 'ultra-x'
+                and parts[2].endswith('.f32')
+                and all(c.isalnum() or c in '_-' for c in parts[2][:-4])):
+            candidate = WEB / parts[0] / parts[1] / parts[2]
+        else:
+            return None
+    else:
+        candidate = ASSETS.get(clean)
+        if (candidate is None and clean and '.' in clean
+                and all(c.isalnum() or c in '_.-' for c in clean)):
+            candidate = WEB / clean
+    if candidate is None:
+        return None
+    try:
+        candidate.resolve().relative_to(WEB.resolve())
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+def init():
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(DB)) as db, db:
+        ingest.init(db)
+        runs.init(db)
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS turbines(id TEXT PRIMARY KEY, rated_kw INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, prefs TEXT NOT NULL);
+        """)
+        db.executemany('INSERT OR IGNORE INTO turbines VALUES (?,?)',
+                       [(f'F{i:02}',5000 if i in (8,12) else 5270)
+                        for i in (1,2,5,6,8,11,12,13,14,15)])
+        db.execute('INSERT OR IGNORE INTO settings VALUES(1,?)',(json.dumps(DEFAULT),))
+
+
+def entitlements():
+    # Replace with verified licensing policy before commercial release.
+    return dict(mode='review', features=['dashboard','forecast','analysis','auto','gx','stage15','month14','lab','units','data','models','settings'])
+
+
+def workspace():
+    with closing(sqlite3.connect(DB)) as db:
+        return dict(station='旗开风电场', version='1.5',demo=DB.parent.name=='WindDesk-Atlas-History', access=entitlements(),
+                    turbines=dict(db.execute('SELECT id,rated_kw FROM turbines ORDER BY id')),
+                    prefs=json.loads(db.execute('SELECT prefs FROM settings WHERE id=1').fetchone()[0]))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def allowed(self):
+        return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
+
+    def start(self, mime, size):
+        self.send_response(200)
+        self.send_header('Content-Type',mime)
+        self.send_header('Content-Length',str(size))
+        self.send_header('Cache-Control','no-cache')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.end_headers()
+
+    def reply(self, obj):
+        data=json.dumps(obj).encode()
+        self.start('application/json',len(data))
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not self.allowed():
+            return self.send_error(403)
+        if self.path == '/api/auto':
+            with UPLOAD:
+                return self.reply(worker.status())
+        if self.path == '/api/safety':
+            with UPLOAD:
+                return self.reply(dict(items=SAFETY.catalogue(),notice=SAFETY.notice))
+        if self.path == '/api/workspace':
+            return self.reply(workspace())
+        if self.path == '/api/registry':
+            with closing(sqlite3.connect(DB,timeout=30)) as db:
+                return self.reply(dict(packages=runs.catalogue(db),history=runs.history(db),suggest=operations.suggest(db)))
+        if self.path == '/api/inventory':
+            with closing(sqlite3.connect(DB,timeout=30)) as db:
+                return self.reply(ingest.inventory(db))
+        path=static_asset(self.path)
+        if not path:
+            return self.send_error(404)
+        stat=path.stat()
+        etag=f'"{stat.st_size:x}-{stat.st_mtime_ns:x}"'
+        if self.headers.get('If-None-Match')==etag:
+            self.send_response(304)
+            self.send_header('ETag',etag)
+            self.send_header('Cache-Control','no-cache')
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header('Content-Type',STATIC_MIME[path.suffix])
+        self.send_header('Content-Length',str(stat.st_size))
+        self.send_header('Cache-Control','no-cache')
+        self.send_header('ETag',etag)
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.end_headers()
+        with path.open('rb') as src:
+            shutil.copyfileobj(src,self.wfile,256*1024)
+
+    def do_POST(self):
+        self.connection.settimeout(90)
+        if self.path == '/api/atlas':
+            return self.atlas_post()
+        with UPLOAD:
+            if getattr(self.server,'stopping',False):
+                return self.send_error(503)
+            return self.post()
+
+    def atlas_post(self):
+        if not self.allowed() or self.headers.get('Origin') != 'http://' + self.headers.get('Host', ''):
+            return self.send_error(403)
+        if self.headers.get_content_type() != 'application/json':
+            return self.send_error(415)
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+            if not 0 < size <= 32768:
+                raise ValueError('空文件或大小超限')
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError('文件传输不完整')
+            params = json.loads(data)
+            if getattr(self.server, 'stopping', False):
+                return self.send_error(503)
+            action = params.get('action') if isinstance(params, dict) else None
+            if action in ('replay', 'champions', 'champion_infer', 'champion_job', 'launch'):
+                return self.reply(winddesk_extension.dispatch(ROOT / 'atlas', DB.parent, params))
+            with UPLOAD:
+                return self.reply(winddesk_extension.dispatch(ROOT / 'atlas', DB.parent, params))
+        except (ValueError, KeyError, TypeError, OverflowError, AttributeError, RecursionError) as e:
+            return self.reply({'error': str(e)[:230]})
+        except sqlite3.Error:
+            return self.reply({'error': '本机数据库写入或读取失败，请检查磁盘空间、权限及占用情况'})
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return self.reply({'error': '处理失败，请检查文件格式和启动窗口的详细信息'})
+
+    def post(self):
+        if not self.allowed() or self.headers.get('Origin')!='http://'+self.headers.get('Host',''):
+            return self.send_error(403)
+        if self.path in ('/api/auto','/api/gx'):
+            try:
+                size=int(self.headers.get('Content-Length',0))
+                if self.headers.get_content_type()!='application/json' or not 0<size<=8192:
+                    return self.send_error(400)
+                p=json.loads(self.rfile.read(size))
+                if not isinstance(p,dict):raise ValueError('参数错误')
+                if self.path=='/api/auto':return self.reply(worker.control(p))
+                with closing(sqlite3.connect(DB)) as db:return self.reply(guangxi.evaluate(db,p))
+            except (ValueError,TypeError,KeyError,sqlite3.Error,OverflowError) as e:
+                return self.reply(dict(error=str(e)))
+        if self.path in ('/api/backup','/api/restore','/api/shutdown'):
+            if self.headers.get_content_type()!='application/json':
+                return self.send_error(415)
+            try:
+                self.connection.settimeout(15)
+                size=int(self.headers.get('Content-Length',0))
+                if not 0<size<=512:
+                    return self.send_error(400)
+                params=json.loads(self.rfile.read(size))
+                with UPLOAD, closing(sqlite3.connect(DB)) as db:
+                    if self.path=='/api/backup':
+                        return self.reply(dict(id=SAFETY.save(db,'manual')))
+                    if self.path=='/api/restore':
+                        before=SAFETY.restore(db,params['id'])
+                        worker.load(db)
+                        worker.s['enabled']=False
+                        worker.save(db)
+                        return self.reply(dict(before=before))
+                    SAFETY.save(db,'exit')
+                    worker.stop.set()
+                    self.server.stopping=True
+                    threading.Thread(target=self.server.shutdown).start()
+                    return self.reply(dict(ok=True))
+            except (KeyError,TypeError,ValueError) as e:
+                return self.reply(dict(error=str(e)))
+            except (OSError,sqlite3.Error):
+                logging.exception('Snapshot operation failed')
+                return self.reply(dict(error='操作失败，请检查备份文件、可用空间及写入权限。'))
+        if self.path in ('/api/ingest','/api/features','/api/register','/api/report','/api/execute','/api/package','/api/run','/api/result','/api/snapshot','/api/activate'):
+            upload=self.path=='/api/ingest'
+            mime='application/octet-stream' if upload else 'application/json'
+            if self.headers.get_content_type()!=mime:
+                return self.send_error(415)
+            try:
+                size=int(self.headers.get('Content-Length',0))
+                if not 0<size<=(128*1024**2 if upload else 24*1024**2 if self.path=='/api/register' else 1024):
+                    raise ValueError('空文件或大小超限')
+                self.connection.settimeout(90)
+                with UPLOAD, closing(sqlite3.connect(DB,timeout=30)) as db:
+                    data=self.rfile.read(size)
+                    if len(data)!=size:
+                        raise ValueError('文件传输不完整')
+                    if upload:
+                        result=ingest.ingest(db,data)
+                    else:
+                        params=json.loads(data)
+                        if self.path=='/api/execute':
+                            return operations.stream(self,db,params)
+                        if self.path=='/api/report':
+                            with db:
+                                db.execute('BEGIN')
+                                data=reports.export(db,params['ids'],params['target'])
+                            self.start('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',len(data))
+                            return self.wfile.write(data)
+                        if self.path=='/api/features':
+                            result=features.build(db,params['task'],params['when'])
+                            result['input_hash']=digest(result['input'])
+                        else:
+                            result=runs.dispatch(db,self.path,params)
+                return self.reply(result)
+            except (ValueError,KeyError,TypeError,OverflowError,AttributeError,RecursionError) as e:
+                return self.reply({'error':str(e)[:230]})
+            except sqlite3.Error:
+                return self.reply({'error':'本机数据库写入或读取失败，请检查磁盘空间、权限及占用情况'})
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                return self.reply({'error':'处理失败，请检查文件格式和启动窗口的详细信息'})
+        if self.path!='/api/settings' or self.headers.get_content_type()!='application/json':
+            return self.send_error(403)
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<=512:
+                raise ValueError
+            v=json.loads(self.rfile.read(size))
+            if (not isinstance(v,dict) or v.keys()!=DEFAULT.keys() or v['theme'] not in ('dark','light')
+                    or v['task'] not in ('ultra','day') or type(v['compare']) is not bool):
+                raise ValueError
+        except ValueError:
+            return self.send_error(400)
+        with closing(sqlite3.connect(DB)) as db, db:
+            db.execute('UPDATE settings SET prefs=? WHERE id=1',(json.dumps(v),))
+        self.reply(v)
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--no-browser',action='store_true')
+    parser.add_argument('--port',type=int,default=0)
+    parser.add_argument('--demo',action='store_true')
+    args=parser.parse_args()
+    if args.demo:
+        DB=DB.parent.parent/'WindDesk-Atlas-History'/DB.name
+    SAFETY=Safety(DB)
+    logging.basicConfig(filename=DB.parent/'winddesk.log',encoding='utf8',level=logging.INFO,
+                        format='%(asctime)s %(levelname)s %(message)s')
+    had_workspace = DB.exists()
+    SAFETY.begin()
+    if args.demo and not DB.exists():
+        seed=ROOT/'demo12.seed'
+        if not seed.exists():
+            seed=ROOT/'build'/'demo12.seed'
+        tmp=DB.with_suffix('.part')
+        shutil.copyfile(seed,tmp)
+        tmp.rename(DB)
+    init()
+    worker=automation.Worker(DB,UPLOAD,args.demo)
+    if had_workspace:
+        SAFETY.auto('auto')
+    with ThreadingHTTPServer(('127.0.0.1',args.port),Handler) as http:
+        threading.Thread(target=worker.loop,daemon=True).start()
+        url=f'http://127.0.0.1:{http.server_port}/'
+        print('WindDesk V1.5  '+url+'   Ctrl+C to stop',flush=True)
+        if not args.no_browser:
+            try:
+                os.startfile(url)
+            except (AttributeError,OSError):
+                webbrowser.open(url)
+        try:
+            http.serve_forever()
+        except KeyboardInterrupt:
+            with UPLOAD:
+                worker.stop.set()
+                http.stopping=True
+                SAFETY.auto('exit')
+        SAFETY.finish()
+
