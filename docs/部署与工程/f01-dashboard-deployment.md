@@ -1,7 +1,7 @@
 ---
 title: F01 结果仪表盘 · 腾讯云部署说明
 type: deployment
-status: deployed-public-basic-auth-active
+status: superseded
 created: 2026-11-21
 week: 2026-W47
 server: tencent（49.233.91.122，Ubuntu 24.04，Caddy）
@@ -9,6 +9,8 @@ tags: [风电功率预测, F01, 可视化, 部署]
 ---
 
 # F01 结果仪表盘 · 腾讯云部署说明
+
+> 2026-12-19 起，原网址已切换为[十机气象与功率演示](十机气象演示.md)。以下部署步骤仅供历史核对，请勿覆盖当前站点。
 
 ## 一页结论
 

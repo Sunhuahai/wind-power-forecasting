@@ -39,7 +39,7 @@
 - 首轮结果：[F01 首轮基线](研究记录/f01-baseline-first-round.md)（验证集 + 一次性测试评分，2026-11-22）
 - 阶段汇报：[已归档的 30 页 PPTX](研究记录/风电功率预测项目汇报_详版_2026-11-26.pptx)
 - 机器可读：`configs/f01_experiment.json` · `artifacts/f01/`
-- 结果展示：[F01 仪表盘（腾讯云）](部署与工程/f01-dashboard-deployment.md) · 重新生成 `uv run python scripts/build_dashboard.py`
+- 结果展示：[广西十机气象与功率演示（腾讯云）](部署与工程/十机气象演示.md) · [旧版 F01 部署记录（已替换）](部署与工程/f01-dashboard-deployment.md)
 
 - 次日对照：[F01 区域 NWP 验证](研究记录/f01-regional-nwp-replay.md)。
 

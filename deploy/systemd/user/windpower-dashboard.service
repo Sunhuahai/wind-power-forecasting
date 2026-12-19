@@ -1,0 +1,9 @@
+[Unit]
+Description=同步广西十机气象与验证集摘要至腾讯云
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/wind-power-forecasting
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ExecStart=/usr/bin/bash scripts/publish_fleet_dashboard.sh
+TimeoutStartSec=120
