@@ -5,7 +5,7 @@ from collections import Counter, deque
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
-from secrets import SystemRandom
+from secrets import SystemRandom, token_hex
 
 import numpy as np
 import polars as pl
@@ -229,6 +229,31 @@ def operations(root, snapshot):
     return dict(collections=history, forecasts=list(log))
 
 
+def write_shards(directory, units):
+    """Keep the full exports for existing tabs, split new requests by lead and month."""
+    def write(name, payload):
+        (directory / f"{name}.json").write_text(
+            json.dumps(payload, allow_nan=False, separators=(",", ":")))
+
+    for task in ("ultra", "medium"):
+        for lead, history in json.loads((directory / f"{task}.json").read_bytes()).items():
+            if not lead.isdecimal():
+                raise ValueError("Invalid lead")
+            write(f"{task}-{lead}", {lead: history})
+
+    # A fresh anonymous ordering must never be merged into an older open tab.
+    batch = token_hex(12)
+    months = {}
+    for day in sorted(units):
+        month = datetime.fromisoformat(day).strftime("%Y-%m")
+        months.setdefault(month, {})[day] = units[day]
+    latest = max(months)
+    for month, rows in months.items():
+        if month != latest:
+            write(f"units-{month}", dict(batch=batch, rows=rows))
+    write("units-index", dict(batch=batch, dates=sorted(units), rows=months[latest]))
+
+
 def export(directory, static=False):
     from windpower.fleet import dashboard
     root = Path("runs")
@@ -240,6 +265,7 @@ def export(directory, static=False):
         days = json.loads((directory/"day.json").read_bytes())["1"]
         units, insights = build_static(root, dashboard.RUNS["day"], days)
         save(directory/"units.json", units)
+        write_shards(directory, units)
         save(directory/"insights.json", insights)
         model, config, _, _ = live.build_model()
         records = reference_days(model, config)

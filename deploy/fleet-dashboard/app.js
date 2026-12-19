@@ -83,7 +83,7 @@ function renderHistory(){
   $('leadBox').hidden=task==='day'
   $('days').hidden=task!=='medium'
   $('minutes').hidden=task!=='ultra'
-  if(task==='medium')switches('days',Object.keys(cache[task]).map(k=>[k,'D+'+k]),String(lead))
+  if(task==='medium')switches('days',Array.from({length:7},(_,i)=>[String(i+1),'D+'+(i+1)]),String(lead))
   if(task==='ultra'){
     const slider=$('lead')
     slider.value=lead
@@ -276,27 +276,36 @@ $('choice').onchange=e=>{
   render()
 }
 let request=0
-async function change(tab,nextTask=task){
+let sliderTimer
+async function change(tab,nextTask=task,nextLead=nextTask===task?lead:{ultra:60,day:1,medium:7}[nextTask]){
+  clearTimeout(sliderTimer)
   const id=++request
   $('operations').textContent='运行分析'
   const historical=tab==='past'||tab==='evaluate'
-  if(historical&&!cache[nextTask]){
+  $('past').textContent='功率回放'
+  if(historical&&!cache[nextTask]?.[nextLead]){
     $('past').textContent='载入中…'
     try{
-      await loadPanel(nextTask)
+      const key=nextTask==='day'?'day':nextTask+'-'+nextLead
+      const chunk=await loadPanel(key)
+      if(!chunk[nextLead])throw Error()
+      cache[nextTask]??={}
+      cache[nextTask][nextLead]=chunk[nextLead]
     }catch{
       if(id!==request)return
       $('error').hidden=false
+      if(past)render()
       $('error').textContent='回放数据未加载，请重新选择任务。'
       return
-    }finally{$('past').textContent='功率回放'}
+    }finally{if(id===request)$('past').textContent='功率回放'}
   }
   if(id!==request)return
   if(nextTask!==task){
     task=nextTask
-    lead={ultra:60,day:1,medium:7}[task]
     algorithm='all'
   }
+  lead=nextLead
+  if(historical)$('error').hidden=true
   section=null
   evaluating=tab==='evaluate'
   past=historical;power=tab==='power';mode='compare'
@@ -327,22 +336,26 @@ $('algorithm').onclick=e=>{
   if(e.target.value){algorithm=e.target.value;change(evaluating?'evaluate':'past')}
 }
 function chooseLead(value){
-  if(value===lead||!cache[task]?.[value])return
-  lead=value
-  change(evaluating?'evaluate':'past')
+  if(!Number.isInteger(value)||value<1||value>(task==='medium'?7:240))return
+  change(evaluating?'evaluate':'past',task,value)
 }
 $('days').onclick=e=>chooseLead(Number(e.target.value))
-$('lead').oninput=e=>chooseLead(e.target.valueAsNumber)
-$('prev').onclick=()=>chooseLead(lead-10)
-$('next').onclick=()=>chooseLead(lead+10)
+$('lead').oninput=e=>{
+  const value=e.target.valueAsNumber
+  clearTimeout(sliderTimer)
+  ++request
+  $('duration').textContent=value+' 分钟'
+  e.target.style.setProperty('--position',(value-10)/230*100+'%')
+  sliderTimer=setTimeout(()=>chooseLead(value),140)
+}
+$('prev').onclick=()=>chooseLead($('lead').valueAsNumber-10)
+$('next').onclick=()=>chooseLead($('lead').valueAsNumber+10)
 let lastPayload='',lastDate=''
 async function refresh(){
   if($('refresh').disabled)return
   $('refresh').disabled=true
   try{
-    const r=await fetch('data.json',{credentials:'include'})
-    if(!r.ok)throw Error()
-    const payload=await r.text(),today=clock().slice(0,10)
+    const payload=await readSnapshot('data'),today=clock().slice(0,10)
     $('error').hidden=true
     if(payload===lastPayload&&lastDate===today)return
     data=JSON.parse(payload)
@@ -367,5 +380,6 @@ $('full').onclick=async()=>{
 if(!document.fullscreenEnabled)$('full').hidden=true
 new ResizeObserver(draw).observe($('plot'))
 refresh()
-setInterval(()=>{if(!document.hidden)refresh()},60000)
+window.addEventListener('online',()=>{if(!document.hidden)refresh()})
+setInterval(()=>{if(!document.hidden&&navigator.onLine)refresh()},60000)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()})

@@ -52,3 +52,22 @@ def test_log_rollover_and_redaction(tmp_path):
     log = insights.collection_history(path)
     assert len(log) == 30 and log[-1]["ok"] == 1
     assert "PRIVATE" not in json.dumps(log)
+
+
+def test_dashboard_shards_preserve_rows_and_isolate_anonymous_batches(tmp_path):
+    for name, lead in (("medium", "7"), ("ultra", "60")):
+        rows = {lead: {"2025-01-31": {"scores": {"a": 61.128}}}}
+        (tmp_path / f"{name}.json").write_text(json.dumps(rows))
+    units = {"2025-02-01": [[2]], "2025-01-31": [[1]], "2025-02-02": [[3]]}
+    insights.write_shards(tmp_path, units)
+    for name, lead in (("medium", "7"), ("ultra", "60")):
+        assert json.loads((tmp_path / f"{name}-{lead}.json").read_text()) == json.loads(
+            (tmp_path / f"{name}.json").read_text())
+    index = json.loads((tmp_path / "units-index.json").read_text())
+    earlier = json.loads((tmp_path / "units-2025-01.json").read_text())
+    assert earlier["batch"] == index["batch"]
+    assert index["dates"] == sorted(units)
+    assert earlier["rows"] | index["rows"] == units
+    assert set(index["rows"]) == {"2025-02-01", "2025-02-02"}
+    insights.write_shards(tmp_path, units)
+    assert json.loads((tmp_path / "units-index.json").read_text())["batch"] != index["batch"]

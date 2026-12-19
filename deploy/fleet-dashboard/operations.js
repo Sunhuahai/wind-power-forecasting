@@ -1,31 +1,59 @@
 const areas={units:'单机总览',events:'限电识别',meteo:'气象评估',advice:'算法推荐',logs:'运行记录'}
 const opsState={date:'',unit:0,model:'V38',month:'all',log:'collection',metric:'mae'}
 const pendingLoads=new Map()
-async function loadPanel(key){
-  if(cache[key])return
-  if(!pendingLoads.has(key)){
-    const load=fetch(key+'.json').then(response=>{
+// Time out stalled bodies too. Retry a transient failure once, never retry auth errors.
+async function readSnapshot(key){
+  for(let attempt=0;attempt<2;attempt++){
+    const controller=new AbortController()
+    const timeout=setTimeout(()=>controller.abort(),12000)
+    let response
+    try{
+      response=await fetch(key+'.json',{credentials:'include',signal:controller.signal})
       if(!response.ok)throw Error()
-      return response.json()
-    }).then(result=>{cache[key]=result}).finally(()=>pendingLoads.delete(key))
+      return await response.text()
+    }catch(error){
+      if(attempt||!navigator.onLine||(response&&!response.ok&&response.status<500))throw error
+    }finally{clearTimeout(timeout)}
+    await new Promise(resolve=>setTimeout(resolve,400))
+  }
+}
+async function loadPanel(key){
+  if(cache[key])return cache[key]
+  if(!pendingLoads.has(key)){
+    const load=readSnapshot(key).then(text=>cache[key]=JSON.parse(text))
+      .finally(()=>pendingLoads.delete(key))
     pendingLoads.set(key,load)
   }
-  await pendingLoads.get(key)
+  return pendingLoads.get(key)
 }
-async function openArea(key){
+async function openArea(key,date=opsState.date){
+  clearTimeout(sliderTimer)
   const id=++request
+  $('past').textContent='功率回放'
   $('operations').textContent='载入中…'
   try{
-    if(key==='units')await loadPanel('units')
+    if(key==='units'){
+      const index=await loadPanel('units-index')
+      if(id!==request)return
+      date=date||index.dates.at(-1)
+      if(!index.rows[date]){
+        const chunk=await loadPanel('units-'+date.slice(0,7))
+        if(id!==request)return
+        if(chunk.batch!==index.batch||!chunk.rows[date])throw Error('batch')
+        Object.assign(index.rows,chunk.rows)
+      }
+      opsState.date=date
+    }
     if(key==='events'||key==='meteo')await loadPanel('insights')
     if(id!==request)return
     section=key
     $('error').hidden=true
     render()
-  }catch{
+  }catch(error){
     if(id!==request)return
+    if($('unitDate'))$('unitDate').value=opsState.date
     $('error').hidden=false
-    $('error').textContent='运行分析加载失败，请重新选择模块。'
+    $('error').textContent=error.message==='batch'?'回放批次已更新，请刷新页面。':'运行分析加载失败，请重新选择模块。'
   }finally{if(id===request)$('operations').textContent='运行分析'}
 }
 const opsHeading=(title,caption,action='')=>'<div class="row opsHead"><h1>'+title+micro(caption)+'</h1>'+action+'</div>'
@@ -48,13 +76,12 @@ function profile(lines,scale){
     transforms.join('')+'</svg></div><div class="timeAxis">'+['00','06','12','18','23'].map(t=>'<small>'+t+'</small>').join('')+'</div>'
 }
 function renderUnits(){
-  const dates=Object.keys(cache.units)
-  if(!cache.units[opsState.date])opsState.date=dates.at(-1)
-  const group=cache.units[opsState.date],pred=group[opsState.model],idx=opsState.unit
+  const {dates,rows}=cache['units-index']
+  const group=rows[opsState.date],pred=group[opsState.model],idx=opsState.unit
   const actual=group.actual[idx],values=pred[idx],error=values.map((v,h)=>v-actual[h])
   const label=i=>'机组 '+pad(i+1)
   const menu='<div class="switches"><div id="unitModels"></div></div><select id="unitDate" aria-label="单机回放日期">'+
-    dates.reverse().map(d=>option(d,d)).join('')+'</select>'
+    dates.slice().reverse().map(d=>option(d,d)).join('')+'</select>'
   $('workspace').innerHTML=opsHeading('匿名单机 · 日前回放','UNIT TELEMETRY',menu)+
     '<div class="opsSplit"><article><div class="row"><h2>机组总览</h2><small>左为首小时 · 右为峰值 / MW</small></div><div class="unitList">'+
     pred.map((vs,i)=>'<button data-unit="'+i+'" aria-pressed="'+(idx===i)+'"><span>'+label(i)+'</span><b data-peak="'+Math.max(...vs).toFixed(2)+'">'+vs[0].toFixed(2)+'</b><div class="ruler"><div style="width:'+100*Math.max(...vs)/Math.max(1,...pred.flat())+'%"></div></div><b>'+Math.max(...vs).toFixed(2)+'</b></button>').join('')+
@@ -143,7 +170,7 @@ function setupOperations(){
   $('operations').onclick=()=>openArea(section||'units')
   $('sections').onclick=e=>{if(e.target.value)openArea(e.target.value)}
   $('workspace').onchange=e=>{
-    if(e.target.id==='unitDate')opsState.date=e.target.value
+    if(e.target.id==='unitDate')return openArea('units',e.target.value)
     if(e.target.id==='eventMonth')opsState.month=e.target.value
     renderOperations()
   }
