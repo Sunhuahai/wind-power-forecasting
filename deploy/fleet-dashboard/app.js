@@ -77,13 +77,21 @@ function renderHistory(){
   const horizon=task==='ultra'?'提前 '+lead+' 分钟':'D+'+lead
   $('title').textContent=spec.title+'功率回放 · '+horizon
   $('desc').textContent=days[0]+' 至 '+days.at(-1)+' · '+days.length+' 个共同完整日'
-  $('controls').hidden=false
+  switches('task',['ultra','day','medium'].map(key=>[key,tasks[key].title]),task)
   $('leadBox').hidden=task==='day'
-  $('lead').innerHTML=Object.keys(cache[task]).map(k=>option(k,task==='ultra'?k+' 分钟':'D+'+k)).join('')
-  $('lead').value=lead
-  $('task').value=task
-  $('algorithm').innerHTML=option('all','全部对比')+Object.entries(models).map(([k,v])=>option(k,v)).join('')
-  $('algorithm').value=algorithm
+  $('days').hidden=task!=='medium'
+  $('minutes').hidden=task!=='ultra'
+  if(task==='medium')switches('days',Object.keys(cache[task]).map(k=>[k,'D+'+k]),String(lead))
+  if(task==='ultra'){
+    const slider=$('lead')
+    slider.value=lead
+    slider.style.setProperty('--position',(lead-slider.min)/(slider.max-slider.min)*100+'%')
+    $('duration').textContent=lead+' 分钟'
+    slider.setAttribute('aria-valuetext',lead+' 分钟')
+    $('prev').disabled=lead<=Number(slider.min)
+    $('next').disabled=lead>=Number(slider.max)
+  }
+  switches('algorithm',[['all','全部对比'],...Object.entries(models)],algorithm)
   $('choice').innerHTML=days.reverse().map(d=>option(d,d)).join('')
   $('choice').value=day
   const keys=Object.keys(models).filter(k=>algorithm==='all'||algorithm===k)
@@ -111,7 +119,7 @@ function render(){
   $('mission').innerHTML=power?'TARGET <b>'+target+'</b>　·　MODE <span>METEO-DRIVEN</span>':''
   $('models').hidden=true
   $('choice').hidden=false
-  $('controls').hidden=true
+  $('controls').hidden=!past
   $('power').className=power?'on':''
   const count=sources.filter(s=>s.points.length===s.expected).length
   const total=sources.reduce((v,s)=>v+s.expected,0)
@@ -259,7 +267,6 @@ async function change(tab,nextTask=task){
     }catch{
       $('error').hidden=false
       $('error').textContent='回放数据未加载，请重新选择任务。'
-      $('task').value=task
       return
     }finally{$('past').textContent='功率回放'}
   }
@@ -274,9 +281,34 @@ async function change(tab,nextTask=task){
   render()
 }
 for(const tab of ['power','live','past'])$(tab).onclick=()=>change(tab)
-$('task').onchange=e=>change('past',e.target.value)
-$('lead').onchange=e=>{lead=Number(e.target.value);change('past')}
-$('algorithm').onchange=e=>{algorithm=e.target.value;change('past')}
+// Keep focused buttons and the slider mounted while the chart updates.
+function switches(id,options,active){
+  const group=$(id)
+  const signature=JSON.stringify(options)
+  if(group.dataset.options!==signature){
+    group.replaceChildren(...options.map(([key,label])=>{
+      const button=document.createElement('button')
+      button.value=key
+      button.textContent=label
+      return button
+    }))
+    group.dataset.options=signature
+  }
+  for(const button of group.children)button.setAttribute('aria-pressed',button.value===active)
+}
+$('task').onclick=e=>{if(e.target.value)change('past',e.target.value)}
+$('algorithm').onclick=e=>{
+  if(e.target.value){algorithm=e.target.value;change('past')}
+}
+function chooseLead(value){
+  if(value===lead||!cache[task]?.[value])return
+  lead=value
+  change('past')
+}
+$('days').onclick=e=>chooseLead(Number(e.target.value))
+$('lead').oninput=e=>chooseLead(e.target.valueAsNumber)
+$('prev').onclick=()=>chooseLead(lead-10)
+$('next').onclick=()=>chooseLead(lead+10)
 async function refresh(){
   $('refresh').disabled=true
   try{

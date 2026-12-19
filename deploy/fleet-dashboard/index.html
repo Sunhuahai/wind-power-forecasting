@@ -13,9 +13,18 @@
 </header>
 <main><p id="error" role="alert" hidden></p>
 <article id="controls" hidden>
-<label>任务 <select id="task"><option value="ultra">超短期</option><option value="day" selected>日前</option><option value="medium">中期</option></select></label>
-<label id="leadBox">提前量 <select id="lead"></select></label>
-<label>算法 <select id="algorithm"></select></label>
+<div class="switches"><span>任务</span><div id="task" role="group" aria-label="预测任务"></div></div>
+<div class="switches" id="leadBox" hidden>
+<span>提前量</span>
+<div id="days" role="group" aria-label="中期提前量"></div>
+<div id="minutes">
+<button id="prev" aria-label="减少十分钟">−</button>
+<input type="range" id="lead" min="10" max="240" step="10" aria-label="超短期提前量">
+<button id="next" aria-label="增加十分钟">+</button>
+<output for="lead" id="duration"></output>
+</div>
+</div>
+<div class="switches"><span>算法</span><div id="algorithm" role="group" aria-label="回放算法"></div></div>
 </article>
 
 <div class="grid">
