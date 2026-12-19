@@ -17,7 +17,9 @@ if [[ ${1:-} == --force ]]; then
     for task in day medium ultra; do
         .venv/bin/python -m windpower.fleet.dashboard --replay "$task" > "$tmp/$task.json"
     done
+    .venv/bin/python -m windpower.fleet.dashboard_insights "$tmp" --static
 fi
 .venv/bin/python -m windpower.fleet.dashboard > "$tmp/data.json"
+.venv/bin/python -m windpower.fleet.dashboard_insights "$tmp"
 rsync -az --chmod=F644 -e 'ssh -o BatchMode=yes -o ConnectTimeout=10' "$tmp"/*.json tencent:/var/www/windpower/
 mv "$tmp/published" "$state/published"

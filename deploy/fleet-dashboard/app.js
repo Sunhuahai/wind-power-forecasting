@@ -5,7 +5,7 @@ const pad = n => String(n).padStart(2,'0')
 const local = iso => iso ? iso.slice(5,16).replace('T',' ') : '—'
 const clock = () => new Date(Date.now()+28800000).toISOString()
 const hour = n => pad((n+24)%24)+':00'
-let data, evaluating=false, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
+let data, section=null, evaluating=false, past=false, power=true, series=[], selected=new Set([0,1]), day='', mode='compare'
 let x, y, width, height
 function updateTime(){
   const now=clock()
@@ -60,7 +60,7 @@ function renderForecast(){
   const c=f.confidence?.[primary]
   $('list').innerHTML=confidencePanel(c)+items.map(([label,time,v])=>
     pair(label+'　'+time,v.toFixed(2)+' MW')).join('')+
-    '<p class="note">TRAIN SAMPLES: '+f.samples.toLocaleString()+' H · CUTOFF '+f.trainEnd+'</p>'
+    '<p class="note">TRAIN SAMPLES: '+f.samples.toLocaleString()+' H · CUTOFF '+f.trainEnd+'</p><button class="jumpOps" data-open="advice">查看算法推荐 ↗</button>'
   $('note').textContent='气象驱动研究试算 · 未考虑临时停机与限电 · 时间均为北京时间，Z 表示世界时'
 }
 function renderHistory(){
@@ -120,6 +120,15 @@ function renderHistory(){
 
 function render(){
   if(!data)return
+  $('operations').className=section?'on':''
+  $('ops').hidden=!section
+  if(section){
+    for(const id of ['power','past','live','evaluate'])$(id).className=''
+    for(const id of ['controls','analysis','dashboard'])$(id).hidden=true
+    $('mission').textContent=''
+    renderOperations()
+    return
+  }
   document.body.dataset.tab=power?'power':past?'past':'live'
   const {target,checked,sources}=data
   $('mission').innerHTML=power?'TARGET <b>'+target+'</b>　·　MODE <span>METEO-DRIVEN</span>':''
@@ -185,7 +194,7 @@ function value(s,h){
   return before[1]+(after[1]-before[1])*(h-before[0])/(after[0]-before[0])
 }
 function draw(){
-  if(evaluating)return
+  if(evaluating||section)return
   const svg=$('chart')
   $('tip').hidden=true
   width=svg.clientWidth; height=svg.clientHeight
@@ -269,14 +278,14 @@ $('choice').onchange=e=>{
 let request=0
 async function change(tab,nextTask=task){
   const id=++request
+  $('operations').textContent='运行分析'
   const historical=tab==='past'||tab==='evaluate'
   if(historical&&!cache[nextTask]){
     $('past').textContent='载入中…'
     try{
-      const r=await fetch(nextTask+'.json')
-      if(!r.ok)throw Error()
-      cache[nextTask]=await r.json()
+      await loadPanel(nextTask)
     }catch{
+      if(id!==request)return
       $('error').hidden=false
       $('error').textContent='回放数据未加载，请重新选择任务。'
       return
@@ -288,12 +297,14 @@ async function change(tab,nextTask=task){
     lead={ultra:60,day:1,medium:7}[task]
     algorithm='all'
   }
+  section=null
   evaluating=tab==='evaluate'
   past=historical;power=tab==='power';mode='compare'
   selected=new Set(power?[0,1]:past?[0,1,2,3]:[0,2,3])
   render()
 }
 setupReview()
+setupOperations()
 $('help').onclick=()=>$('guide').showModal()
 for(const tab of ['power','live','past','evaluate'])$(tab).onclick=()=>change(tab)
 // Keep focused buttons and the slider mounted while the chart updates.
@@ -324,14 +335,20 @@ $('days').onclick=e=>chooseLead(Number(e.target.value))
 $('lead').oninput=e=>chooseLead(e.target.valueAsNumber)
 $('prev').onclick=()=>chooseLead(lead-10)
 $('next').onclick=()=>chooseLead(lead+10)
+let lastPayload='',lastDate=''
 async function refresh(){
+  if($('refresh').disabled)return
   $('refresh').disabled=true
   try{
-    const r=await fetch('data.json',{cache:'no-store'})
+    const r=await fetch('data.json',{credentials:'include'})
     if(!r.ok)throw Error()
-    data=await r.json()
+    const payload=await r.text(),today=clock().slice(0,10)
     $('error').hidden=true
+    if(payload===lastPayload&&lastDate===today)return
+    data=JSON.parse(payload)
     render()
+    lastPayload=payload
+    lastDate=today
   }catch{
     $('error').hidden=false
     $('error').textContent='数据更新失败，请检查连接后刷新。'+(data?'当前显示上次快照。':'')
@@ -350,4 +367,5 @@ $('full').onclick=async()=>{
 if(!document.fullscreenEnabled)$('full').hidden=true
 new ResizeObserver(draw).observe($('plot'))
 refresh()
-setInterval(refresh,60000)
+setInterval(()=>{if(!document.hidden)refresh()},60000)
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()})

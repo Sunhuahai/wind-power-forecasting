@@ -4,14 +4,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#030508">
 <title>风迹 · 风电预测中控台</title>
+<link rel="preload" href="data.json" as="fetch" crossorigin="use-credentials">
 <link rel="stylesheet" href="screen.css">
 <header>
 <div class="brand"><svg width="23" height="22" viewBox="0 0 24 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6H15a2.5 2.5 0 1 0-2.5-2.5M1 16H9"/><path stroke="#38BDF8" d="M1 11H19a2.5 2.5 0 1 1-2.5 2.5"/></svg>风迹 <span>//</span> <small>WIND ATLAS</small></div>
-<nav><button id="power" class="on">日前功率</button><button id="live">气象采集</button><button id="past">功率回放</button><button id="evaluate">模型评估</button></nav>
+<nav><button id="power" class="on">日前功率</button><button id="live">气象采集</button><button id="past">功率回放</button><button id="evaluate">模型评估</button><button id="operations">运行分析</button></nav>
 <div id="mission"></div>
 <div class="tools"><span class="badge" id="badge">载入中</span><time id="clock" title="北京时间"></time><button id="help" title="使用说明" aria-label="使用说明">?</button><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button><button id="full" aria-label="全屏显示" title="全屏显示"><svg width="18" height="18" viewBox="0 0 20 20"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></div>
 </header>
 <main><p id="error" role="alert" hidden></p>
+<section id="ops" hidden>
+<div class="switches"><div id="sections" role="group" aria-label="运行分析模块"></div></div>
+<div id="workspace"></div>
+</section>
 <article id="controls" hidden>
 <div class="switches"><span>任务</span><div id="task" role="group" aria-label="预测任务"></div></div>
 <div class="switches" id="leadBox" hidden>
@@ -67,7 +72,9 @@
 <h2>气象采集</h2><p>检查七个预报批次的起报和到达时间。点热力图可读逐小时风速。时次之间按相邻预报插值，缺测留空。所有时间使用北京时间，Z 表示世界时。</p>
 <h2>功率回放</h2><p>选择预测任务、提前量和算法。超短期按同一提前量拼接滚动预测，中期按 D+1 至 D+7 切换。曲线展示场站合计功率的小时均值。</p>
 <h2>模型评估</h2><p>先选月份看共同完整日，再在日历选两天对比，点击“回放”查看详细曲线。日准确率按十分钟研究口径计算，达到 60% 记为达标。小时误差按页面的小时均值计算。结果仅供研究，不能用于正式结算。</p>
+<h2>运行分析</h2><p>查看匿名机组、疑似限电、气象评估、算法推荐和自动运行记录。单机为历史验证数据。限电线索需调度记录核实。推荐仅用于辅助判断。</p>
 </dialog>
+<script src="operations.js"></script>
 <script src="review.js"></script>
 <script src="instruments.js"></script>
 <script src="app.js"></script>
