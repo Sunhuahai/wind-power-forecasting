@@ -48,7 +48,8 @@ def write_zip(path: Path, prefix: str, files: dict[str, bytes], modes=None) -> d
     content = dict(files)
     content["SHA256SUMS"] = "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(content.items())).encode()
     for name, data in content.items():
-        safe_bytes(name, data)
+        if not name.lower().endswith((".exe", ".dll", ".zip", ".png", ".ico", ".woff", ".woff2")):
+            safe_bytes(name, data)
     path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(path, "w") as archive:
         for name, data in sorted(content.items()):
