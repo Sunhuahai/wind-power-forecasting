@@ -153,3 +153,12 @@ uv run python scripts/package_winddesk_champion.py
 - **Rust sidecar 有界启动与清理**：新增 `deploy/winddesk/tauri/src/sidecar.rs`，首行读取 `recv_timeout` 默认 15 s（`WINDDESK_STARTUP_TIMEOUT_MS`，0.5–120 s 限幅）；超时、空行/无回环地址、URL 解析失败及窗口创建失败均调用 `stop_child` 终止并回收子进程。`rustc --test sidecar.rs` 2 项通过（120 ms 超时 <2 s 且子进程已回收）；`scripts/build_winddesk_tauri_windows.sh` 交叉构建成功产出 PE32+ x86-64 GUI。
 - 交付包：新命名 `WindDesk-Tauri-WebStyle-win-x64-FullFix.zip`；旧 `WindDesk-Tauri-WebStyle-win-x64-Perf.zip`、`WindDesk-Tauri-WebStyle-win-x64-Full.zip` 及原版包均保留不覆盖。SHA-256、文件大小与 `SOURCE_COMMIT` 以最终 `runs/winddesk15/champion_package/package-report.json` 与汇报为准。
 - 仍为 Linux Chromium/Playwright 等效与 Windows 交叉构建验证，未在 Windows 真机/WebView2 启动验收；数据边界（仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX）不变。
+
+
+## 13. 3f0acd9 复核补充：便携推理提前量、口径文案与去重（2026-12-20 追加）
+
+- **全部已输出提前量可选并复用结果**：`winddesk_extension.py` 新增 `_series_by_lead_from_csv`，便携推理 CSV 一次解析后同时生成默认曲线与 `series_by_lead` 全部已输出提前量。固定验证下 V7 超短期提供 10–240 分钟 24 档（默认 60 分钟）、V33 中期提供 D+1～D+7（默认 D+4）、V38 日前仅 lead 0；切换提前量只在前端复用已返回的计算结果重绘曲线，不重新提交/运行推理。V7 模拟单次起报保持 24 步完整曲线，不按提前量拆分。共享 `champion-inline.js` 在 OriginalStyle 与 WebStyle 两版均新增曲线、提前量下拉、峰值/电量/点数展示；`champion_runtime.run_portable_inference` 同步输出相同 `series_by_lead` 契约。
+- **“导出时验证最大差”统一口径**：`max_abs_diff_kw` 来自导出制品 `validation_reference`（`comparison_source=export_validation_reference`）。两版 `champion-inline.js` 结果标签统一显示“导出时验证最大差 X kW”并附注“不是本次推理的独立实测”；修复 `fmt` 对 `null/undefined/空串` 的处理，缺失值统一显示“—”，不会以 0 显示。回归用请求拦截移除 `max_abs_diff_kw`，两版均验证标签为“导出时验证最大差 —”且未出现 0 kW。
+- **`_linear` 去重**：3f0acd9 中 `champion_portable.py:141,356` 重复定义覆盖问题已在 f8801a5 合并为单一定义；本轮新增静态回归断言源码仅含一个 `def _linear(`；三种算法独立数值验证与既有测试保持通过。
+- **新增测试/回归数据**：`pytest` 覆盖全部 lead 过滤、V33 D1/D4/D7 差异、模拟单次起报 24 步、缺失参考值为 None、打包分支返回 `comparison_reference_label` 与 `series_by_lead`；浏览器端到端回归新增 `V7 fixed 24 options default 60→70`、`V33 7 options default 4→1`、`V7 live 24 steps`、`missing_diff`、`original_style` 双 UI 检查，切换提前量时 `champion_infer` 请求计数不增加。
+- **交付**：新包 `WindDesk-Tauri-WebStyle-win-x64-FullLeadFix.zip`；旧 `-Perf.zip`、`-Full.zip`、`-FullFix.zip` 均保留不覆盖。Windows 真机/WebView2 未验证、仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX 的边界不变。

@@ -30,3 +30,16 @@
 [data-theme=dark] #championInline .ci-error{color:#ff9f8c}
 @media(max-width:1160px){#championInline .ci-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}#championInline .ci-card:last-child{grid-column:1/-1}}
 @media(max-width:720px){#championInline{padding:11px}#championInline .ci-grid{grid-template-columns:minmax(0,1fr)}#championInline .ci-card:last-child{grid-column:auto}}
+
+#championInline .ci-curve{margin-top:10px;padding-top:9px;border-top:1px solid var(--edge);color:var(--muted);font-size:11px;line-height:1.5}
+#championInline .ci-curve-head{display:flex;align-items:center;flex-wrap:wrap;gap:7px 12px;margin-bottom:4px}
+#championInline .ci-curve-head b{color:inherit;font-size:12px;font-weight:650}
+#championInline .ci-lead{display:inline-flex;align-items:center;gap:5px;color:var(--muted)}
+#championInline .ci-lead select{font-size:11px;min-height:24px;padding:1px 6px;border-radius:5px;border:1px solid var(--edge);background:var(--paper);color:inherit}
+#championInline .ci-leadnote{color:var(--muted)}
+#championInline .ci-curve svg{display:block;width:100%;height:auto;max-height:220px;overflow:visible}
+#championInline .ci-curve svg text{fill:currentColor;font-size:11px}
+body.atlas-full #championInline .ci-curve{border-top-color:var(--border)}
+body.atlas-full #championInline .ci-lead select{background:#050b12;border-color:#263447;color:#fff}
+body.atlas-full #championInline .ci-curve svg{color:var(--secondary)}
+body.atlas-full #championInline .ci-curve polyline{stroke:var(--primary)}

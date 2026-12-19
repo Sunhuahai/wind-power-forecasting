@@ -141,3 +141,123 @@ def test_replay_cache_invalidates_on_file_change_and_is_bounded(tmp_path):
     finally:
         ext._REPLAY_CACHE.clear()
         ext._REPLAY_CACHE.update(previous)
+
+
+def test_series_bundle_keeps_all_leads_and_live_keeps_24_steps(tmp_path):
+    from datetime import datetime, timedelta
+    from windpower.fleet import winddesk_extension as ext
+
+    header = "turbine,valid_at,lead,prediction_kw\n"
+    ultra = tmp_path / "ultra.csv"
+    ultra.write_text(header + "\n".join([
+        "F01,2025-10-20 00:00:00,10,1000",
+        "F01,2025-10-20 00:10:00,10,2000",
+        "F01,2025-10-20 00:00:00,60,3000",
+        "F01,2025-10-20 00:10:00,60,4000",
+        "F01,2025-10-20 00:00:00,70,5000",
+        "F01,2025-10-20 00:10:00,70,6000",
+    ]) + "\n", encoding="utf-8")
+    bundle = ext._series_by_lead_from_csv(ultra, task="ultra_short")
+    assert bundle["leads"] == [10, 60, 70]
+    assert bundle["default_lead"] == 60
+    assert list(bundle["series_by_lead"]) == ["10", "60", "70"]
+    assert bundle["series_by_lead"]["10"]["values_mw"] == [1.0, 2.0]
+    assert bundle["series_by_lead"]["60"]["values_mw"] == [3.0, 4.0]
+    assert bundle["series_by_lead"]["70"]["values_mw"] == [5.0, 6.0]
+    assert bundle["series"] == bundle["series_by_lead"]["60"]
+    assert ext._series_from_csv(ultra, task="ultra_short", lead_minutes=70)["values_mw"] == [5.0, 6.0]
+    with pytest.raises(ValueError, match="提前量"):
+        ext._series_from_csv(ultra, task="ultra_short", lead_minutes=80)
+
+    medium = tmp_path / "medium.csv"
+    rows = []
+    for lead, base in ((1, 1000), (4, 4000), (7, 7000)):
+        rows.append(f"F01,2026-04-19 00:00:00,{lead},{base}")
+        rows.append(f"F01,2026-04-19 01:00:00,{lead},{base + 500}")
+    medium.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+    medium_bundle = ext._series_by_lead_from_csv(medium, task="medium_term")
+    assert medium_bundle["leads"] == [1, 4, 7] and medium_bundle["default_lead"] == 4
+    assert medium_bundle["series"]["lead"] == 4
+    assert medium_bundle["series_by_lead"]["1"]["values_mw"] == [1.0, 1.5]
+    assert medium_bundle["series_by_lead"]["4"]["values_mw"] == [4.0, 4.5]
+    assert medium_bundle["series_by_lead"]["7"]["values_mw"] == [7.0, 7.5]
+    assert ext._series_from_csv(medium, task="medium_term", lead_minutes=1)["lead_minutes"] == 1
+    assert ext._series_from_csv(medium, task="medium_term", lead_minutes=1)["values_mw"] == [1.0, 1.5]
+
+    live = tmp_path / "live.csv"
+    start = datetime(2025, 10, 21, 12, 10)
+    live_rows = []
+    for index in range(24):
+        stamp = (start + timedelta(minutes=10 * index)).strftime("%Y-%m-%d %H:%M:%S")
+        live_rows.append(f"F01,{stamp},{10 * (index + 1)},{1000 * (index + 1)}")
+    live.write_text(header + "\n".join(live_rows) + "\n", encoding="utf-8")
+    live_bundle = ext._series_by_lead_from_csv(live, task="ultra_short", live_issue=True)
+    assert live_bundle["leads"] == list(range(10, 241, 10))
+    assert live_bundle["series_by_lead"] == {} and live_bundle["default_lead"] is None
+    assert live_bundle["live_steps"] == 24
+    assert len(live_bundle["series"]["labels"]) == 24
+    assert live_bundle["series"]["aggregation"] == "future_24_steps"
+    assert live_bundle["series"]["labels"][0] == "12:10" and live_bundle["series"]["labels"][-1] == "16:00"
+    assert live_bundle["series"]["values_mw"][0] == 1.0 and live_bundle["series"]["values_mw"][-1] == 24.0
+
+
+def test_packaged_champion_infer_exposes_leads_and_reference_label(tmp_path, monkeypatch):
+    import time
+    from pathlib import Path
+    from windpower.fleet import winddesk_extension as ext
+
+    bundle_root = tmp_path / "bundle"
+    artifact_dir = bundle_root / "portable" / "ultra_short"
+    artifact_dir.mkdir(parents=True)
+    (artifact_dir / "input_validation_slice.npz").write_bytes(b"input")
+    monkeypatch.setattr(ext, "__file__", str(bundle_root / "atlas" / "winddesk_extension.py"))
+    monkeypatch.setenv("WIND_ATLAS_PROJECT_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setattr(ext, "_champion_module", lambda: None)
+    catalog = {
+        "portable": {
+            "ultra_short": {
+                "available": True,
+                "target_day": "2025-10-20",
+                "artifact_rel": "portable/ultra_short",
+                "input_rel": "input_validation_slice.npz",
+                # Deliberately missing max_abs_diff_kw -> must remain None, never 0.
+                "validation_reference": {"samples": 2, "target_day": "2025-10-20"},
+            }
+        }
+    }
+    monkeypatch.setattr(ext, "_packaged_catalog", lambda: catalog)
+
+    class FakePortable:
+        @staticmethod
+        def predict_artifact(artifact, input_path, output_path):
+            Path(output_path).write_text(
+                "turbine,valid_at,lead,prediction_kw\n"
+                "F01,2025-10-20 00:00:00,10,1000\n"
+                "F01,2025-10-20 00:10:00,10,2000\n"
+                "F01,2025-10-20 00:00:00,60,3000\n"
+                "F01,2025-10-20 00:10:00,60,4000\n",
+                encoding="utf-8",
+            )
+            return {"rows": 4}
+
+    monkeypatch.setattr(ext, "_portable_module", lambda: FakePortable)
+    started = ext.dispatch(bundle_root / "atlas", tmp_path, {
+        "action": "champion_infer", "task": "ultra_short", "target_day": "2025-10-20"})
+    job_id = started["job_id"]
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        job = ext.dispatch(bundle_root / "atlas", tmp_path, {
+            "action": "champion_job", "job_id": job_id})
+        if job["state"] in ("done", "error"):
+            break
+        time.sleep(0.01)
+    assert job["state"] == "done", job
+    comparison = job["comparison"]
+    assert comparison["comparison_source"] == "export_validation_reference"
+    assert comparison["comparison_reference_label"] == "导出时验证最大差"
+    assert "max_abs_diff_kw" in comparison and comparison["max_abs_diff_kw"] is None
+    assert comparison["leads"] == [10, 60]
+    result = job["result"]
+    assert result["default_lead"] == 60 and result["leads"] == [10, 60]
+    assert set(result["series_by_lead"]) == {"10", "60"}
+    assert result["series"]["values_mw"] == [3.0, 4.0]

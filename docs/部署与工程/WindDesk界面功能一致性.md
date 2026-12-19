@@ -25,7 +25,7 @@
 | 10 | 数据管理 `data` | 导航“数据管理”（日前数据按需加载） | SCADA/GFS CSV 选择与导入、字段/示例说明弹窗、导入进度/质检报告/质检 CSV、库存与时间范围、刷新、示例时间、任务/日期/时刻、生成特征、下载模型输入 JSON、浏览器试算、生成预测并保存；历史数据目录月份/起止/缺测筛选、目录 CSV、打开回放 | `import.js`、`batch.js`、`app.js`；`/api/inventory`、`/api/ingest`、`/api/features`、`/api/execute` | 已实点：合成 SCADA+GFS 两文件导入成功并出报告/质检 CSV、目录筛选、生成日前/超短期特征、下载 JSON、浏览器试算、保存预测打开新批次 |
 | 11 | 模型管理 `models` | 导航“模型管理” | 浏览器回放/临时试用模型表、历史对照、导入与对比、导出当前包、离线候选校验/评分/试用、恢复内置版；独立引擎模型导出/登记 `.wdmodel`/设为默认 | `app.js`、`ui.js`、`records.js`；`/api/registry`、`/api/register`、`/api/activate`、`/api/package` | 已实点：切换日前模型、导出 ET-1 JSON、改版本导入评分并应用 `test-02`、引擎注册表 6 条可见 |
 | 12 | 系统设置 `settings` | 导航“系统设置” | 主题/启动任务/默认叠加对照保存；立即备份、备份列表、还原（弹窗确认并先自动备份）、备份并退出（弹窗确认）；用户手册/示例流程/本机环境说明 | `app.js`、`safety.js`；`/api/settings`、`/api/backup`、`/api/restore`、`/api/shutdown` | 已实点：偏好保存且保持黑航电视觉、两次备份列表刷新、还原后重载、退出后本机服务停止（exit 0） |
-| 13 | 冠军模型增强面板 | 驾驶舱/功率预测内 `#championInline` 原位面板 | 超短期/日前/中期任务；主力/基线/对照/后备算法选择；历史达标频率、独立校准依据、推荐前向差值、阈值、验证输入/实时采集区分；V7 固定验证与 2025-10-21 12:00 模拟实时起报切换；运行可携带推理、状态与最大差 | `champion-inline.js`；`/api/atlas` (`champions/champion_infer/champion_job`) | 已实点：V7 固定 34,560 点（0.0007 kW）、V7 模拟实时 240 点（0.0004 kW）、V38 1,440 点（0.0061 kW）、V33 10,080 点（0.0317 kW） |
+| 13 | 冠军模型增强面板 | 驾驶舱/功率预测内 `#championInline` 原位面板 | 超短期/日前/中期任务；主力/基线/对照/后备算法选择；历史达标频率、独立校准依据、推荐前向差值、阈值、验证输入/实时采集区分；V7 固定验证与 2025-10-21 12:00 模拟实时起报切换；可携带推理曲线与全部已输出提前量选择（V7 24 档、V33 D+1～D+7、默认 60 分钟/D+4，切换复用同一结果）；模拟单次起报保留 24 步；状态与“导出时验证最大差”（缺值显示—） | `champion-inline.js`；`/api/atlas` (`champions/champion_infer/champion_job`) | 已实点：V7 固定 34,560 点（24 档默认 60→70 复用，0.0007 kW）、V7 模拟实时 240 点/24 步（0.0004 kW）、V38 1,440 点（0.0061 kW）、V33 10,080 点（D+1～D+7 默认 4→1 复用，0.0317 kW）；两版缺失参考值均显示 — 非 0 |
 | 14 | 帮助与使用说明 | 顶栏“使用说明”按钮、弹窗 | 三步评审流程、驾驶舱/快速预测/冠军面板/自动运行/双目标/整月/评估/风机/数据/模型/设置/数据边界说明；`manual.html`、`examples.html` 文档入口 | `atlas-app.js`；静态文档 | 已实点：弹窗打开、关键章节齐备、无旧“原版独立入口”依赖；演示工作区 DOM 文本已脱敏 |
 | 15 | 全局弹窗 / 进度 / 告警 | `#modal`、`#progressBox`、`#liveFlag`、`#alert` | 通用模态弹窗、预测分阶段进度、自动运行告警条、顶部提示；演示站名/机号/坐标显示脱敏 | `ui.js`/`app.js`/`records.js`/`live.js` + `atlas-app.js` | 已实点：各弹窗关闭正常、进度/告警/提示可用、DOM 无真实站名/机号/坐标 |
 
@@ -37,6 +37,8 @@
 - **逐机搜索别名兼容**：原版 `showUnits()` 只按内部机号 `F01` 过滤，导致演示脱敏后按界面显示的 `机组08` 搜索为 0 行。`atlas-app.js` 提供 `webstyleShowUnits` 同时匹配显示别名与原始机号，并保持容量筛选、预测/实测表与跳转功能不变。
 - **数据管理昨日试算时序修正**：原版 `import.js` 调用 `mode(task)` 后立即执行浏览器试算，异步任务切换未完成时会按旧任务校验并报“任务或北京时间错误”。`atlas-app.js` 包装 `mode`/`showBatch`，对 `#rawGraph` 试算等待任务切换完成后再校验（失败仍在弹窗内显示），不修改原版 `import.js` 文件。
 - **原有明暗主题设置**：仍可保存主题偏好，但 WebStyle 始终呈现统一黑色航电视觉，不切回浅色。
+- **可携带推理曲线与提前量复用**：`winddesk_extension.py` 一次解析便携推理 CSV，同时返回默认曲线、`series_by_lead` 全部已输出提前量、默认提前量与模拟单次起报步数；固定验证下超短期可选 10–240 分钟全部 24 档（默认 60），中期可选 D+1～D+7（默认 4），切换只重绘曲线且不重新提交任务；V7 模拟单次起报保留 24 步完整曲线，不按提前量拆分。`champion-inline.js` 在 OriginalStyle 与 WebStyle 两版共同提供下拉选择、曲线、峰值/电量与点数。
+- **导出时验证最大差口径**：曲线结果中的最大差来自导出制品 `validation_reference`（`comparison_source=export_validation_reference`），两版界面统一标注“导出时验证最大差”，并注明不是本次独立实测；缺值用 `fmt` 的 null/undefined/空串保护显示“—”，绝不显示为 0。
 - **冠军面板提交上下文隔离**：`champion-inline.js` 以 `task + model + target_day + fixed/live` 作为上下文键保存提交、轮询、结果与错误；每个提交捕获自己的任务/模型/日期/job_id，轮询校验返回的 `job_id`，只把结果写入提交时的上下文，切换任务、日期或模型时不会把结果展示到另一上下文，切换回原上下文仍可看到结果。
 
 ## 4. 自动化回归
@@ -58,7 +60,7 @@
 - 三视口 `1366×768 / 1093×614 / 911×512` 遍历 12 个导航入口：标题、选中态、12 项导航全部可见且不截断、可见控件不越界、无横向溢出、无浅色背景、无控制台错误/页面错误/失败请求/HTTP≥400、正文无真实站名/机号/坐标。
 - 实际操作：帮助弹窗、机组卡片跳转/返回、一键预测、自选时间新建日前批次、历史回放、逐点明细、CSV、对照、新样本试算 JSON 下载/上传/结果/CSV、批次对比与 Excel、自动运行启动/暂停、广西考核修正/计算/月内切日、双目标/整月/模型评估筛选/弹窗/CSV、逐机搜索/容量/跳转、数据导入（临时合成 SCADA+GFS）/质检 CSV/库存刷新/特征生成/下载/浏览器试算/保存预测、模型包导出/修改版本导入/评分/应用/注册表、冠军 V7 固定与模拟实时/V38/V33 推理、设置保存/备份/还原/退出关闭服务。
 - 真实 JS 竞态回归（同一脚本的 `race_regressions`）：延迟响应 90 ms 的旧批次不得覆盖 5 ms 的新选择，旧请求失败不得覆盖新结果提示；慢 `mode(false)` 80 ms 不得覆盖快 `mode(true)` 15 ms；V7 提交后切日前/切固定日、V38 提交后切基线模型均不串结果，切回原上下文可恢复；2.3 秒时钟 tick 期间遮罩不新建全页 TreeWalker（记录 `walks=0`，页面约 960 个元素），动态插入含真实站名/机号的节点仍被正确遮罩。
-- 2026-12-20 本次实跑结果：`passed=true`，三个视口全部页面通过，11 个下载文件有效，推理最大差 V7 固定 `0.0007 kW`、V7 模拟实时 `0.0004 kW`、V38 `0.0061 kW`、V33 `0.0317 kW`；控制台错误 0、失败请求 0、HTTP≥400 0；`race_regressions` 的 `record_race / mode_race / champion_cross_task / champion_cross_date / champion_cross_model / dirty_mask` 全部通过。
+- 2026-12-20 本次实跑结果：`passed=true`，三个视口全部页面通过，11 个下载文件有效，推理导出时验证最大差 V7 固定 `0.0007 kW`、V7 模拟实时 `0.0004 kW`、V38 `0.0061 kW`、V33 `0.0317 kW`；V7 固定 24 档默认 60→70、V33 7 档默认 4→1 切换均更新曲线且未重跑推理；模拟单次起报保留 24 步；控制台错误 0、失败请求 0、HTTP≥400 0；`race_regressions` 的 `record_race / mode_race / champion_cross_task / champion_cross_date / champion_cross_model / missing_diff / dirty_mask / original_style` 全部通过，两版缺失参考值均显示“导出时验证最大差 —”。
 
 复现命令：
 
@@ -74,6 +76,6 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --offline --with playwright \
 - **数据与算法边界**：仅 validation；`test_unlocked=false`，未读取测试集；V38/V33 可携带制品当前仅覆盖固定验证目标日 2026-04-19（V33 含 D+1～D+7），V7 模拟实时起报为验证窗内 2025-10-21 12:00 历史逐机 SCADA+NWP 因果切片，**未接入生产实时 SCADA 或真实新日期特征切片，未生成 ONNX**。
 - 原生 10 分钟研究代理口径不等同正式 15 分钟场站考核；`official_site_accuracy` 保持 `null`。
 - 原版历史归档数据包（`results15.js`/`nov14.js`/`year13.js` 等）为固定历史快照；回归只验证交互和渲染成功，不重新训练或改写冻结结果。
-- 独立原版风格包、兼容版包与旧包均保留不覆盖；评审修复版使用新命名 `WindDesk-Tauri-WebStyle-win-x64-FullFix.zip`（`--only webstyle` 只写该新包，不覆盖旧 `WindDesk-Tauri-WebStyle-win-x64-Perf.zip`、`WindDesk-Tauri-WebStyle-win-x64-Full.zip` 或原版包）；具体文件名、SHA-256 与 `SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json` 与最终汇报为准。
+- 独立原版风格包、兼容版包与旧包均保留不覆盖；本轮提前量/口径修复版使用新命名 `WindDesk-Tauri-WebStyle-win-x64-FullLeadFix.zip`（`--only webstyle` 只写该新包，不覆盖 `-Perf.zip`、`-Full.zip`、`-FullFix.zip` 或原版包）；具体文件名、SHA-256 与 `SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json` 与最终汇报为准。
 - 本地 `winddesk_extension.py` 回放缓存（f8801a5 已落地，本次补失效/上限测试）：实测冷解析 ultra.json 约 `21.64 ms`，热身 2 次后 30 次超短期 60 min `dispatch` 中位 `0.0137 ms`（均值 `0.0143 ms`，最大 `0.0233 ms`）；文件 stat 变化会失效重读，LRU 最多 4 个文件。
 - Rust Tauri 外壳 `deploy/winddesk/tauri/src/sidecar.rs` + `main.rs`：sidecar 首行读取改为线程+通道 `recv_timeout`，默认 15 s（`WINDDESK_STARTUP_TIMEOUT_MS`，限幅 0.5–120 s）；超时、无回环地址、地址解析失败、窗口构建失败均 kill+wait 子进程并清理，退出事件仍清理；`rustc --test sidecar.rs` 2 项通过（120 ms 超时测试 <2 s 并回收子进程），Windows x64 交叉构建成功。

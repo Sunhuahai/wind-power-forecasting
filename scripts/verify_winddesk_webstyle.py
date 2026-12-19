@@ -599,6 +599,9 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
     wait_page(page, "forecast")
     page.wait_for_function("() => document.querySelectorAll('#ciTasks button').length===3", timeout=15000)
     champ = {}
+    infer_requests = []
+    page.on("request", lambda request: infer_requests.append(request.post_data or "")
+            if "/api/atlas" in request.url and '"champion_infer"' in (request.post_data or "") else None)
 
     def run_champ(expected_points, label):
         page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }", timeout=15000)
@@ -606,29 +609,71 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
         page.wait_for_function(
             "(pts) => { const p=document.querySelector('#championInline'); "
             "return p && p.textContent.includes('可携带模型推理完成') && "
-            "p.textContent.includes('任务 done') && p.textContent.includes(pts); }",
+            "p.textContent.includes('任务 done') && p.textContent.includes(pts) && p.querySelector('.ci-curve svg'); }",
             arg=expected_points, timeout=60000,
         )
         tag = page.locator("#championInline .ci-actions .ci-tag.ok").inner_text()
-        match = re.search(r"最大差\s+([\d.]+)\s*kW", tag)
-        check(match is not None, f"{label}: missing max diff in {tag}")
+        check("导出时验证最大差" in tag, f"{label}: tag missing export-reference label: {tag}")
+        match = re.search(r"导出时验证最大差\s+([\d.]+)\s*kW", tag)
+        check(match is not None, f"{label}: missing reference diff in {tag}")
         value = float(match.group(1))
         check(value < 0.1, f"{label}: diff too large {value}")
         champ[label] = {"max_abs_diff_kw": value, "job": page.locator("#championInline .ci-job").last.inner_text(), "tag": tag}
+        return tag
 
     run_champ("34560 点", "V7_fixed")
+    check(page.locator("#ciLead option").count() == 24, "V7 fixed should expose all 24 output leads")
+    check(page.locator("#ciLead").input_value() == "60", "V7 fixed default lead should remain 60 min")
+    points_before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    calls_before = len(infer_requests)
+    page.select_option("#ciLead", "70")
+    page.wait_for_timeout(150)
+    points_after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    check(points_before and points_after and points_before != points_after, "V7 fixed lead switch did not update curve")
+    check(len(infer_requests) == calls_before, "V7 fixed lead switch reran inference instead of reusing job result")
+    check(page.locator("#championInline .ci-actions .ci-tag.ok").inner_text() == champ["V7_fixed"]["tag"],
+          "V7 fixed lead switch changed the reference diff tag")
+    check("144 点" in page.locator("#championInline .ci-curve-head").inner_text(), "V7 fixed curve point count missing")
+    champ["V7_fixed"]["lead_selection"] = {
+        "options": 24, "default": "60", "switched": "70", "curve_changed": True, "reused_result": True,
+    }
+
     page.click("#ciLiveMode")
     page.wait_for_timeout(200)
     check("模拟实时起报 10-21 12:00" in page.locator("#championInline").inner_text(), "live issue chip missing")
     run_champ("240 点", "V7_simulated_live")
+    check(page.locator("#ciLead").count() == 0, "simulated live issue should not split its single-issue curve by lead")
+    live_curve = page.locator("#championInline .ci-curve").inner_text()
+    check("保留 24 步" in live_curve and "24 点" in live_curve, f"live curve lost 24 steps: {live_curve}")
+    champ["V7_simulated_live"]["live_24_steps"] = True
+
     page.locator('#ciTasks button[data-task="day_ahead"]').click()
     page.wait_for_timeout(250)
     run_champ("1440 点", "V38_day_ahead")
+    check(page.locator("#ciLead").count() == 0, "day-ahead has only lead 0 and should not show a lead dropdown")
     page.locator('#ciTasks button[data-task="medium_term"]').click()
     page.wait_for_timeout(250)
     run_champ("10080 点", "V33_medium_term")
+    check(page.locator("#ciLead option").count() == 7, "V33 should expose D+1 through D+7 leads")
+    check(page.locator("#ciLead").input_value() == "4", "V33 default lead should remain D+4")
+    medium_before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    calls_before = len(infer_requests)
+    page.select_option("#ciLead", "1")
+    page.wait_for_timeout(150)
+    medium_after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    check(medium_before and medium_after and medium_before != medium_after, "V33 lead switch did not update D1 curve")
+    check(len(infer_requests) == calls_before, "V33 lead switch reran inference instead of reusing job result")
+    check(page.locator("#championInline .ci-actions .ci-tag.ok").inner_text() == champ["V33_medium_term"]["tag"],
+          "V33 lead switch changed the reference diff tag")
+    check("24 点" in page.locator("#championInline .ci-curve-head").inner_text(), "V33 hourly curve point count missing")
+    champ["V33_medium_term"]["lead_selection"] = {
+        "options": 7, "default": "4", "switched": "1", "curve_changed": True, "reused_result": True,
+    }
+    check(page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"),
+          "champion curve caused horizontal overflow")
     panel_text = page.locator("#championInline").inner_text()
-    for token in ("验证目标日", "固定验证切片", "当前实时采集 D+1", "未接入实时特征切片", "历史验证代理不代表本次正确概率"):
+    for token in ("验证目标日", "固定验证切片", "当前实时采集 D+1", "未接入实时特征切片", "历史验证代理不代表本次正确概率",
+                  "导出时验证最大差"):
         check(token in panel_text, f"champion panel missing boundary text: {token}")
     ops["champion"] = champ
 
@@ -696,7 +741,28 @@ def install_fetch_wrapper(page):
                 if (rule.fail) throw new TypeError('simulated network error');
               }
             }
-            const response = await window.__origFetch(input, init);
+            if (body && body.action === 'champion_infer') {
+              window.__inferCalls = (window.__inferCalls || 0) + 1;
+            }
+            let response = await window.__origFetch(input, init);
+            const matchedRules = (window.__delayRules || []).filter(rule => {
+              const matchesPath = url.includes(rule.path || '');
+              const matchesId = rule.bodyId === undefined || (body && body.id === rule.bodyId);
+              const matchesAction = rule.action === undefined || (body && body.action === rule.action);
+              return matchesPath && matchesId && matchesAction;
+            });
+            if (matchedRules.some(rule => rule.dropMaxDiff) && response.ok) {
+              const data = await response.json();
+              if (data && data.comparison && 'max_abs_diff_kw' in data.comparison) delete data.comparison.max_abs_diff_kw;
+              if (data && data.result && data.result.comparison && 'max_abs_diff_kw' in data.result.comparison) {
+                delete data.result.comparison.max_abs_diff_kw;
+              }
+              const headers = new Headers(response.headers);
+              headers.delete('content-length');
+              response = new Response(JSON.stringify(data), {
+                status: response.status, statusText: response.statusText, headers,
+              });
+            }
             if (url.includes('/api/atlas') && body && body.action === 'champion_job') {
               response.clone().json().then(data => {
                 if (data && (data.state === 'done' || data.state === 'error')) {
@@ -828,7 +894,7 @@ def race_suite(browser, base_url, workspace, report):
     page.wait_for_function(
         "() => { const panel=document.querySelector('#championInline'); "
         "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
-        "return tag && tag.textContent.includes('最大差') && panel.textContent.includes('34560 点'); }",
+        "return tag && tag.textContent.includes('导出时验证最大差') && panel.textContent.includes('34560 点'); }",
         timeout=15000,
     )
     result["champion_cross_task"] = {
@@ -874,7 +940,7 @@ def race_suite(browser, base_url, workspace, report):
     page.wait_for_function(
         "() => { const panel=document.querySelector('#championInline'); "
         "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
-        "return tag && tag.textContent.includes('最大差') && panel.textContent.includes('1440 点'); }",
+        "return tag && tag.textContent.includes('导出时验证最大差') && panel.textContent.includes('1440 点'); }",
         timeout=15000,
     )
     result["champion_cross_model"] = {
@@ -882,6 +948,22 @@ def race_suite(browser, base_url, workspace, report):
         "restored_points": "1440",
         "restored_tag": page.locator("#championInline .ci-actions .ci-tag.ok").inner_text(),
     }
+
+    # 5b) Missing exported reference value must display an em dash, never numeric zero.
+    fresh_forecast()
+    set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "dropMaxDiff": True}])
+    page.wait_for_function("() => !document.querySelector('#ciRun').disabled", timeout=10000)
+    page.click("#ciRun")
+    page.wait_for_function(
+        "() => { const tag=document.querySelector('#championInline .ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('导出时验证最大差 —'); }",
+        timeout=30000,
+    )
+    missing_tag = page.locator("#championInline .ci-actions .ci-tag.ok").inner_text()
+    check("导出时验证最大差 —" in missing_tag, f"missing reference diff label wrong: {missing_tag}")
+    check(not re.search(r"导出时验证最大差\s+0(?:\.0+)?\s*kW", missing_tag),
+          f"missing reference diff rendered as zero: {missing_tag}")
+    result["missing_diff"] = {"tag": missing_tag, "rendered_as_zero": False}
 
     # 6) Clock ticks and dynamic renders must not trigger full-body mask rescans.
     page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
@@ -939,6 +1021,73 @@ def race_suite(browser, base_url, workspace, report):
     report["race_console_errors"] = recorder.console
     context.close()
 
+
+def original_style_suite(browser, base_url, workspace, report):
+    """Both UIs share the champion panel; verify lead selection and reference label on OriginalStyle."""
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/", wait_until="domcontentloaded")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#nav a').length>=12 && "
+        "document.querySelectorAll('#championInline .ci-card').length>=3 && "
+        "document.querySelector('#ciRun') && !document.querySelector('#ciRun').disabled",
+        timeout=30000,
+    )
+    page.wait_for_timeout(400)
+    assert_masked(page, workspace)
+    install_fetch_wrapper(page)
+    set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "dropMaxDiff": True}])
+    page.click("#ciRun")
+    page.wait_for_function(
+        "() => { const panel=document.querySelector('#championInline'); "
+        "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('导出时验证最大差 —') && panel.querySelector('.ci-curve svg'); }",
+        timeout=30000,
+    )
+    tag = page.locator("#championInline .ci-actions .ci-tag.ok").inner_text()
+    check("导出时验证最大差 —" in tag, f"OriginalStyle missing diff label wrong: {tag}")
+    check(page.locator("#ciLead option").count() == 24, "OriginalStyle should expose all 24 V7 output leads")
+    check(page.locator("#ciLead").input_value() == "60", "OriginalStyle default V7 lead should remain 60 min")
+    before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    calls_before = page.evaluate("() => window.__inferCalls || 0")
+    page.select_option("#ciLead", "70")
+    page.wait_for_timeout(150)
+    after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    calls_after = page.evaluate("() => window.__inferCalls || 0")
+    check(before and after and before != after, "OriginalStyle V7 lead switch did not update curve")
+    check(calls_after == calls_before, "OriginalStyle lead switch reran inference instead of reusing result")
+    check(page.locator("#championInline .ci-actions .ci-tag.ok").inner_text() == tag,
+          "OriginalStyle lead switch changed reference diff label")
+    page.locator('#ciTasks button[data-task="medium_term"]').click()
+    page.wait_for_timeout(250)
+    page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }", timeout=10000)
+    page.click("#ciRun")
+    page.wait_for_function(
+        "() => { const panel=document.querySelector('#championInline'); "
+        "const tag=panel.querySelector('.ci-actions .ci-tag.ok'); "
+        "return tag && tag.textContent.includes('导出时验证最大差') && panel.textContent.includes('10080 点') && panel.querySelector('#ciLead'); }",
+        timeout=30000,
+    )
+    check(page.locator("#ciLead option").count() == 7, "OriginalStyle V33 should expose D+1 through D+7")
+    mid_before = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    mid_calls = page.evaluate("() => window.__inferCalls || 0")
+    page.select_option("#ciLead", "1")
+    page.wait_for_timeout(150)
+    mid_after = page.locator("#championInline .ci-curve polyline").get_attribute("points")
+    check(mid_before and mid_after and mid_before != mid_after, "OriginalStyle V33 lead switch did not update curve")
+    check(page.evaluate("() => window.__inferCalls || 0") == mid_calls,
+          "OriginalStyle V33 lead switch reran inference")
+    recorder.assert_clean("OriginalStyle suite")
+    result = {
+        "v7_leads": 24, "v7_default": "60", "v7_switched": "70", "v7_reused_result": True,
+        "v33_leads": 7, "v33_reused_result": True,
+        "missing_diff_tag": tag, "masked": True,
+        "console_errors": recorder.console, "failed_requests": recorder.failed, "http_errors": recorder.http_errors,
+    }
+    report["race_regressions"]["original_style"] = result
+    context.close()
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
@@ -977,6 +1126,7 @@ def main() -> int:
                 for vw, vh in VIEWPORTS:
                     audit_viewport(browser, base_url, workspace, vw, vh, args.screenshots, report)
                 race_suite(browser, base_url, workspace, report)
+                original_style_suite(browser, base_url, workspace, report)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()

@@ -75,6 +75,8 @@ def test_ported_v7_matches_frozen_validation_and_uses_no_database(tmp_path, monk
     assert report["samples"] == 34560
     assert report["max_abs_diff_kw"] < 0.002
     assert report["database_required"] is False and report["training_required"] is False
+    assert report["default_lead"] == 60 and len(report["series_by_lead"]) == 24
+    assert report["comparison_reference_label"] == "导出时验证最大差"
 
 
 @pytest.mark.skipif(not (ARTIFACT / "weights.npz").is_file() or not INPUT.is_file(),
@@ -232,3 +234,8 @@ def test_portable_cache_singleflight_and_content_invalidation(tmp_path, monkeypa
             portable.verify_artifact(artifact)
     finally:
         portable._clear_caches()
+
+
+def test_champion_portable_has_single_linear_helper():
+    source = Path(portable.__file__).read_text(encoding="utf-8")
+    assert source.count("def _linear(") == 1

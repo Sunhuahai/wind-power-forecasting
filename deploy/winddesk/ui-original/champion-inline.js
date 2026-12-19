@@ -9,7 +9,7 @@
   const panel = document.getElementById('championInline')
   if (!panel) return
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-  const fmt = (v, d = 2) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—'
+  const fmt = (v, d = 2) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—'
   const tasks = {
     ultra_short: {label:'超短期', replay:'ultra', threshold:60},
     day_ahead: {label:'日前', replay:'day', threshold:60},
@@ -18,7 +18,7 @@
   const role = {champion:'主力', baseline:'基线', comparison:'对照', fallback:'后备'}
   const state = {
     task: 'ultra_short', model: '', catalog: null, workspace: null, liveMode: false,
-    catalogError: '', contexts: new Map(),
+    catalogError: '', contexts: new Map(), leadChoices: new Map(),
     mask: {active:false, station:'', map:{}, patterns:[], observer:null},
   }
 
@@ -172,6 +172,73 @@
     return `${(cal.probability * 100).toFixed(1)}%（${cal.hits}/${cal.days} 日）`
   }
 
+  function referenceDiffText(result) {
+    const shown = fmt(result?.comparison?.max_abs_diff_kw, 4)
+    return shown === '—' ? '导出时验证最大差 —' : `导出时验证最大差 ${shown} kW`
+  }
+
+  function formatLeadLabel(task, value) {
+    const number = Number(value)
+    if (task === 'ultra_short') return `${number} 分钟`
+    if (task === 'medium_term') return `D+${number}`
+    return String(number)
+  }
+
+  function renderCurve(ctx, result) {
+    if (!result) return ''
+    const liveResult = result.mode === 'portable_db_free_simulated_live_issue' || Boolean(result.issue_at)
+    const map = result.series_by_lead && typeof result.series_by_lead === 'object' ? result.series_by_lead : {}
+    const keys = Object.keys(map).sort((a, b) => Number(a) - Number(b))
+    let series = result.series || null
+    let leadControl = ''
+    if (liveResult) {
+      series = result.series || series
+      const steps = result.live_steps ?? (series?.labels?.length || 24)
+      leadControl = `<span class="ci-leadnote">模拟单次起报 · 保留 ${esc(steps)} 步（不按提前量拆分）</span>`
+    } else if (keys.length) {
+      const remembered = state.leadChoices.get(ctx.key)
+      const fallback = result.default_lead ?? result.series?.lead_minutes ?? result.series?.lead ?? keys[0]
+      const preferred = remembered !== undefined && keys.includes(String(remembered))
+        ? String(remembered) : String(fallback)
+      const chosen = keys.includes(preferred) ? preferred : keys[0]
+      series = map[chosen] || series
+      if (keys.length > 1) {
+        const label = ctx.task === 'medium_term' ? '提前日' : '提前量'
+        leadControl = `<label class="ci-lead">${label}<select id="ciLead" aria-label="可携带推理提前量">` +
+          keys.map(key => `<option value="${esc(key)}" ${key === chosen ? 'selected' : ''}>${esc(formatLeadLabel(ctx.task, key))}</option>`).join('') +
+          '</select></label>'
+      } else {
+        leadControl = `<span class="ci-leadnote">提前量 ${esc(formatLeadLabel(ctx.task, keys[0]))}</span>`
+      }
+    }
+    const labels = Array.isArray(series?.labels) ? series.labels : []
+    const values = (Array.isArray(series?.values_mw) ? series.values_mw : [])
+      .map(value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null)
+    const finite = values.filter(value => value !== null)
+    if (!labels.length || !finite.length) return ''
+    const low = Math.min(0, ...finite)
+    const high = Math.max(1e-9, ...finite) * 1.06
+    const W = 1000, H = 170, left = 48, right = 16, top = 14, bottom = 26
+    const span = Math.max(1e-9, high - low)
+    const x = index => left + (W - left - right) * (labels.length <= 1 ? 0 : index / (labels.length - 1))
+    const y = value => top + (H - top - bottom) * (1 - (value - low) / span)
+    const points = values.map((value, index) => value === null ? null : `${x(index).toFixed(1)},${y(value).toFixed(1)}`)
+      .filter(Boolean).join(' ')
+    const energy = finite.reduce((sum, value) => sum + value, 0) * (series?.aggregation === 'hourly_mean' ? 1 : 0.25)
+    const peak = Math.max(...finite)
+    return `<div class="ci-curve" aria-label="可携带推理曲线">
+      <div class="ci-curve-head"><b>${liveResult ? '模拟实时起报曲线' : '可携带推理曲线'}</b>${leadControl}<span class="ci-leadnote">峰值 ${fmt(peak, 2)} MW · 电量 ${fmt(energy, 1)} MWh · ${labels.length} 点</span></div>
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="可携带推理曲线 ${labels.length} 点">
+        <path d="M${left} ${top}H${W - right}M${left} ${H - bottom}H${W - right}" stroke="currentColor" opacity=".16" fill="none"/>
+        <text x="${left - 8}" y="${top + 4}" text-anchor="end">${fmt(high, 1)}</text>
+        <text x="${left - 8}" y="${H - bottom + 4}" text-anchor="end">${fmt(low, 1)}</text>
+        <text x="${left}" y="${H - 7}">${esc(labels[0])}</text>
+        <text x="${W - right}" y="${H - 7}" text-anchor="end">${esc(labels.at(-1))}</text>
+        <polyline fill="none" stroke="var(--accent, #1561ce)" stroke-width="2.4" stroke-linejoin="round" points="${points}"/>
+      </svg>
+    </div>`
+  }
+
   function render() {
     panel.hidden = false
     const ctx = contextFor()
@@ -227,13 +294,14 @@
           <p class="ci-note">${liveMode ? '模拟实时起报用历史逐机 SCADA+NWP 按真实起报时刻构建因果输入，起报后实测/参考置空；无现场实时 SCADA，不等同生产实时预测。' : dec.degraded ? '当前展示原软件模型/历史回放；不把验证复跑或后备试算宣称为可携带实时主力预测。' : '固定历史验证切片不等同于实时预测，不读取未来实测标签；新日期需接入实时逐机 SCADA 与气象切片。'}</p>
           <div class="ci-actions">
             <button type="button" class="primary" id="ciRun" ${canRun ? '' : 'disabled'}>${model?.role === 'champion' ? (liveMode ? '运行模拟实时起报推理（24步）' : '运行可携带主力推理') : '选择主力模型后可运行'}</button>
-            ${result ? `<span class="ci-tag ok">${result.mode === 'portable_db_free_simulated_live_issue' ? '已运行模拟起报 · 未来24步 · ' : '已运行 · '}最大差 ${fmt(result.comparison?.max_abs_diff_kw, 4)} kW</span>` : ''}
+            ${result ? `<span class="ci-tag ok">${result.mode === 'portable_db_free_simulated_live_issue' ? '已运行模拟起报 · 未来24步 · ' : '已运行 · '}${esc(referenceDiffText(result))}</span>` : ''}
           </div>
           ${notice ? `<div class="ci-job">${esc(notice)}</div>` : ''}
           ${job ? `<div class="ci-job">任务 ${esc(job.state)}${job.comparison ? ' · ' + job.comparison.samples + ' 点' : ''}${job.error ? ' · ' + esc(job.error) : ''}</div>` : ''}
           ${error ? `<div class="ci-error" role="alert">${esc(error)}</div>` : ''}
+          <p class="ci-note">“导出时验证最大差”来自导出制品参考值，不是本次推理的独立实测；缺值显示 —。</p>
         </div>
-      </div>`
+      </div>${renderCurve(ctx, result)}`
     panel.querySelectorAll('#ciTasks button').forEach(button => {
       button.onclick = () => {
         state.task = button.dataset.task
@@ -251,6 +319,11 @@
     if (fixedChip) fixedChip.onclick = () => { state.liveMode = false; render() }
     const run = document.getElementById('ciRun')
     if (run) run.onclick = startInfer
+    const leadSelect = document.getElementById('ciLead')
+    if (leadSelect) leadSelect.onchange = () => {
+      state.leadChoices.set(ctx.key, leadSelect.value)
+      render()
+    }
   }
 
   async function startInfer() {
@@ -316,6 +389,11 @@
             target_day: result.target_day || submission.targetDay,
             mode: result.mode || (job.comparison || {}).mode || null,
             issue_at: result.issue_at || (job.comparison || {}).issue_at || null,
+            series: result.series || null,
+            series_by_lead: result.series_by_lead && typeof result.series_by_lead === 'object' ? result.series_by_lead : {},
+            leads: Array.isArray(result.leads) ? result.leads : [],
+            default_lead: result.default_lead ?? null,
+            live_steps: result.live_steps ?? null,
           }
         } else if (job.state === 'error') {
           submission.error = job.error || '推理失败'; submission.notice = ''

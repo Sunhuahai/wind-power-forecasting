@@ -404,7 +404,7 @@
       <div class="atActions"><label>历史批次 <select id="atHistory">${state.history.map(r => `<option value="${r.id}" ${state.output?.id === r.id ? 'selected' : ''}>#${r.id} · ${esc(r.target || '示例')} · ${esc(String(r.created || '').slice(5,16).replace('T',' '))}</option>`).join('') || '<option value="">暂无</option>'}</select></label></div>
       ${state.mode === 'replay' ? '<p class="atNote">当前为验证回放：展示已冻结的验证曲线，不代表本次实时预测。</p>' : '<p class="atNote">日前面板展示当前起报的轻量 GFS 试算；主力新数据推理在独立任务中运行并记录比对。</p>'}
       ${state.notice ? `<div class="atJob">${esc(state.notice)}</div>` : ''}
-      ${state.job ? `<div class="atJob">任务 ${esc(state.job.state)}${state.job.comparison ? ` · 逐点最大差 ${fmt(state.job.comparison.max_abs_diff_kw, 4)} kW · ${state.job.comparison.samples} 点` : ''}${state.job.error ? ` · ${esc(state.job.error)}` : ''}</div>` : ''}
+      ${state.job ? `<div class="atJob">任务 ${esc(state.job.state)}${state.job.comparison ? ` · 导出时验证最大差 ${fmt(state.job.comparison.max_abs_diff_kw, 4)} kW · ${state.job.comparison.samples} 点` : ''}${state.job.error ? ` · ${esc(state.job.error)}` : ''}</div>` : ''}
       ${state.error ? `<div class="atError" role="alert">${esc(state.error)}</div>` : ''}`
     const hist = el('History')
     if (hist) hist.onchange = () => { if (hist.value) call({action:'read', id:Number(hist.value)}).then(r => { state.output = r; state.outputs[state.task] = r; state.outputDemo = false; render() }).catch(e => { state.error = e.message; render() }) }
@@ -525,10 +525,10 @@
         <div><small>十机平均功率</small><b>${fmt(mean, 2)}<small> MW</small></b></div>
         <div><small>峰值功率</small><b>${fmt(peak, 2)}<small> MW</small></b></div>
         <div><small>当日预测电量</small><b>${fmt(energy, 2)}<small> MWh</small></b></div>
-        <div><small>验证逐点最大差</small><b>${diff != null ? fmt(diff, 4) : '—'}<small> kW</small></b></div>`
+        <div><small>导出时验证最大差</small><b>${diff != null ? fmt(diff, 4) : '—'}<small> kW</small></b></div>`
       renderLegend({prediction: nameMap.portable})
       seriesNote = `可携带权重实际新数据推理 · 目标日 ${esc(portableResult.target_day || state.date)} · 提前 ${esc(result.lead_minutes ?? 60)} 分钟 · 单位 MW · 无训练库/无数据库；验证输入切片来自授权验证窗，未读测试集，不显示真实站名/机号。` +
-        (diff != null ? ` 与冻结验证预测逐点最大差 ${fmt(diff, 4)} kW。` : '')
+        (diff != null ? ` 导出时验证最大差 ${fmt(diff, 4)} kW。` : '')
       drawChart({portable: values}, labels, `${portableResult.target_day || state.date} 超短期可携带推理`)
       el('ChartTitle').textContent = `${portableResult.target_day || state.date} 超短期可携带推理`
       el('ChartBadge').textContent = '可携带主力 · 无训练库'

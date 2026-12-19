@@ -164,11 +164,16 @@ def _portable_module():
         return None
 
 
-def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 60,
-                     *, live_issue: bool = False) -> dict:
+def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
+                             *, live_issue: bool = False) -> dict:
+    """Parse one portable inference CSV and build all output-lead series once.
+
+    The returned bundle carries every lead exported by the artifact so the UI
+    can switch leads without rerunning inference. Simulated single-issue runs
+    keep the full 24-step curve (all leads ordered by valid time) ungrouped.
+    """
     import csv
-    lead = lead_minutes if task == "ultra_short" else (4 if task == "medium_term" else 0)
-    by_time: dict[str, float] = {}
+    by_lead: dict[int, dict[str, float]] = {}
     with path.open(encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle)
         header = next(reader, None)
@@ -181,34 +186,88 @@ def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 
         except ValueError as exc:
             raise ValueError("预测文件表头不完整") from exc
         width = len(header)
-        wanted = None if live_issue else str(lead)
         for row in reader:
             if len(row) != width:
                 continue
-            if wanted is not None and row[col_lead] != wanted:
-                continue
+            lead = int(row[col_lead])
             stamp = row[col_valid]
-            by_time[stamp] = by_time.get(stamp, 0.0) + float(row[col_pred])
-    stamps = sorted(by_time)
-    if task == "ultra_short" and live_issue:
-        return {"aggregation": "future_24_steps",
-                "labels": [s[11:16] for s in stamps],
-                "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
-                "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
-    if task == "ultra_short":
-        return {"lead_minutes": lead, "labels": [s[11:16] for s in stamps],
-                "values_mw": [round(by_time[s] / 1000.0, 4) for s in stamps], "unit": "MW",
-                "note": "十机合计，可携带权重在验证输入切片上的实际新推理"}
-    hourly: dict[str, list[float]] = {}
-    for stamp in stamps:
-        hour = stamp[:13]
-        hourly.setdefault(hour, []).append(by_time[stamp])
-    hours = sorted(hourly)
-    return {"lead": lead, "aggregation": "hourly_mean",
-            "labels": [h[11:13] + ":00" for h in hours],
-            "values_mw": [round(sum(hourly[h]) / len(hourly[h]) / 1000.0, 4) for h in hours],
-            "unit": "MW", "note": "十机合计小时均值，可携带权重在验证输入切片上的实际新推理"}
+            target = by_lead.setdefault(lead, {})
+            target[stamp] = target.get(stamp, 0.0) + float(row[col_pred])
 
+    leads = sorted(by_lead)
+    if task == "ultra_short" and live_issue:
+        combined: dict[str, float] = {}
+        for per_lead in by_lead.values():
+            for stamp, value in per_lead.items():
+                combined[stamp] = combined.get(stamp, 0.0) + value
+        stamps = sorted(combined)
+        series = {
+            "aggregation": "future_24_steps",
+            "labels": [stamp[11:16] for stamp in stamps],
+            "values_mw": [round(combined[stamp] / 1000.0, 4) for stamp in stamps],
+            "unit": "MW",
+            "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测",
+        }
+        return {"series": series, "leads": leads, "series_by_lead": {},
+                "default_lead": None, "live_steps": len(stamps)}
+
+    if not leads:
+        raise ValueError("预测文件没有提前量数据")
+    series_by_lead: dict[str, dict] = {}
+    for lead in leads:
+        per_time = by_lead[lead]
+        stamps = sorted(per_time)
+        if task == "ultra_short":
+            block = {
+                "lead_minutes": lead,
+                "labels": [stamp[11:16] for stamp in stamps],
+                "values_mw": [round(per_time[stamp] / 1000.0, 4) for stamp in stamps],
+                "unit": "MW",
+                "note": "十机合计，可携带权重在验证输入切片上的实际新推理",
+            }
+        else:
+            hourly: dict[str, list[float]] = {}
+            for stamp in stamps:
+                hourly.setdefault(stamp[:13], []).append(per_time[stamp])
+            hours = sorted(hourly)
+            block = {
+                "lead": lead,
+                "lead_minutes": lead,
+                "aggregation": "hourly_mean",
+                "labels": [hour[11:13] + ":00" for hour in hours],
+                "values_mw": [round(sum(hourly[hour]) / len(hourly[hour]) / 1000.0, 4)
+                              for hour in hours],
+                "unit": "MW",
+                "note": ("十机合计小时均值，可携带权重在固定验证输入切片上的实际新推理"
+                         if task == "medium_term" else
+                         "十机合计小时均值，日前可携带权重在固定验证输入切片上的实际新推理"),
+            }
+        series_by_lead[str(lead)] = block
+    if task == "ultra_short":
+        default_lead = 60 if 60 in by_lead else leads[0]
+    elif task == "medium_term":
+        default_lead = 4 if 4 in by_lead else leads[0]
+    else:
+        default_lead = 0 if 0 in by_lead else leads[0]
+    return {
+        "series": series_by_lead[str(default_lead)],
+        "leads": leads,
+        "series_by_lead": series_by_lead,
+        "default_lead": default_lead,
+        "live_steps": None,
+    }
+
+
+def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 60,
+                     *, live_issue: bool = False) -> dict:
+    """Return one lead's series (kept for existing callers/tests)."""
+    bundle = _series_by_lead_from_csv(path, task=task, live_issue=live_issue)
+    if live_issue:
+        return bundle["series"]
+    wanted = str(int(lead_minutes) if task in ("ultra_short", "medium_term") else 0)
+    if wanted not in bundle["series_by_lead"]:
+        raise ValueError("提前量超出范围")
+    return bundle["series_by_lead"][wanted]
 
 def _start_champion_infer(params: dict):
     runtime = _champion_module()
@@ -272,7 +331,8 @@ def _start_champion_infer(params: dict):
             out_dir.mkdir(parents=True, exist_ok=True)
             output_csv = out_dir / "portable_predictions.csv"
             summary = module.predict_artifact(artifact, input_slice, output_csv)
-            series = _series_from_csv(output_csv, task=task, live_issue=live_mode)
+            series_bundle = _series_by_lead_from_csv(output_csv, task=task, live_issue=live_mode)
+            series = series_bundle["series"]
             expected = ((live.get("validation_reference") or {}) if live_mode
                         else (portable.get("validation_reference") or {}))
             mode = "portable_db_free_simulated_live_issue" if live_mode else "portable_db_free"
@@ -280,15 +340,20 @@ def _start_champion_infer(params: dict):
                           "samples": summary.get("rows"), "artifact": portable["artifact_rel"],
                           "database_required": False, "training_required": False,
                           "comparison_source": "export_validation_reference",
+                          "comparison_reference_label": "导出时验证最大差",
                           "max_abs_diff_kw": expected.get("max_abs_diff_kw"),
-                          "leads": summary.get("leads"),
+                          "leads": series_bundle["leads"],
                           "by_lead": expected.get("by_lead"),
                           "validation_reference": expected}
             if live_mode:
                 comparison.update(issue_at=live.get("issue_at"), no_live_site_feed=True,
-                                  future_steps=live.get("future_steps"))
+                                  future_steps=live.get("future_steps"),
+                                  live_steps=series_bundle.get("live_steps"))
             result = {"task": task, "target_day": target.isoformat(), "rows": summary.get("rows"),
-                      "series": series, "mode": mode, "leads": summary.get("leads"),
+                      "series": series, "mode": mode, "leads": series_bundle["leads"],
+                      "series_by_lead": series_bundle["series_by_lead"],
+                      "default_lead": series_bundle["default_lead"],
+                      "live_steps": series_bundle.get("live_steps"),
                       "comparison": comparison, "validation_reference": expected}
             if live_mode:
                 result.update(issue_at=live.get("issue_at"), no_live_site_feed=True,

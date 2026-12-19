@@ -602,6 +602,10 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
             lead_diff = part.select((pl.col("portable_kw") - pl.col("frozen_kw")).abs().max()).item()
             by_lead[str(int(lead_value))] = {"samples": int(part.height),
                                              "max_abs_diff_kw": float(lead_diff or 0.0)}
+    leads_list = (sorted(int(value) for value in portable_raw["lead"].unique().to_list())
+                  if "lead" in portable_raw.columns else [])
+    series_by_lead = {}
+    default_lead = None
     if task == "ultra_short" and live_mode:
         curve = (portable_raw.group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("kw")).sort("valid_at"))
         labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
@@ -609,27 +613,38 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
         series_block = {"labels": labels, "values_mw": values, "unit": "MW",
                         "aggregation": "future_24_steps",
                         "note": "单次模拟实时起报：历史逐机 SCADA+NWP 因果输入，未来 24 步，无未来实测"}
-    elif task == "ultra_short":
-        lead_series = 60 if 60 in portable_raw["lead"].unique().to_list() else int(portable_raw["lead"].min())
-        curve = (portable_raw.filter(pl.col("lead") == lead_series)
-                 .group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("kw")).sort("valid_at"))
-        labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
-        values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
-        series_note = "十机合计，可携带权重在验证输入切片上的实际新推理"
-        series_block = {"lead_minutes": lead_series, "labels": labels, "values_mw": values,
-                        "unit": "MW", "note": series_note}
+    elif leads_list:
+        for lead_value in leads_list:
+            part = portable_raw.filter(pl.col("lead") == lead_value)
+            if task == "ultra_short":
+                curve = (part.group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("kw")).sort("valid_at"))
+                labels = [stamp.strftime("%H:%M") for stamp in curve["valid_at"].to_list()]
+                values = [round(float(value) / 1000.0, 4) for value in curve["kw"].to_list()]
+                series_by_lead[str(lead_value)] = {
+                    "lead_minutes": lead_value, "labels": labels, "values_mw": values,
+                    "unit": "MW", "note": "十机合计，可携带权重在验证输入切片上的实际新推理",
+                }
+            else:
+                fleet = (part.group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("fleet_kw")).sort("valid_at"))
+                hourly = (fleet.group_by(pl.col("valid_at").dt.truncate("1h").alias("hour"))
+                          .agg((pl.col("fleet_kw").mean() / 1000.0).alias("mw")).sort("hour"))
+                labels = [stamp.strftime("%H:%M") for stamp in hourly["hour"].to_list()]
+                values = [round(float(value), 4) for value in hourly["mw"].to_list()]
+                series_by_lead[str(lead_value)] = {
+                    "lead": lead_value, "lead_minutes": lead_value,
+                    "labels": labels, "values_mw": values, "unit": "MW",
+                    "aggregation": "hourly_mean",
+                    "note": "十机合计小时均值，可携带权重在固定验证输入切片上的实际新推理",
+                }
+        if task == "ultra_short":
+            default_lead = 60 if 60 in leads_list else leads_list[0]
+        elif task == "medium_term":
+            default_lead = 4 if 4 in leads_list else leads_list[0]
+        else:
+            default_lead = 0 if 0 in leads_list else leads_list[0]
+        series_block = series_by_lead[str(default_lead)]
     else:
-        lead_series = 4 if task == "medium_term" and 4 in portable_raw["lead"].unique().to_list() else int(
-            portable_raw["lead"].min())
-        fleet = (portable_raw.filter(pl.col("lead") == lead_series)
-                 .group_by("valid_at").agg(pl.col("prediction_kw").sum().alias("fleet_kw")).sort("valid_at"))
-        hourly = (fleet.group_by(pl.col("valid_at").dt.truncate("1h").alias("hour"))
-                  .agg((pl.col("fleet_kw").mean() / 1000.0).alias("mw")).sort("hour"))
-        labels = [stamp.strftime("%H:%M") for stamp in hourly["hour"].to_list()]
-        values = [round(float(value), 4) for value in hourly["mw"].to_list()]
-        series_block = {"lead": lead_series, "labels": labels, "values_mw": values, "unit": "MW",
-                        "aggregation": "hourly_mean",
-                        "note": "十机合计小时均值，可携带权重在固定验证输入切片上的实际新推理"}
+        series_block = {"labels": [], "values_mw": [], "unit": "MW", "note": "无可输出提前量"}
     report = {
         "task": task, "target_day": target.isoformat(),
         "mode": "portable_db_free_simulated_live_issue" if live_mode else "portable_db_free",
@@ -637,11 +652,15 @@ def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: i
         "artifact": portable["artifact"], "input_slice": input_slice,
         "output": str(output_path), "database_required": False, "training_required": False,
         "test_unlocked": False, "series": series_block,
+        "series_by_lead": series_by_lead, "leads": leads_list,
+        "default_lead": default_lead,
+        "comparison_reference_label": "导出时验证最大差",
     }
     if live_mode:
         report["issue_at"] = live["issue_at"]
         report["no_live_site_feed"] = True
         report["future_steps"] = live.get("future_steps")
+        report["live_steps"] = len(series_block.get("labels") or [])
     if by_lead is not None:
         report["by_lead"] = by_lead
         report["leads"] = sorted(int(key) for key in by_lead)

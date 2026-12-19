@@ -40,6 +40,10 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "state.mask.observer" in original_js
     assert "state.contexts" in original_js and "job.job_id !== submission.jobId" in original_js
     assert "const ctx = contextFor()" in original_js
+    assert "导出时验证最大差" in original_js and "不是本次推理的独立实测" in original_js
+    assert "v !== null && v !== undefined" in original_js
+    assert "ciLead" in original_js and "series_by_lead" in original_js
+    assert "renderCurve" in original_js and "live_steps" in original_js
     assert "maskText" not in web_js and "applyShellMask" not in web_js
     assert "clockDate.nodeValue" in web_js
     assert "/api/atlas" in web_js
@@ -74,8 +78,8 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
     assert "WindDesk-Tauri-OriginalStyle-win-x64-Perf" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-FullFix" in package
-    assert 'WindDesk-Tauri-WebStyle-win-x64-FullFix": ("WindDesk-Tauri-WebStyle"' in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-FullLeadFix" in package
+    assert 'WindDesk-Tauri-WebStyle-win-x64-FullLeadFix": ("WindDesk-Tauri-WebStyle"' in package
     assert 'WindDesk-Tauri-WebStyle-win-x64-Perf":' not in package
     assert "--only" in package and "webstyle" in package
     assert "WINDDESK_PROFILE=workspace" in package
@@ -96,7 +100,8 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
                   "V38_day_ahead", "V33_medium_term", "backup", "restore",
                   "shutdown", "new_run", "quick_run", "analysis", "stage15",
                   "month14", "lab", "gx", "units", "data", "models", "settings",
-                  "record_race", "mode_race", "champion_cross_task"):
+                  "record_race", "mode_race", "champion_cross_task",
+                  "original_style", "导出时验证最大差", "ciLead", "missing_diff"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",
