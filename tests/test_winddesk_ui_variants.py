@@ -77,11 +77,14 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "stop_child(&mut child)" in tauri_main and "MIN_STARTUP_TIMEOUT" in sidecar_rs
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "WindDesk-Tauri-OriginalStyle-win-x64-Perf" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-FullLeadFix" in package
-    assert 'WindDesk-Tauri-WebStyle-win-x64-FullLeadFix": ("WindDesk-Tauri-WebStyle"' in package
-    assert 'WindDesk-Tauri-WebStyle-win-x64-Perf":' not in package
-    assert "--only" in package and "webstyle" in package
+    assert "WindDesk-Tauri-OriginalStyle-win-x64-Models" in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-Models" in package
+    assert '"WindDesk-Tauri-OriginalStyle-win-x64-Perf":' not in package
+    assert '"WindDesk-Tauri-WebStyle-win-x64-FullLeadFix":' not in package
+    assert "--candidate-models-dir" in package and "候选模型" in package
+    assert "runs/winddesk15/original/候选模型" in package
+    assert "depth: only 4" not in package
+    assert "--only" in package and "tauri" in package and "webstyle" in package
     assert "WINDDESK_PROFILE=workspace" in package
     assert "ui_mode_atlas" in package
     assert "ui-atlas/atlas-full.css" in package
@@ -101,7 +104,8 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
                   "shutdown", "new_run", "quick_run", "analysis", "stage15",
                   "month14", "lab", "gx", "units", "data", "models", "settings",
                   "record_race", "mode_race", "champion_cross_task",
-                  "original_style", "导出时验证最大差", "ciLead", "missing_diff"):
+                  "original_style", "导出时验证最大差", "ciLead", "missing_diff",
+                  "model_management", "候选模型", "WindDesk-Atlas-History"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",

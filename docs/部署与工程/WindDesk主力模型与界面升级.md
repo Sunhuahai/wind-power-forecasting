@@ -162,3 +162,21 @@ uv run python scripts/package_winddesk_champion.py
 - **`_linear` 去重**：3f0acd9 中 `champion_portable.py:141,356` 重复定义覆盖问题已在 f8801a5 合并为单一定义；本轮新增静态回归断言源码仅含一个 `def _linear(`；三种算法独立数值验证与既有测试保持通过。
 - **新增测试/回归数据**：`pytest` 覆盖全部 lead 过滤、V33 D1/D4/D7 差异、模拟单次起报 24 步、缺失参考值为 None、打包分支返回 `comparison_reference_label` 与 `series_by_lead`；浏览器端到端回归新增 `V7 fixed 24 options default 60→70`、`V33 7 options default 4→1`、`V7 live 24 steps`、`missing_diff`、`original_style` 双 UI 检查，切换提前量时 `champion_infer` 请求计数不增加。
 - **交付**：新包 `WindDesk-Tauri-WebStyle-win-x64-FullLeadFix.zip`；旧 `-Perf.zip`、`-Full.zip`、`-FullFix.zip` 均保留不覆盖。Windows 真机/WebView2 未验证、仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX 的边界不变。
+
+
+## 14. 原版外置候选模型恢复、6+4 兼容与旧库隔离（2026-12-20 追加）
+
+- **来源与提取范围**：从用户原版附件 `6b853491-98cc-4fce-a052-e780e8227c03-59893526-618f-422c-a638-0ca892fbf7c6-zip.zip` 仅提取 `WindDesk-1.5/候选模型/` 的 4 个原始文件到本地忽略目录 `runs/winddesk15/original/候选模型/`（不入 git）；未提取原版 zip 中其他 CSV、示例或 exe。
+  | 文件 | 大小 bytes | SHA-256 |
+  |---|---:|---|
+  | `day-R3.wdmodel` | 1,099,952 | `f942cd740c8ff6c121301f773a7aa63d8d850e157cbe57fdae917ee6eedf5bbb` |
+  | `ET-Local-R2.wdmodel` | 1,069,198 | `b9c89d8ea4658690c9c908a0ac7cfa3ebc2a8871060a3b2cc507ca13f1d5780f` |
+  | `ultra-R3.wdmodel` | 12,126,602 | `afe71dcdd575052ace9c237219963f2fef3c0545e0ed01d56694790ff7f74a81` |
+  | `XGB-Residual-R2.wdmodel` | 12,284,496 | `cace4340da6627bff594f32a625aa1bab77e1a4e171c9350c42e591e2d308e5c` |
+- **打包恢复**：`scripts/package_winddesk_champion.py` 新增 `load_candidate_models()` 与 `--candidate-models-dir`（默认 `runs/winddesk15/original/候选模型`），严格校验目录仅含上述 4 个 `winddesk-model-1` 文件并核对 `sha256`；两版 Tauri Windows 包根目录均原样写入 `候选模型/<4 文件>`（及 `SHA256SUMS`），不嵌入 sidecar、不入 git，不自动登记、不改默认值。后续 `--only all` 的兼容版也带同目录；源码包保持纯代码。新包命名 `WindDesk-Tauri-OriginalStyle-win-x64-Models.zip`、`WindDesk-Tauri-WebStyle-win-x64-Models.zip`，旧包全部保留不覆盖。
+- **6+4 兼容实测**：
+  - 原版 `predictor.Model` 结构校验：内置 6 个（`XGB-B`、`GX-ultra-R4`、`GX-ultra-R5`、`ET-1`、`GX-day-R4`、`GX-day-R5`）+ 外置 4 个（`GX-day-R3`、`ET-Local-R2`、`GX-ultra-R3`、`XGB-Residual-R2`）全部通过，manifest 与 `sha256` 一致。
+  - 浏览器模型管理回归（隔离临时工作区）：初始系统 6 个内置模型、默认超短期 `XGB-B` / 日前 `ET-1`；通过“模型管理”页登记 4 个候选 `.wdmodel` 后注册表 10 条；逐个导出 4 个候选包与原始文件内容一致；分别切换日前 `GX-day-R3`、超短期 `GX-ultra-R3` 为默认再恢复 `ET-1` / `XGB-B`，初始与最终默认值一致；OriginalStyle 页面共享注册表同样显示 10 条。系统 6 个模型文件与原始发布包字节一致，未改变任何内置版本或默认值。
+- **旧库隔离**：`deploy/winddesk/server.py` 沿用独立目录 `%LOCALAPPDATA%\WindDesk-Atlas\workspace.sqlite3` 与 `%LOCALAPPDATA%\WindDesk-Atlas-History\workspace.sqlite3`；旧版为 `%LOCALAPPDATA%\WindDesk\workspace.sqlite3` 与 `%LOCALAPPDATA%\WindDesk-History-1.5\workspace.sqlite3`。回归在临时 `LOCALAPPDATA` 预置旧库哨兵文件，完整运行服务/UI/模型登记切换后旧库哈希与目录内容均未变化，新库只写入 `WindDesk-Atlas-History`。
+- **手动迁移说明**（写入两版包内 `使用说明.txt`）：先完全退出新旧两版程序和 sidecar 并备份旧库；再把旧 `WindDesk\workspace.sqlite3` 复制到 `WindDesk-Atlas\workspace.sqlite3`（历史示例从 `WindDesk-History-1.5` 复制到 `WindDesk-Atlas-History`）；启动增强版确认模型与批次正常；切勿同时运行新旧两版写同一迁移副本，可删除新目录恢复初始状态，旧库不动。
+- 边界不变：Linux 交叉构建与 Chromium 等效验证，未在 Windows 真机/WebView2 启动验收；仅 validation、固定验证切片、无生产实时 SCADA、无 ONNX。

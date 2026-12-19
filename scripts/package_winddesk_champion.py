@@ -25,6 +25,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 STAMP = (2026, 12, 19, 0, 0, 0)
 PRIVATE_MARKERS = (b"/" + b"home/", b"/" + b"Users/", b"postgres" + b"ql://", b"windpower" + b"_local", b"PRIVATE " + b"KEY")
+CANDIDATE_MODEL_NAMES = (
+    "day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
+)
+DEFAULT_CANDIDATE_MODELS_DIR = Path("runs/winddesk15/original/候选模型")
+CANDIDATE_NOTE = """附带原版外置“候选模型/”四个原文件：day-R3.wdmodel、ET-Local-R2.wdmodel、ultra-R3.wdmodel、XGB-Residual-R2.wdmodel。不会自动登记、不改变原模型默认值；需要时在“模型管理”页的“独立预测引擎”登记可信模型包选择对应 .wdmodel，再按原流程导出或设为默认。内置 6 个模型保留原版本与默认值（超短期 XGB-B、日前 ET-1），6+4 共 10 个均通过结构兼容校验。
+旧库隔离与手动迁移：旧版 WindDesk 使用 %LOCALAPPDATA%\\WindDesk\\workspace.sqlite3（历史示例 %LOCALAPPDATA%\\WindDesk-History-1.5\\workspace.sqlite3），本增强版使用 %LOCALAPPDATA%\\WindDesk-Atlas\\workspace.sqlite3（历史示例 %LOCALAPPDATA%\\WindDesk-Atlas-History\\workspace.sqlite3）；程序不会自动读写、覆盖或迁移旧库。若需手动迁移：先完全退出新旧两版程序和 sidecar，并备份旧库；再把旧库 workspace.sqlite3 复制到对应的 WindDesk-Atlas 或 WindDesk-Atlas-History 目录；启动本增强版确认模型/批次正常，切勿同时运行新旧两版写入同一工作区。可随时删除新目录恢复初始空库/示例库，旧库保持不动。
+"""
 
 
 def sha256(data: bytes) -> str:
@@ -60,6 +67,40 @@ def write_zip(path: Path, prefix: str, files: dict[str, bytes], modes=None) -> d
         if archive.testzip() is not None:
             raise ValueError(f"Corrupt archive: {path}")
     return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": sha256(path.read_bytes())}
+
+
+def load_candidate_models(directory: Path | None) -> dict[str, bytes]:
+    """Load only the four original external candidate .wdmodel files (not in git)."""
+    if directory is None:
+        raise ValueError("必须通过 --candidate-models-dir 提供原版外置候选模型目录")
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise ValueError(
+            f"缺少原版外置候选模型目录：{directory}；请从原版 ZIP 的 WindDesk-1.5/候选模型/ "
+            "仅提取四个 .wdmodel 到该本地忽略目录（不入 git）")
+    entries = sorted(directory.iterdir())
+    names = sorted(item.name for item in entries if item.is_file())
+    if names != sorted(CANDIDATE_MODEL_NAMES) or len(entries) != len(CANDIDATE_MODEL_NAMES):
+        raise ValueError(f"候选模型目录须且仅包含四个原始 wdmodel {list(CANDIDATE_MODEL_NAMES)}，实际：{names}")
+    loaded = {}
+    for name in CANDIDATE_MODEL_NAMES:
+        data = (directory / name).read_bytes()
+        try:
+            pack = json.loads(data)
+        except Exception as exc:
+            raise ValueError(f"候选模型 {name} 不是有效 JSON") from exc
+        if (not isinstance(pack, dict) or set(pack) != {"manifest", "models", "sha256"}
+                or not isinstance(pack["manifest"], dict)
+                or pack["manifest"].get("format") != "winddesk-model-1"):
+            raise ValueError(f"候选模型 {name} 结构不符合 winddesk-model-1")
+        body = dict(manifest=pack["manifest"], models=pack["models"])
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False, allow_nan=False).encode()
+        if hashlib.sha256(canonical).hexdigest() != pack["sha256"]:
+            raise ValueError(f"候选模型 {name} sha256 校验失败")
+        safe_bytes(name, data)
+        loaded[f"候选模型/{name}"] = data
+    return loaded
 
 
 def refresh_candidate(source_candidate: Path, destination: Path):
@@ -272,6 +313,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "scripts/verify_winddesk_webstyle.py",
         "tests/test_champion_runtime.py",
         "tests/test_winddesk_ui_variants.py",
+        "tests/test_winddesk_models.py",
         "tests/test_winddesk_extension.py",
         "tests/test_champion_portable.py",
         "configs/experiments/v7_us_01_ifs_spatial_3x3_rolling.json",
@@ -323,6 +365,7 @@ uv run python scripts/verify_champions.py --rerun-root runs/winddesk15/champion_
 
 def build(args) -> dict:
     candidate = args.candidate
+    candidate_models = load_candidate_models(getattr(args, "candidate_models_dir", DEFAULT_CANDIDATE_MODELS_DIR))
     refreshed = args.build_root / "champion_candidate"
     refresh_candidate(candidate, refreshed)
     exe = build_exe(refreshed, args.tools, args.build_root / "champion_build", args.base_payload)
@@ -336,11 +379,12 @@ def build(args) -> dict:
 解压到独立目录，双击“启动风迹增强版.cmd”使用独立历史工作区副本。
 原版工作区和原版安装包不被覆盖。导出或转发前请自行脱敏，不要外发真实 SCADA、数据库或凭据。
 主力模型新数据推理需要项目环境、授权训练/验证归档和 PyTorch sidecar；缺少时会明确显示降级原因并回退原软件模型，不伪造概率或精度。
-""".encode("utf-8-sig")
+""" + CANDIDATE_NOTE
+    readme = readme.encode("utf-8-sig")
     only = getattr(args, "only", "all")
     win = None
     source = None
-    if only != "webstyle":
+    if only == "all":
         win = write_zip(
             out / "WindDesk-Champion-compat-win-x64-Perf.zip",
             "WindDesk-Champion",
@@ -349,6 +393,7 @@ def build(args) -> dict:
                 "启动风迹增强版.cmd": launcher,
                 "使用说明.txt": readme,
                 "SOURCE_COMMIT": (commit + "\n").encode(),
+                **candidate_models,
             },
             {"WindDesk-Champion.exe": 0o755},
         )
@@ -367,33 +412,36 @@ def build(args) -> dict:
             "WebView2Loader.dll": webview.read_bytes(),
         }
         variants = {
-            "WindDesk-Tauri-OriginalStyle-win-x64-Perf": ("WindDesk-Tauri-OriginalStyle", {
+            "WindDesk-Tauri-OriginalStyle-win-x64-Models": ("WindDesk-Tauri-OriginalStyle", {
                 "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 增强版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包
+                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包（Models）
 复用原版 WindDesk 1.5 浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测和原有暗色主题，仅在综合驾驶舱/功率预测原位补紧凑的算法选择、可信度、推荐与输入就绪说明。
 同包含内嵌 CPython 的原版 sidecar 与 WebView2Loader.dll；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”无需开发环境，自动启动同目录 WindDesk-Champion.exe 并在退出时结束。
 “启动 WindDesk 增强版.cmd”默认进入独立历史示例库（演示脱敏）；“启动 WindDesk 增强版（本机工作区）.cmd”使用本机工作区模式（不注入演示种子，按本机实际工作区显示）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
-""".encode("utf-8-sig"),
+""" + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
-            "WindDesk-Tauri-WebStyle-win-x64-FullLeadFix": ("WindDesk-Tauri-WebStyle", {
+            "WindDesk-Tauri-WebStyle-win-x64-Models": ("WindDesk-Tauri-WebStyle", {
                 "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": """风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（FullLeadFix）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（FullLeadFix / Models）
 与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
 所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；FullLeadFix 包含全部已输出提前量选择与复用、模拟单次起报 24 步、导出时验证最大差标注，以及延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
 “启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
-""".encode("utf-8-sig"),
+""" + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
         }
         outputs = {}
         for filename, (prefix, extra) in variants.items():
             if only == "webstyle" and not filename.startswith("WindDesk-Tauri-WebStyle"):
                 continue
+            if only == "originalstyle" and not filename.startswith("WindDesk-Tauri-OriginalStyle"):
+                continue
             files = dict(common); files.update(extra); files["SOURCE_COMMIT"] = (commit + "\n").encode()
+            files.update(candidate_models)
             outputs[prefix] = write_zip(out / (filename + ".zip"), prefix, files,
                 {"WindDesk-Champion-Tauri.exe":0o755,"WindDesk-Champion.exe":0o755,"WebView2Loader.dll":0o755})
         tauri_result = outputs
@@ -411,8 +459,10 @@ def main() -> int:
     parser.add_argument("--build-root", type=Path, default=Path("runs/winddesk15/champion_package"))
     parser.add_argument("--output", type=Path,
                         default=Path("周进展/2026-W51（12-14～12-20）/归档/本地交付"))
-    parser.add_argument("--only", choices=("all", "webstyle"), default="all",
-                        help="webstyle: only write the new WebStyle Full zip; keeps existing packages untouched")
+    parser.add_argument("--candidate-models-dir", type=Path, default=DEFAULT_CANDIDATE_MODELS_DIR,
+                        help="local ignored directory holding the four original 候选模型/*.wdmodel files")
+    parser.add_argument("--only", choices=("all", "tauri", "webstyle", "originalstyle"), default="all",
+                        help="tauri: write only both new Tauri Models zips; keeps existing packages untouched")
     args = parser.parse_args()
     result = build(args)
     report = args.build_root / "package-report.json"

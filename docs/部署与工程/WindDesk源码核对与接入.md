@@ -34,3 +34,9 @@ Windows 上用 64 位 CPython 3.14 安装生成目录的 requirements.txt，运�
 2026-12-20 示例使用采集账本对应的 GFS 输入。梯度树、样条日发电量分别为 465.181 和 480.634 MWh，两条曲线共 48 个值与同批网页快照的最大绝对差为 0 MW。该检查不表示预测误差为零。未评估测试集，正式并网点准确率仍为空。Windows 构建仅做交叉编译和嵌入文件校验，Windows 真机启动待验。
 
 跨平台 Rust 配套客户端（自动滚动气象、超短期实测跟随、中期与分平台打包）见 `WindAtlas跨平台客户端.md`。
+
+
+## 2026-12-20 外置候选模型与旧库隔离
+
+- 原版发布包外置 `候选模型/` 的四个原始 `.wdmodel`（`day-R3.wdmodel`、`ET-Local-R2.wdmodel`、`ultra-R3.wdmodel`、`XGB-Residual-R2.wdmodel`）已从原版附件仅提取到本地忽略目录 `runs/winddesk15/original/候选模型/`，不提交 git；重新打包时原样放入两版 Windows 包根目录 `候选模型/`，不嵌入 sidecar、不自动登记、不改变内置 6 个模型与默认值（超短期 `XGB-B`、日前 `ET-1`）。6+4 结构兼容、登记/导出/切换与恢复默认已回归。
+- 旧版数据库为 `%LOCALAPPDATA%\WindDesk\workspace.sqlite3`（历史示例 `%LOCALAPPDATA%\WindDesk-History-1.5\workspace.sqlite3`），增强版固定使用 `%LOCALAPPDATA%\WindDesk-Atlas\workspace.sqlite3`（历史示例 `%LOCALAPPDATA%\WindDesk-Atlas-History\workspace.sqlite3`），程序不会自动读写或迁移旧库。手动迁移前须退出新旧程序并备份旧库，再把旧 `workspace.sqlite3` 复制到对应 `WindDesk-Atlas` / `WindDesk-Atlas-History` 目录，不要同时运行新旧两版写入同一工作区。

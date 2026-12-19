@@ -14,6 +14,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CANDIDATE = ROOT / "runs/winddesk15/champion_package/champion_candidate"
 DEFAULT_OUTPUT = ROOT / "runs/winddesk15/bench/webstyle_full_verify.json"
 DEFAULT_SCREENSHOTS = ROOT / "runs/winddesk15/screenshots"
+DEFAULT_CANDIDATE_MODELS = ROOT / "runs/winddesk15/original/候选模型"
+CANDIDATE_MODEL_NAMES = ("day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel")
 DEFAULT_CHROME = "/opt/google/chrome/chrome"
 VIEWPORTS = ((1366, 768), (1093, 614), (911, 512))
 PAGE_ORDER = ("dashboard", "forecast", "analysis", "auto", "gx", "stage15",
@@ -1088,11 +1091,135 @@ def original_style_suite(browser, base_url, workspace, report):
     report["race_regressions"]["original_style"] = result
     context.close()
 
+
+def model_management_suite(browser, base_url, candidate_models_dir, report):
+    """Register/export/switch the original 6 built-in + 4 external candidate models."""
+    candidate_models_dir = Path(candidate_models_dir)
+    files = sorted(p.name for p in candidate_models_dir.glob("*.wdmodel")) if candidate_models_dir.is_dir() else []
+    check(files == sorted(CANDIDATE_MODEL_NAMES),
+          f"candidate model dir must contain exactly {sorted(CANDIDATE_MODEL_NAMES)}: {candidate_models_dir}")
+    expected = {}
+    for name in CANDIDATE_MODEL_NAMES:
+        path = candidate_models_dir / name
+        pack = json.loads(path.read_bytes())
+        expected[name] = {"path": path, "pack": pack, "version": pack["manifest"]["version"], "hash": pack["sha256"]}
+
+    initial = http_json(base_url + "/api/registry")
+    initial_packages = initial["packages"]
+    check(len(initial_packages) == 6, f"initial built-in model count should be 6, got {len(initial_packages)}")
+    builtin_versions = sorted(p["version"] for p in initial_packages)
+    check(builtin_versions == sorted(["XGB-B", "GX-ultra-R4", "GX-ultra-R5", "ET-1", "GX-day-R4", "GX-day-R5"]),
+          f"unexpected built-in versions: {builtin_versions}")
+    defaults = {p["task"]: {"hash": p["hash"], "version": p["version"]}
+                for p in initial_packages if p["active"]}
+    check(defaults.get("ultra", {}).get("version") == "XGB-B" and defaults.get("day", {}).get("version") == "ET-1",
+          f"unexpected initial defaults: {defaults}")
+
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.wait_for_timeout(500)
+    assert_masked(page, {"station": "旗开风电场", "turbines": {}})
+    page.click('#nav a[href="#models"]')
+    wait_page(page, "models")
+    page.wait_for_function("() => document.querySelectorAll('#registry tbody tr').length===6", timeout=15000)
+    registered = 0
+    for name in CANDIDATE_MODEL_NAMES:
+        item = expected[name]
+        page.wait_for_selector("#register", timeout=10000)
+        page.set_input_files("#register", str(item["path"]))
+        registered += 1
+        page.wait_for_function(
+            "([count, version]) => document.querySelectorAll('#registry tbody tr').length===count && "
+            "(document.querySelector('#regMsg')?.textContent||'').includes(version)",
+            arg=[6 + registered, item["version"]], timeout=20000,
+        )
+        info = http_json(base_url + "/api/registry")
+        check(len(info["packages"]) == 6 + registered, "registry row count mismatch after candidate registration")
+        current_defaults = {p["task"]: p["version"] for p in info["packages"] if p["active"]}
+        check(current_defaults == {task: value["version"] for task, value in defaults.items()},
+              f"registering {name} changed defaults: {current_defaults}")
+
+    after_register = http_json(base_url + "/api/registry")
+    versions = sorted(p["version"] for p in after_register["packages"])
+    expected_versions = sorted(builtin_versions + [item["version"] for item in expected.values()])
+    check(versions == expected_versions, f"6+4 versions mismatch: {versions}")
+
+    exported = {}
+    for name in CANDIDATE_MODEL_NAMES:
+        item = expected[name]
+        with page.expect_download(timeout=30000) as download_info:
+            page.click(f'#registry button[data-download="{item["hash"]}"]')
+        download = download_info.value
+        saved = Path(download.path()).read_text(encoding="utf-8")
+        parsed = json.loads(saved)
+        check(parsed == item["pack"], f"exported {name} differs from original package")
+        check(parsed["sha256"] == item["hash"], f"exported {name} hash mismatch")
+        exported[name] = {"filename": download.suggested_filename, "version": item["version"], "hash": item["hash"]}
+
+    switches = []
+    for task, candidate_name in (("day", "day-R3.wdmodel"), ("ultra", "ultra-R3.wdmodel")):
+        candidate_hash = expected[candidate_name]["hash"]
+        candidate_version = expected[candidate_name]["version"]
+        original_hash = defaults[task]["hash"]
+        original_version = defaults[task]["version"]
+        page.wait_for_selector(f'#registry button[data-use="{candidate_hash}"]', timeout=10000)
+        page.click(f'#registry button[data-use="{candidate_hash}"]')
+        page.wait_for_function(
+            "(arg) => fetch('/api/registry').then(r=>r.json()).then(d=>"
+            "d.packages.some(p=>p.task===arg.task && p.active && p.version===arg.version))",
+            arg={"task": task, "version": candidate_version}, timeout=10000,
+        )
+        page.wait_for_selector(f'#registry button[data-use="{original_hash}"]', timeout=10000)
+        page.click(f'#registry button[data-use="{original_hash}"]')
+        page.wait_for_function(
+            "(arg) => fetch('/api/registry').then(r=>r.json()).then(d=>"
+            "d.packages.some(p=>p.task===arg.task && p.active && p.version===arg.version))",
+            arg={"task": task, "version": original_version}, timeout=10000,
+        )
+        switches.append({"task": task, "candidate": candidate_version, "restored_default": original_version})
+
+    final = http_json(base_url + "/api/registry")
+    final_defaults = {p["task"]: p["version"] for p in final["packages"] if p["active"]}
+    check(final_defaults == {task: value["version"] for task, value in defaults.items()},
+          f"defaults not restored after switching: {final_defaults}")
+    check(len(final["packages"]) == 10, "expected 6+4 package registry")
+
+    # Shared model management UI on OriginalStyle also sees all ten packages.
+    page.goto(base_url + "/", wait_until="domcontentloaded")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#nav a').length>=12 && "
+        "document.querySelectorAll('#championInline .ci-card').length>=3", timeout=30000,
+    )
+    page.click('#nav a[href="#models"]')
+    page.wait_for_function("() => document.querySelectorAll('#registry tbody tr').length===10", timeout=15000)
+    original_rows = page.locator("#registry tbody tr").count()
+    recorder.assert_clean("model management suite")
+    report["model_management"] = {
+        "builtin_models": 6,
+        "candidate_models": 4,
+        "builtin_versions": builtin_versions,
+        "candidate_versions": sorted(item["version"] for item in expected.values()),
+        "initial_defaults": defaults,
+        "restored_defaults": final_defaults,
+        "registered_versions": sorted(item["version"] for item in expected.values()),
+        "exported": exported,
+        "switches": switches,
+        "original_style_registry_rows": original_rows,
+        "candidate_files": {name: str(expected[name]["path"].relative_to(ROOT))
+                            if expected[name]["path"].is_relative_to(ROOT) else str(expected[name]["path"])
+                            for name in CANDIDATE_MODEL_NAMES},
+    }
+    context.close()
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--screenshots", type=Path, default=DEFAULT_SCREENSHOTS)
+    parser.add_argument("--candidate-models-dir", type=Path, default=DEFAULT_CANDIDATE_MODELS)
     parser.add_argument("--chrome", default=DEFAULT_CHROME)
     args = parser.parse_args()
     try:
@@ -1104,7 +1231,20 @@ def main() -> int:
     if not (candidate / "web/atlas.html").is_file():
         print(f"candidate atlas.html not found: {candidate}", file=sys.stderr)
         return 2
+    candidate_models = args.candidate_models_dir.resolve()
+    if not candidate_models.is_dir():
+        print(f"candidate models dir not found: {candidate_models}", file=sys.stderr)
+        return 2
     work = Path(tempfile.mkdtemp(prefix="winddesk-webstyle-verify-"))
+    old_db_files = {
+        "WindDesk": work / "localappdata" / "WindDesk" / "workspace.sqlite3",
+        "WindDesk-History-1.5": work / "localappdata" / "WindDesk-History-1.5" / "workspace.sqlite3",
+    }
+    for path in old_db_files.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"OLD-WINDDESK-DB-SENTINEL:" + path.parent.name.encode())
+    old_db_hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest()
+                     for name, path in old_db_files.items()}
     args.screenshots.mkdir(parents=True, exist_ok=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {
@@ -1127,9 +1267,22 @@ def main() -> int:
                     audit_viewport(browser, base_url, workspace, vw, vh, args.screenshots, report)
                 race_suite(browser, base_url, workspace, report)
                 original_style_suite(browser, base_url, workspace, report)
+                model_management_suite(browser, base_url, candidate_models, report)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()
+        for name, path in old_db_files.items():
+            check(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == old_db_hashes[name],
+                  f"old {name} database was modified")
+            check([p.name for p in path.parent.iterdir()] == ["workspace.sqlite3"],
+                  f"old {name} database directory gained files")
+        new_db = work / "localappdata" / "WindDesk-Atlas-History" / "workspace.sqlite3"
+        check(new_db.is_file(), "new WindDesk-Atlas-History database not created in isolated path")
+        report["database_isolation"] = {
+            "old_databases_untouched": sorted(old_db_files),
+            "old_db_sha256": old_db_hashes,
+            "new_demo_db": str(new_db.relative_to(work)),
+        }
         report["passed"] = True
         print(json.dumps({
             "passed": True,
@@ -1138,6 +1291,8 @@ def main() -> int:
             "downloads": len(report["downloads"]),
             "operations": sorted(report["operations"]),
             "race_regressions": sorted(report["race_regressions"]),
+            "model_management": {"builtin": 6, "candidate": 4, "defaults_restored": True},
+            "database_isolation": report["database_isolation"],
             "champion": {k: v["max_abs_diff_kw"] for k, v in report["operations"]["champion"].items()},
             "output": str(args.output),
         }, ensure_ascii=False, indent=2))
