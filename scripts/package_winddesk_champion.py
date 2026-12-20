@@ -35,6 +35,13 @@ PRIVATE_MARKERS = (
 FORBIDDEN_STATION_TOKEN = "\u65d7\u5f00"
 FORBIDDEN_STATION_FULL = "\u65d7\u5f00\u98ce\u7535\u573a"
 NEUTRAL_STATION_LABEL = "十机风电场"
+FORBIDDEN_ENCODINGS = ("utf-8", "utf-16-le", "gb18030")
+FORBIDDEN_NEEDLES = tuple(
+    (f"{label}:{enc}", token.encode(enc))
+    for label, token in (("full", FORBIDDEN_STATION_FULL), ("short", FORBIDDEN_STATION_TOKEN))
+    for enc in FORBIDDEN_ENCODINGS
+)
+NESTED_ARCHIVE_SUFFIXES = (".zip", ".xlsx", ".docx", ".pptx", ".jar", ".whl")
 CANDIDATE_MODEL_NAMES = (
     "day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
 )
@@ -48,16 +55,66 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def assert_no_station_leak(name: str, data: bytes, *, depth: int = 0) -> None:
+    """Scan filename and content across encodings (no extension whitelist), recursively."""
+    if FORBIDDEN_STATION_TOKEN in name or FORBIDDEN_STATION_FULL in name:
+        raise ValueError(f"Forbidden station identifier found in filename {name}")
+    for label, needle in FORBIDDEN_NEEDLES:
+        if needle in data:
+            raise ValueError(f"Forbidden station identifier ({label}) found in {name}")
+    if depth >= 4:
+        return
+    lower = name.lower()
+    if lower.endswith(".zst"):
+        zstd = shutil.which("zstd")
+        if not zstd:
+            raise ValueError(f"zstd CLI is required to scan compressed entry {name}")
+        proc = subprocess.run([zstd, "-d", "-c"], input=data, capture_output=True, check=True)
+        assert_no_station_leak(f"{name}[zstd]", proc.stdout, depth=depth + 1)
+    elif lower.endswith(NESTED_ARCHIVE_SUFFIXES) or data[:4] == b"PK\x03\x04":
+        try:
+            with ZipFile(io.BytesIO(data)) as nested:
+                for info in nested.infolist():
+                    if info.filename.endswith("/"):
+                        continue
+                    assert_no_station_leak(f"{name}!{info.filename}", nested.read(info.filename), depth=depth + 1)
+        except ValueError:
+            raise
+        except Exception:
+            # Not a valid ZIP archive despite signature/extension; raw bytes already scanned.
+            pass
+
+
 def safe_bytes(name: str, data: bytes):
+    assert_no_station_leak(name, data)
     for marker in PRIVATE_MARKERS:
         if marker in data:
             raise ValueError(f"Private marker {marker!r} found in {name}")
-    if FORBIDDEN_STATION_TOKEN.encode("utf-8") in data:
-        raise ValueError(f"Forbidden station identifier found in {name}")
+
+
+def deidentify_office_zip(path: Path) -> None:
+    """De-identify text/XML entries inside a staged Office ZIP (.xlsx) in place."""
+    if not path.is_file():
+        return
+    changed = False
+    buf = io.BytesIO()
+    with ZipFile(path, "r") as src, ZipFile(buf, "w", ZIP_DEFLATED, compresslevel=9) as dst:
+        for info in src.infolist():
+            raw = src.read(info.filename)
+            if info.filename.lower().endswith((".xml", ".rels")):
+                text = raw.decode("utf-8", errors="ignore")
+                if FORBIDDEN_STATION_FULL in text or FORBIDDEN_STATION_TOKEN in text:
+                    text = text.replace(FORBIDDEN_STATION_FULL, NEUTRAL_STATION_LABEL)
+                    text = text.replace(FORBIDDEN_STATION_TOKEN, NEUTRAL_STATION_LABEL)
+                    raw = text.encode("utf-8")
+                    changed = True
+            dst.writestr(info, raw)
+    if changed:
+        path.write_bytes(buf.getvalue())
 
 
 def patch_original_web_deidentify(destination: Path) -> None:
-    """De-identify original generated web assets in the copied staging tree only."""
+    """De-identify original generated web and Office template assets in staging only."""
     lab_path = destination / "web" / "lab.js"
     if lab_path.is_file():
         text = lab_path.read_text(encoding="utf-8")
@@ -65,6 +122,8 @@ def patch_original_web_deidentify(destination: Path) -> None:
             text = text.replace(FORBIDDEN_STATION_FULL, NEUTRAL_STATION_LABEL)
             text = text.replace(FORBIDDEN_STATION_TOKEN, NEUTRAL_STATION_LABEL)
             lab_path.write_text(text, encoding="utf-8")
+    deidentify_office_zip(destination / "report.xlsx")
+    shutil.rmtree(destination / "tests", ignore_errors=True)
 
 
 def zip_entry(archive: ZipFile, name: str, data: bytes, mode: int = 0o644):
@@ -80,8 +139,12 @@ def write_zip(path: Path, prefix: str, files: dict[str, bytes], modes=None) -> d
     content = dict(files)
     content["SHA256SUMS"] = "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(content.items())).encode()
     for name, data in content.items():
-        if not name.lower().endswith((".exe", ".dll", ".zip", ".png", ".ico", ".woff", ".woff2")):
+        if name.lower().endswith((".exe", ".dll")):
+            assert_no_station_leak(name, data)
+        elif not name.lower().endswith((".png", ".ico", ".woff", ".woff2")):
             safe_bytes(name, data)
+        else:
+            assert_no_station_leak(name, data)
     path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(path, "w") as archive:
         for name, data in sorted(content.items()):
@@ -312,7 +375,7 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         if not path.is_file():
             continue
         rel = path.relative_to(candidate).as_posix()
-        if any(part in {"__pycache__", "build"} for part in Path(rel).parts) or path.suffix in {".pyc", ".pyo", ".log"}:
+        if any(part in {"__pycache__", "build", "tests"} for part in Path(rel).parts) or path.suffix in {".pyc", ".pyo", ".log"}:
             continue
         if rel.endswith("workspace.sqlite3") or ".sqlite3" in path.name:
             continue
@@ -324,7 +387,7 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         skip_base.update({"demo12.seed", "build/demo12.seed"})
     with ZipFile(base_payload) as base:
         for name in base.namelist():
-            if name.endswith("/") or name in skip_base or name.endswith(".pyi"):
+            if name.endswith("/") or name in skip_base or name.endswith(".pyi") or name.startswith("tests/"):
                 continue
             order.append(name)
             entries[name] = overrides.get(name, base.read(name))
@@ -338,11 +401,12 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
     with ZipFile(payload_path, "w", ZIP_DEFLATED, compresslevel=9) as archive, manifest_path.open("w") as manifest:
         for rel in order:
             data = entries[rel]
-            if rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg")):
+            # Enforce station-identifier scan on ALL filenames and contents (no extension whitelist),
+            # including nested ZIP/Office/zstd payloads. Private path markers skip vendored Lib/.
+            assert_no_station_leak(rel, data)
+            if rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg", ".mjs", ".cjs")):
                 if rel in overrides or not rel.startswith("Lib/"):
                     safe_bytes(rel, data)
-                elif FORBIDDEN_STATION_TOKEN.encode("utf-8") in data:
-                    raise ValueError(f"Forbidden station identifier found in {rel}")
             archive.writestr(rel, data)
             manifest.write(f"{sha256(data)}\n")
     refs = tools / "microsoft.netframework.referenceassemblies.net48/build/.NETFramework/v4.8"
@@ -531,10 +595,10 @@ def build(args) -> dict:
             "WindDesk-Tauri-Unified-win-x64": ("WindDesk-Tauri-Unified", {
                 "启动 WindDesk.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，AuditFix2）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，AuditFix3）
 同一 Tauri 主程序、同一 sidecar、同一工作区与同一数据库；无需重启即可在顶栏“风迹航电 / WindDesk 经典”之间切换，并保留当前页面、任务、输入、日期、批次、进行中推理和已运行结果。
 保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存并串行提交（最新选择优先，演示库与本机工作区隔离），跨随机端口重启仍生效。
-本次修复：修复三栏航电顶栏界面切换按钮被压缩重叠并完成 1366×768/1093×614/911×512 三视图尺寸核查；完善备份空态与未选 CSV 文件提示；界面偏好保存改为最新优先串行队列；上传与大 JSON 读取移出全局 UPLOAD 锁并增加并发内存上限；对外可见源码、文档、提示与演示展示统一去标识化。
+本次修复：剔除内嵌载荷中的 tests/ 开发测试与报告模板目录（含 template.mjs）；对运行期报表模板 report.xlsx 内 XML 做去标识化；打包扫描取消后缀白名单，覆盖文件名、全文件内容（UTF-8/UTF-16LE/GB18030）、嵌套 ZIP/Office 与解压 zstd 种子；并保留 AuditFix2 全部修复（三栏顶栏切换布局、偏好串行队列、UPLOAD 锁外有界读取、备份空态与文件提示）。
 可携带推理电量统一按后端显式步长计算（V7 每点 10 分钟/1/6 h，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh；日前/中期小时均值 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 —），中期提前日按 D+1～D+7 日单位显示。内置 6 个模型与外置“候选模型/”4 个原文件均保留，6+4 兼容、登记/导出/切换与默认值回归保持。
 体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩；派生 R4/R5 以无损增量共享基础权重（运行时重建/导出的模型包 SHA-256 与原版一致），浏览器模型脚本由本机基础模型按需生成；保留全部模型、离线能力与既有功能。
 “启动 WindDesk.cmd”默认独立历史示例库（演示脱敏）；“启动 WindDesk（本机工作区）.cmd”使用本机工作区模式（不注入演示种子）。
@@ -543,7 +607,7 @@ def build(args) -> dict:
             }),
         }
         outputs = {}
-        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix2"}
+        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix3"}
         for filename, (prefix, extra) in variants.items():
             if only not in ("all", "tauri", "unified"):
                 continue

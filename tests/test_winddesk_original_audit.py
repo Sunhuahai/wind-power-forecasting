@@ -247,30 +247,59 @@ def test_fixed_source_contracts_for_paths_and_generated_model_assets():
     assert "clockDate.nodeValue" in cockpit and "maskSubtree" in cockpit and "state.mask.patterns" in cockpit
     assert "setTimeout(applyDemoMask" not in cockpit
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix2" in package
+    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix3" in package
 
 
 def test_winddesk_sources_and_packaging_are_deidentified(tmp_path):
+    import io
+    from zipfile import ZipFile
+
     from scripts import package_winddesk_champion as pkg
 
     forbidden = "\u65d7\u5f00"
+    forbidden_full = "\u65d7\u5f00\u98ce\u7535\u573a"
     for path in sorted((ROOT / "deploy/winddesk").rglob("*")):
         if not path.is_file():
             continue
-        if path.suffix in {".py", ".js", ".css", ".html", ".md", ".txt", ".cs", ".json", ".svg", ".toml", ".rs"}:
+        if path.suffix in {".py", ".js", ".mjs", ".cjs", ".css", ".html", ".md", ".txt", ".cs", ".json", ".svg", ".toml", ".rs"}:
             text = path.read_text(encoding="utf-8")
             assert forbidden not in text, f"Forbidden station token found in {path}"
     with pytest.raises(ValueError, match="Forbidden station identifier"):
         pkg.safe_bytes("web/test.js", f"const s = '{forbidden}';".encode("utf-8"))
 
-    # Packaging overlay de-identifies original generated lab.js without editing source candidate.
+    # No extension whitelist: .mjs, .bin, filenames, UTF-8/UTF-16LE/GB18030 must all fail.
+    for enc in ("utf-8", "utf-16-le", "gb18030"):
+        with pytest.raises(ValueError, match="Forbidden station identifier"):
+            pkg.assert_no_station_leak("tests/reportdev/template.mjs", forbidden_full.encode(enc))
+        with pytest.raises(ValueError, match="Forbidden station identifier"):
+            pkg.assert_no_station_leak("data/blob.bin", forbidden.encode(enc))
+    with pytest.raises(ValueError, match="filename"):
+        pkg.assert_no_station_leak(f"docs/{forbidden}.bin", b"ok")
+
+    # Nested ZIP / Office XML content must also be scanned and caught.
+    nested_buf = io.BytesIO()
+    with ZipFile(nested_buf, "w") as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", f"<x:v>{forbidden_full}功率预测报告</x:v>".encode("utf-8"))
+    with pytest.raises(ValueError, match="Forbidden station identifier"):
+        pkg.assert_no_station_leak("report.xlsx", nested_buf.getvalue())
+
+    # Packaging overlay de-identifies lab.js and report.xlsx, and removes tests/ dev templates.
     stage = tmp_path / "stage"
     (stage / "web").mkdir(parents=True)
+    (stage / "tests" / "reportdev").mkdir(parents=True)
+    (stage / "tests" / "reportdev" / "template.mjs").write_text(forbidden_full, encoding="utf-8")
     lab = stage / "web/lab.js"
-    lab.write_text(f"<p>{forbidden}\u98ce\u7535\u573a · 固定历史样本</p>", encoding="utf-8")
+    lab.write_text(f"<p>{forbidden_full} · 固定历史样本</p>", encoding="utf-8")
+    xlsx = stage / "report.xlsx"
+    xlsx.write_bytes(nested_buf.getvalue())
     pkg.patch_original_web_deidentify(stage)
+    assert not (stage / "tests").exists()
     assert forbidden not in lab.read_text(encoding="utf-8")
     assert "十机风电场" in lab.read_text(encoding="utf-8")
+    pkg.assert_no_station_leak("report.xlsx", xlsx.read_bytes())
+    with ZipFile(xlsx) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "十机风电场功率预测报告" in sheet
 
 
 def test_ingest_error_message_deidentified_and_unit_matching_preserved():
