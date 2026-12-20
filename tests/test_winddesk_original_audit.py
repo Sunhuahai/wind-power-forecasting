@@ -247,7 +247,74 @@ def test_fixed_source_contracts_for_paths_and_generated_model_assets():
     assert "clockDate.nodeValue" in cockpit and "maskSubtree" in cockpit and "state.mask.patterns" in cockpit
     assert "setTimeout(applyDemoMask" not in cockpit
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix3" in package
+    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix4" in package
+
+
+def test_atlas_grid_deidentification_preserves_inference_and_rejects_wrong_grid():
+    from scripts import package_winddesk_champion as pkg
+    from windpower.fleet import winddesk_extension
+
+    sample_lat, sample_lon = 2475 / 100, 10975 / 100
+    assert pkg.grid_token([sample_lat, sample_lon]) == winddesk_extension.grid_token([sample_lat, sample_lon])
+    token = pkg.grid_token([sample_lat, sample_lon])
+    assert token.startswith("grid-sha256:") and f"{sample_lat:.2f}" not in token and f"{sample_lon:.2f}" not in token
+
+    # Coordinator-pair scanner catches array, spaced, reversed, and named lat/lon fields.
+    for bad in (
+        json.dumps({"grid": [sample_lat, sample_lon]}),
+        json.dumps({"grid": [sample_lon, sample_lat]}),
+        f"{sample_lat:.2f} , {sample_lon:.2f}",
+        json.dumps({"lat": sample_lat}),
+        json.dumps({"longitude": sample_lon}),
+    ):
+        with pytest.raises(ValueError, match="coordinate"):
+            pkg.assert_no_coord_pair_leak("atlas/test.json", bad.encode("utf-8"))
+    # Ordinary single numeric power/wind floats must not trigger false positives.
+    pkg.assert_no_coord_pair_leak("web/data.js", json.dumps({"power_mw": [sample_lat, 12.3]}).encode("utf-8"))
+
+    # Synthetic model + request + refs: identical output, wrong grid rejected.
+    model = {
+        "grid": [sample_lat, sample_lon],
+        "cap_kw": 52160,
+        "train_end": "2024-01-01",
+        "trees": [[0, 10.0, 1000.0, 2000.0]],
+        "spline": {"edges": [0.0, 20.0], "pieces": [[0.0, 1000.0, 500.0]], "linear": [0.0, 0.0, 0.0, 0.0]},
+        "calibration": {
+            "split_mw": 2.0,
+            "all": {"days": 80, "hits": {"LightGBM": 50, "Spline": 46}},
+            "groups": [
+                {"days": 40, "hits": {"LightGBM": 30, "Spline": 28}},
+                {"days": 40, "hits": {"LightGBM": 20, "Spline": 18}},
+            ],
+        },
+    }
+    request = {
+        "station": "QK",
+        "source": "GFS_18Z",
+        "grid": [sample_lat, sample_lon],
+        "target_day": "2024-12-20",
+        "issued_at": "2024-12-19T02:00:00+08:00",
+        "received_at": "2024-12-19T08:00:00+08:00",
+        "hours": [
+            {"valid_at": f"2024-12-20T{h:02d}:00:00+08:00", "u100": 5.0, "v100": 2.0}
+            for h in range(24)
+        ],
+    }
+    refs = []
+    opaque_model = json.loads(pkg.deidentify_grid_json_bytes(json.dumps(model).encode("utf-8")))
+    opaque_request = json.loads(pkg.deidentify_grid_json_bytes(json.dumps(request).encode("utf-8")))
+    assert opaque_model["grid"] == token and opaque_request["grid"] == token
+
+    ref_out = winddesk_extension.calculate(request, model, refs)
+    opaque_out = winddesk_extension.calculate(opaque_request, opaque_model, refs)
+    real_req_out = winddesk_extension.calculate(request, opaque_model, refs)
+    assert opaque_out == ref_out
+    assert real_req_out == ref_out
+
+    for bad_grid in ([sample_lat + 0.25, sample_lon], "grid-sha256:000000000000000000000000", None):
+        bad_req = dict(opaque_request, grid=bad_grid)
+        with pytest.raises(ValueError, match="grid"):
+            winddesk_extension.calculate(bad_req, opaque_model, refs)
 
 
 def test_winddesk_sources_and_packaging_are_deidentified(tmp_path):

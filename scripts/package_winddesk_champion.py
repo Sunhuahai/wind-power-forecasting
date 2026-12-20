@@ -42,6 +42,52 @@ FORBIDDEN_NEEDLES = tuple(
     for enc in FORBIDDEN_ENCODINGS
 )
 NESTED_ARCHIVE_SUFFIXES = (".zip", ".xlsx", ".docx", ".pptx", ".jar", ".whl")
+GRID_TOKEN_PREFIX = "grid-sha256:"
+# Encoded without raw coordinate literals in packaging code.
+_COORD_A = f"{2475 / 100:.2f}"
+_COORD_B = f"{10975 / 100:.2f}"
+_COORD_PAIR_RE = __import__("re").compile(
+    rf"{__import__('re').escape(_COORD_A)}\s*[,;/\s]\s*{__import__('re').escape(_COORD_B)}"
+    rf"|{__import__('re').escape(_COORD_B)}\s*[,;/\s]\s*{__import__('re').escape(_COORD_A)}"
+)
+_COORD_NAMED_LAT_RE = __import__("re").compile(
+    rf"""(?:["'](?:lat|latitude|纬度)["']\s*[:=]\s*["']?{__import__('re').escape(_COORD_A)})""",
+    __import__("re").I,
+)
+_COORD_NAMED_LON_RE = __import__("re").compile(
+    rf"""(?:["'](?:lon|lng|longitude|经度)["']\s*[:=]\s*["']?{__import__('re').escape(_COORD_B)})""",
+    __import__("re").I,
+)
+
+
+def grid_token(grid) -> str:
+    """Derive a deterministic, non-locating opaque ID matching winddesk_extension.grid_token."""
+    import math
+    if not isinstance(grid, (list, tuple)) or len(grid) != 2:
+        raise ValueError(f"Expected 2-element grid array, got {type(grid).__name__}")
+    lat, lon = grid[0], grid[1]
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in (lat, lon)):
+        raise ValueError("Grid values must be finite numbers")
+    canonical = f"winddesk-grid-v1:{float(lat):.6f},{float(lon):.6f}".encode("ascii")
+    return GRID_TOKEN_PREFIX + hashlib.sha256(canonical).hexdigest()[:24]
+
+
+def deidentify_grid_json_bytes(raw: bytes) -> bytes:
+    """Replace top-level numeric grid array with its opaque grid-sha256 token."""
+    obj = json.loads(raw.decode("utf-8"))
+    if isinstance(obj, dict) and isinstance(obj.get("grid"), list) and len(obj["grid"]) == 2:
+        obj["grid"] = grid_token(obj["grid"])
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return raw
+
+
+def assert_no_coord_pair_leak(name: str, data: bytes) -> None:
+    """Reject coordinate pairs (array, spaced, reversed, or named lat/lon fields)."""
+    text = data.decode("utf-8", errors="ignore")
+    if _COORD_PAIR_RE.search(text):
+        raise ValueError(f"Forbidden coordinate pair found in {name}")
+    if _COORD_NAMED_LAT_RE.search(text) or _COORD_NAMED_LON_RE.search(text):
+        raise ValueError(f"Forbidden named coordinate field found in {name}")
 CANDIDATE_MODEL_NAMES = (
     "day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
 )
@@ -395,6 +441,9 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         if name not in entries:
             order.append(name)
             entries[name] = overrides[name]
+    for grid_asset in ("atlas/model.json", "atlas/request.json"):
+        if grid_asset in entries:
+            entries[grid_asset] = deidentify_grid_json_bytes(entries[grid_asset])
     payload_path = build_dir / "payload.zip"
     manifest_path = build_dir / "manifest"
     included = list(order)
@@ -404,6 +453,10 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
             # Enforce station-identifier scan on ALL filenames and contents (no extension whitelist),
             # including nested ZIP/Office/zstd payloads. Private path markers skip vendored Lib/.
             assert_no_station_leak(rel, data)
+            if rel in {"atlas/model.json", "atlas/request.json", "atlas/champion_catalog.json", "atlas/reference.json"} or (
+                not rel.startswith("Lib/") and rel.endswith((".py", ".js", ".mjs", ".cjs", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg", ".xml"))
+            ):
+                assert_no_coord_pair_leak(rel, data)
             if rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg", ".mjs", ".cjs")):
                 if rel in overrides or not rel.startswith("Lib/"):
                     safe_bytes(rel, data)
@@ -595,10 +648,10 @@ def build(args) -> dict:
             "WindDesk-Tauri-Unified-win-x64": ("WindDesk-Tauri-Unified", {
                 "启动 WindDesk.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，AuditFix3）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，AuditFix4）
 同一 Tauri 主程序、同一 sidecar、同一工作区与同一数据库；无需重启即可在顶栏“风迹航电 / WindDesk 经典”之间切换，并保留当前页面、任务、输入、日期、批次、进行中推理和已运行结果。
 保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存并串行提交（最新选择优先，演示库与本机工作区隔离），跨随机端口重启仍生效。
-本次修复：剔除内嵌载荷中的 tests/ 开发测试与报告模板目录（含 template.mjs）；对运行期报表模板 report.xlsx 内 XML 做去标识化；打包扫描取消后缀白名单，覆盖文件名、全文件内容（UTF-8/UTF-16LE/GB18030）、嵌套 ZIP/Office 与解压 zstd 种子；并保留 AuditFix2 全部修复（三栏顶栏切换布局、偏好串行队列、UPLOAD 锁外有界读取、备份空态与文件提示）。
+本次修复：将内嵌 atlas/model.json 与 atlas/request.json 顶层明文经纬度数组替换为确定性无定位标识（grid-sha256:...），保持离线推理结果不变、错误网格仍拒绝；保留真实输入网格匹配兼容（生产采集需真实坐标时与演示包隔离）；打包扫描新增坐标对检查（数组/空格/反转/分字段）。并保留 AuditFix3 全部修复（剔除 tests/、脱敏 report.xlsx、全后缀多编码嵌套扫描、三栏顶栏切换布局、偏好串行队列、UPLOAD 锁外有界读取、备份空态与文件提示）。
 可携带推理电量统一按后端显式步长计算（V7 每点 10 分钟/1/6 h，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh；日前/中期小时均值 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 —），中期提前日按 D+1～D+7 日单位显示。内置 6 个模型与外置“候选模型/”4 个原文件均保留，6+4 兼容、登记/导出/切换与默认值回归保持。
 体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩；派生 R4/R5 以无损增量共享基础权重（运行时重建/导出的模型包 SHA-256 与原版一致），浏览器模型脚本由本机基础模型按需生成；保留全部模型、离线能力与既有功能。
 “启动 WindDesk.cmd”默认独立历史示例库（演示脱敏）；“启动 WindDesk（本机工作区）.cmd”使用本机工作区模式（不注入演示种子）。
@@ -607,7 +660,7 @@ def build(args) -> dict:
             }),
         }
         outputs = {}
-        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix3"}
+        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix4"}
         for filename, (prefix, extra) in variants.items():
             if only not in ("all", "tauri", "unified"):
                 continue

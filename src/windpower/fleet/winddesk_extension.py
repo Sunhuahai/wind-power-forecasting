@@ -64,11 +64,31 @@ def _json(value):
     return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
+GRID_TOKEN_PREFIX = "grid-sha256:"
+
+
+def grid_token(grid) -> str:
+    """Derive a deterministic, non-locating opaque ID for a 2-element [lat, lon] grid."""
+    if not isinstance(grid, (list, tuple)) or len(grid) != 2:
+        raise ValueError("Unsupported station, source or grid")
+    lat, lon = grid[0], grid[1]
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in (lat, lon)):
+        raise ValueError("Unsupported station, source or grid")
+    canonical = f"winddesk-grid-v1:{float(lat):.6f},{float(lon):.6f}".encode("ascii")
+    return GRID_TOKEN_PREFIX + hashlib.sha256(canonical).hexdigest()[:24]
+
+
 def calculate(request, model, references):
     """Use the same checked 18Z path as the collector, with no invented plant split."""
     if not isinstance(request, dict) or not isinstance(request.get("hours"), list):
         raise ValueError("请选择采集程序生成的 request.json")
-    result = predict(dict(request, algorithm="all", minutes=60), model)
+    checked_request = dict(request, algorithm="all", minutes=60)
+    model_grid = model.get("grid") if isinstance(model, dict) else None
+    req_grid = checked_request.get("grid")
+    if (isinstance(model_grid, str) and model_grid.startswith(GRID_TOKEN_PREFIX)
+            and isinstance(req_grid, (list, tuple))):
+        checked_request["grid"] = grid_token(req_grid)
+    result = predict(checked_request, model)
     result["target_day"] = date.fromisoformat(request["target_day"]).isoformat()
     result["issued_at"] = datetime.fromisoformat(request["issued_at"]).astimezone(BJ).isoformat()
     result["received_at"] = datetime.fromisoformat(request["received_at"]).astimezone(BJ).isoformat()
