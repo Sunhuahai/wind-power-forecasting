@@ -37,20 +37,19 @@
     return {...DEFAULT_PREF}
   }
 
+  let preferenceWrite = Promise.resolve()
   function persistPreference() {
     const payload = {ui: state.ui, atlas_view: state.atlasView}
     if (isLocalUi(location.protocol)) {
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(payload)) } catch (e) {}
       return
     }
-    try {
-      fetch('/api/ui-preference', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
-        keepalive: true,
-      }).catch(() => {})
-    } catch (e) {}
+    preferenceWrite = preferenceWrite.catch(() => {}).then(() => fetch('/api/ui-preference', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      keepalive: true,
+    })).catch(() => {})
   }
 
   function updateSwitches() {

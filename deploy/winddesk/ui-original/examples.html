@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>风序 | 历史示例操作流程</title>
+<style>body{margin:0;background:#edf3f7;color:#18314a;font:16px/1.8 "Microsoft YaHei",sans-serif}main{margin:auto;max-width:920px;padding:4%;background:white}header{background:#103048;color:white;padding:28px;border-radius:12px}h1{margin:4px 0}small,b{color:#08786c}header small{color:#71e2cc}h2{margin-top:34px}table{border-collapse:collapse;width:100%;font-size:15px}td,th{padding:10px;text-align:left;border-bottom:1px solid #dbe6ee}th{background:#ebf5f6}aside{padding:16px;background:#fff1d1}li{margin:10px 0}code{overflow-wrap:anywhere}@media print{header,header small{color:black}main{padding:0}tr,li{break-inside:avoid}}</style>
+<main><header><small>WINDDESK　/　旗舰版 1.5　·　旗开风电场</small><h1>用一年历史数据复现风电预测</h1>10 台风机　·　台账合计 52.16 MW　·　北京时间　·　离线计算</header>
+<h2>01　首次体验</h2>
+<ol><li>将软件包解压到本地。双击 <b>启动 WindDesk.cmd</b>，等待窗口显示「历史示例工作区」。首次启动自动建立示例库，无需导入文件；如自动校验未通过请保留启动窗口查看提示。</li>
+<li>在综合驾驶舱顶部选「超短期」，月份选 2024-10，日期选 2024-10-01，起报时间选 06:00。点「按所选时间新建预测」，核对 XGB-B，点「计算并保存到驾驶舱」。查看新保存的批次号，选择集群，再切换 F01 或逐机求和。历史回放曲线与本机保存批次分开。</li>
+<li>切换「日前」，选 2024-10-01，使用 ET-1 计算并保存。再选 10 月 2 日完成第二批。进入「批次对比」，选日前，日期范围 2024-10-01 至 2024-10-02，勾选两批，切换逐机求和或 F08，点「导出对比 Excel」。</li>
+<li>体验最近一期可点「定位到最新」，再新建并提交。驾驶舱原有「一键预测」使用系统推荐时间，和示例选择器独立。相同模型与输入会复用已保存批次。</li>
+<li>系统设置 → 备份并退出。再次双击「启动 WindDesk.cmd」可继续查看示例批次；双击「启动 WindDesk（本机工作区）.cmd」进入独立本机工作区。旧版 <code>%LOCALAPPDATA%\WindDesk</code> 数据保持不动。</li></ol>
+<h2>02　核对预测首点</h2>
+<table><tr><th>任务与口径</th><th>起报时间或目标日</th><th>首点 MW</th><th>输出</th></tr>
+<tr><td>超短期 · 集群</td><td>2024-10-01 06:00</td><td>37.15</td><td>06:15 至 10:00，共 16 点</td></tr>
+<tr><td>超短期 · 集群</td><td>2024-10-01 12:00</td><td>5.00</td><td>12:15 至 16:00，共 16 点</td></tr>
+<tr><td>日前 · 逐机求和</td><td>2024-10-01</td><td>23.40</td><td>00:00 至 23:45，共 96 点</td></tr>
+<tr><td>日前 · 逐机求和</td><td>2024-10-02</td><td>21.57</td><td>00:00 至 23:45，共 96 点</td></tr>
+<tr><td>超短期 · 最新</td><td>2024-12-13 19:00</td><td>31.89</td><td>集群</td></tr>
+<tr><td>日前 · 最新</td><td>2024-12-12</td><td>22.56</td><td>逐机求和</td></tr></table>
+<p>以上为内置模型的复现参考值，保留两位小数。超短期集群独立建模，输出上限为 51.27 MW，与逐机求和的台账容量口径不同。预测结果用于内部评审，不能直接用于调度报送。</p>
+<h2>03　原版选择器的数据尺度（R4 连续预测请用自动运行）</h2>
+<table><tr><th>数据</th><th>时间范围（含首尾）</th><th>采样与数量</th></tr>
+<tr><td>SCADA</td><td>2023-12-11 00:00 至 2024-12-13 23:50</td><td>10 分钟，522,513 条</td></tr>
+<tr><td>GFS 有效时间</td><td>2023-12-09 00:00 至 2024-12-13 23:00</td><td>逐小时，363 批，17,358 条</td></tr>
+<tr><td>超短期起报</td><td>2023-12-11 04:00 至 2024-12-13 19:00</td><td>15 分钟，332 天，28,863 个候选时刻</td></tr>
+<tr><td>日前目标日</td><td>2023-12-09 至 2024-12-12</td><td>360 个可选日期</td></tr></table>
+<p>范围内有缺口。超短期要求 10 台机组过去 4 小时观测完整，同一批气象预报覆盖未来 4 小时，起始时效大于 27 小时且不超过 51 小时。日前只需前一天 09:00 之前起报、连续覆盖目标日零点至次日零点的 25 个整点，故可早于 SCADA 起始日。没有实测时无法计算误差。</p>
+<p>选择器按出厂示例数据筛选，未逐点执行全部候选预测。最终以引擎校验为准。新导入的数据请通过「自选时间与模型」使用。历史数据目录展示内置回放片段，完整导入范围请看数据管理的机组与气象概览。</p>
+<h2>04　文件与手动导入</h2>
+<p>「历史示例数据」含 10 个风机文件和 GFS.csv，仅保留模型导入字段。它们已预装。另附「示例数据」为旧版快速小样本。需要演示手动导入时，在空白测试用户的正式库打开「数据管理」，只选其中一个目录的全部 11 个 CSV，点「开始导入」。确认 10/10 台、GFS 和质检报告。点击「填入示例时间」→「生成特征」→「生成预测并保存」。小样本不覆盖全年。</p>
+<aside>仅限授权内部使用。请勿将两套 CSV 混入生产库。增强版示例数据与备份位于 <code>%LOCALAPPDATA%\WindDesk-Atlas-History</code>，本机工作区位于 <code>%LOCALAPPDATA%\WindDesk-Atlas</code>；旧版 <code>%LOCALAPPDATA%\WindDesk</code> 不会自动读写。切勿交叉还原。完整历史示例库每次备份约 62 MB，请关注磁盘余量。</aside></main></html>
+

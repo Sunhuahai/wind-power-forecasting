@@ -150,10 +150,27 @@
   function todayCST() {
     return new Date(Date.now() + 28800000).toISOString().slice(0, 10)
   }
+  let clockEl = null, clockDate = null, clockTime = null
   function tickClock() {
     if (document.hidden) return
     const d = new Date(Date.now() + 28800000)
-    $('clock').innerHTML = '<span>' + d.toISOString().slice(0, 10) + '</span> ' + d.toISOString().slice(11, 19) + ' <small>CST</small>'
+    const el = $('clock')
+    if (!el) return
+    if (clockEl !== el || !el.contains(clockDate) || !el.contains(clockTime)) {
+      clockEl = el
+      clockDate = document.createTextNode('')
+      clockTime = document.createTextNode('')
+      const span = document.createElement('span')
+      span.appendChild(clockDate)
+      const small = document.createElement('small')
+      small.textContent = 'CST'
+      el.replaceChildren(span, clockTime, small)
+    }
+    const iso = d.toISOString()
+    const dateText = iso.slice(0, 10)
+    const timeText = ' ' + iso.slice(11, 19) + ' '
+    if (clockDate.nodeValue !== dateText) clockDate.nodeValue = dateText
+    if (clockTime.nodeValue !== timeText) clockTime.nodeValue = timeText
   }
 
   function dateRange(task) {
@@ -194,52 +211,74 @@
   }
 
   // ---- demo masking (display only; internal data/ledger is untouched) ----
+  const MASK_ATTRS = ['title', 'aria-label', 'placeholder']
+  const MASK_SELECTOR = '[title],[aria-label],[placeholder]'
   function maskText(text) {
     if (!state.mask.active || !text) return text
-    let out = state.mask.station ? text.split(state.mask.station).join('示范风电场') : text
-    for (const [id, alias] of Object.entries(state.mask.map)) {
-      const pattern = new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g')
-      out = out.replace(pattern, alias)
-    }
+    let out = state.mask.station ? String(text).split(state.mask.station).join('示范风电场') : String(text)
+    for (const [pattern, alias] of state.mask.patterns || []) out = out.replace(pattern, alias)
     return out.replace(/\b24\.75\b/g, '已隐藏').replace(/\b109\.75\b/g, '已隐藏')
+  }
+  function maskTextNode(node) {
+    if (!state.mask.active || !node || node.nodeType !== 3) return
+    const parent = node.parentElement
+    if (!parent || ['SCRIPT','STYLE','NOSCRIPT'].includes(parent.tagName)) return
+    const masked = maskText(node.nodeValue)
+    if (masked !== node.nodeValue) node.nodeValue = masked
+  }
+  function maskAttributes(el) {
+    if (!state.mask.active || !el || el.nodeType !== 1) return
+    for (const attr of MASK_ATTRS) {
+      const value = el.getAttribute(attr)
+      if (!value) continue
+      const masked = maskText(value)
+      if (masked !== value) el.setAttribute(attr, masked)
+    }
+  }
+  function maskSubtree(node) {
+    if (!state.mask.active || !node) return
+    if (node.nodeType === 3) { maskTextNode(node); return }
+    if (node.nodeType !== 1) return
+    if (node.matches?.(MASK_SELECTOR)) maskAttributes(node)
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) maskTextNode(walker.currentNode)
+    for (const el of node.querySelectorAll(MASK_SELECTOR)) maskAttributes(el)
   }
   function applyDemoMask() {
     if (!state.mask.active) return
     document.title = maskText(document.title)
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-    const nodes = []
-    while (walker.nextNode()) nodes.push(walker.currentNode)
-    for (const node of nodes) {
-      const parent = node.parentElement
-      if (!parent || ['SCRIPT','STYLE','NOSCRIPT'].includes(parent.tagName)) continue
-      const masked = maskText(node.nodeValue)
-      if (masked !== node.nodeValue) node.nodeValue = masked
-    }
-    for (const el of document.querySelectorAll('[title],[aria-label],[placeholder]')) {
-      for (const attr of ['title','aria-label','placeholder']) {
-        const value = el.getAttribute(attr)
-        if (value) {
-          const masked = maskText(value)
-          if (masked !== value) el.setAttribute(attr, masked)
-        }
-      }
-    }
+    maskSubtree(document.body)
   }
   function setupDemoMask(workspace) {
     if (!workspace?.demo) return
     state.mask.active = true
     state.mask.station = workspace.station || ''
+    const map = {}
     Object.keys(workspace.turbines || {}).sort().forEach((id, i) => {
-      state.mask.map[id] = '机组' + pad2(i + 1)
+      map[id] = '机组' + pad2(i + 1)
     })
+    state.mask.map = map
+    state.mask.patterns = Object.entries(map).map(([id, alias]) => [
+      new RegExp('\\b' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), alias,
+    ])
     applyDemoMask()
     if (!maskObserver) {
-      maskObserver = new MutationObserver(() => {
-        if (state.mask.scheduled) return
-        state.mask.scheduled = true
-        setTimeout(() => { state.mask.scheduled = false; applyDemoMask() }, 30)
+      maskObserver = new MutationObserver(records => {
+        if (!state.mask.active) return
+        for (const record of records) {
+          if (record.type === 'characterData') {
+            maskTextNode(record.target)
+          } else if (record.type === 'attributes') {
+            maskAttributes(record.target)
+          } else if (record.type === 'childList') {
+            for (const node of record.addedNodes) maskSubtree(node)
+          }
+        }
       })
-      maskObserver.observe(document.body, {childList:true, subtree:true, characterData:true})
+      maskObserver.observe(document.body, {
+        childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: MASK_ATTRS,
+      })
     }
   }
 
@@ -1124,7 +1163,6 @@
     renderRight()
     renderLeftBottom()
     renderMatrix()
-    if (state.mask.active) setTimeout(applyDemoMask, 0)
   }
 
   // ---- unified WindDesk client bridge ----
@@ -1253,7 +1291,6 @@
     }
     // Default validation replay gives a complete, honest comparison on first open.
     await loadReplay()
-    if (state.mask.active) applyDemoMask()
   }
   window.addEventListener('resize', () => { if (state.series.length) drawChart() })
   init().catch(error => {

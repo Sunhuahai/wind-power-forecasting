@@ -113,7 +113,7 @@ function traceRecord(){
   download('forecast-'+r.id+'.csv','\ufeff'+[cols,...rows].map(row=>row.join(',')).join('\r\n'))
  }
 }
-async function createRun(task,when='',hash){
+async function createRun(task,when='',hash,previewHash=''){
  try{await refreshRegistry()}catch(e){notice(e.message);return}
  modal(`<h2>新建本机预测</h2><p>从已导入的 SCADA 和 GFS 生成模型输入，计算并保存所有机组及集群结果。</p>
  <div class="runForm">
@@ -138,9 +138,15 @@ async function createRun(task,when='',hash){
  btn.onclick=async()=>{
   const date=$('newDate').value,time=$('newTime').value
   if(!date||isUltra()&&!time){msg.textContent='请填写完整的预测时间。';return}
-  const req={task:$('newTask').value,when:date+(isUltra()?' '+time:''),hash:$('newPack').value,input_hash:hash}
+  const taskName=$('newTask').value,whenValue=date+(isUltra()?' '+time:''),selectedHash=$('newPack').value
   btn.disabled=true;msg.textContent='正在校验输入并运行本地模型…'
   try{
+   let expected=hash
+   if(hash&&selectedHash!==(previewHash||'')){
+    const fresh=await engineAPI('features',{task:taskName,when:whenValue,hash:selectedHash})
+    expected=fresh.input_hash
+   }
+   const req={task:taskName,when:whenValue,hash:selectedHash,input_hash:expected}
    const saved=await executeRun(req,msg)
    await refreshRegistry()
    if(!btn.isConnected||!$('modal').open){notice('批次 #'+saved.id+' 已保存，可从本机预测记录打开。');return}

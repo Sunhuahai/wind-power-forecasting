@@ -33,6 +33,7 @@ STATIC_MIME = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.s
 DEFAULT = {'theme':'light','task':'ultra','compare':False}
 UI_PREFERENCES = {'ui':'atlas','atlas_view':'console'}
 UI_PREFERENCE_FILE = 'ui_preference.json'
+MODEL_SCRIPTS = {'/ultra-model.js': ('ultra', 'boost'), '/day-model.js': ('day', 'forest')}
 
 
 def static_asset(path_name):
@@ -171,6 +172,37 @@ class Handler(BaseHTTPRequestHandler):
         self.start('application/json',len(data))
         self.wfile.write(data)
 
+    def model_script_asset(self, task, variable):
+        path = ROOT / 'models' / f'{task}.wdmodel'
+        if not path.is_file():
+            return None
+        stat = path.stat()
+        etag = f'"{stat.st_size:x}-{stat.st_mtime_ns:x}-{task}"'
+        if self.headers.get('If-None-Match') == etag:
+            return b'', etag
+        raw = path.read_bytes()
+        marker, tail = b'"models":', b',"sha256":'
+        start, stop = raw.find(marker), raw.rfind(tail)
+        if start >= 0 and stop > start:
+            payload = raw[start + len(marker):stop]
+        else:
+            payload = json.dumps(json.loads(raw)['models'], ensure_ascii=False,
+                                 separators=(',', ':')).encode('utf-8')
+        return b'const ' + variable.encode('ascii') + b'=' + payload + b';\r\n', etag
+
+    def send_asset(self, data, mime, etag, size=None):
+        stat = size
+        self.send_response(200)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(stat if stat is not None else len(data)))
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('ETag', etag)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'SAMEORIGIN')
+        self.end_headers()
+        if data is not None:
+            self.wfile.write(data)
+
     def do_GET(self):
         if not self.allowed():
             return self.send_error(403)
@@ -190,6 +222,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/inventory':
             with closing(sqlite3.connect(DB,timeout=30)) as db:
                 return self.reply(ingest.inventory(db))
+        clean=self.path.split('?',1)[0]
+        if clean in MODEL_SCRIPTS:
+            task,variable=MODEL_SCRIPTS[clean]
+            built=self.model_script_asset(task,variable)
+            if not built:
+                return self.send_error(404)
+            data,etag=built
+            if not data:
+                self.send_response(304)
+                self.send_header('ETag',etag)
+                self.send_header('Cache-Control','no-cache')
+                self.end_headers()
+                return
+            return self.send_asset(data,'text/javascript',etag)
         path=static_asset(self.path)
         if not path:
             return self.send_error(404)
@@ -222,7 +268,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 512:
                 raise ValueError
             params = json.loads(self.rfile.read(size))
-            return self.reply(write_ui_preference(params))
+            with UPLOAD:
+                return self.reply(write_ui_preference(params))
         except (ValueError, TypeError, KeyError, OSError):
             return self.send_error(400)
 
@@ -335,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.start('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',len(data))
                             return self.wfile.write(data)
                         if self.path=='/api/features':
-                            result=features.build(db,params['task'],params['when'])
+                            result=runs.features_for(db,params['task'],params['when'],params.get('hash'))
                             result['input_hash']=digest(result['input'])
                         else:
                             result=runs.dispatch(db,self.path,params)

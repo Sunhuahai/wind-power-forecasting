@@ -103,6 +103,50 @@ def load_candidate_models(directory: Path | None) -> dict[str, bytes]:
     return loaded
 
 
+def compact_builtin_models(destination: Path) -> None:
+    """Replace derived R4/R5 model files by lossless deltas sharing base weights.
+
+    The canonical full pack (and its sha256) is reconstructed identically by
+    runs.py at runtime/export. Base models remain untouched on disk.
+    """
+    models = destination / "models"
+    for task in ("ultra", "day"):
+        base_path = models / f"{task}.wdmodel"
+        if not base_path.is_file():
+            raise ValueError(f"缺少内置基础模型 {base_path}")
+        base = json.loads(base_path.read_bytes())
+        base_models = base.get("models")
+        if not isinstance(base_models, dict):
+            raise ValueError(f"基础模型结构异常 {base_path}")
+        for suffix in ("14", "15"):
+            path = models / f"{task}{suffix}.wdmodel"
+            if not path.is_file():
+                raise ValueError(f"缺少内置派生模型 {path}")
+            raw = path.read_bytes()
+            existing = json.loads(raw)
+            if isinstance(existing, dict) and existing.get("format") == "winddesk-model-delta-1":
+                continue
+            derived = existing
+            derived_models = derived.get("models")
+            if not isinstance(derived_models, dict) or set(derived_models) != set(base_models) | {"fusion"}:
+                raise ValueError(f"派生模型包含非融合差异 {path}")
+            if any(derived_models[k] != base_models[k] for k in base_models):
+                raise ValueError(f"派生模型权重与基础模型不一致 {path}")
+            body = dict(manifest=derived["manifest"], models={**base_models, "fusion": derived_models["fusion"]})
+            canonical = json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False, allow_nan=False).encode()
+            if hashlib.sha256(canonical).hexdigest() != derived["sha256"]:
+                raise ValueError(f"派生模型摘要不匹配 {path}")
+            delta = {
+                "format": "winddesk-model-delta-1",
+                "base": f"{task}.wdmodel",
+                "manifest": derived["manifest"],
+                "models": {"fusion": derived_models["fusion"]},
+                "sha256": derived["sha256"],
+            }
+            path.write_bytes(json.dumps(delta, ensure_ascii=False, separators=(",", ":")).encode())
+
+
 def refresh_candidate(source_candidate: Path, destination: Path):
     """Copy the restored WindDesk tree and overlay the unified WindDesk client files."""
     if destination.resolve() == source_candidate.resolve():
@@ -126,6 +170,9 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     atlas.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "src/windpower/fleet/winddesk_extension.py", atlas / "winddesk_extension.py")
     shutil.copyfile(ROOT / "src/windpower/fleet/champion_portable.py", atlas / "champion_portable.py")
+    # Maintainable fixed backend overlay (original WindDesk 1.5 modules + audit fixes).
+    for source_path in sorted((ROOT / "deploy/winddesk/backend").glob("*.py")):
+        shutil.copyfile(source_path, destination / source_path.name)
 
     # Shared functional scripts (used by both classic and black skins in-place).
     for source_name, target_name in (
@@ -134,13 +181,20 @@ def refresh_candidate(source_candidate: Path, destination: Path):
         ("ui-original/ui.js", "ui.js"),
         ("ui-original/records.js", "records.js"),
         ("ui-original/live.js", "live.js"),
+        ("ui-original/import.js", "import.js"),
+        ("ui-original/demo.js", "demo.js"),
         ("ui-original/champion-inline.js", "champion-inline.js"),
         ("ui-original/champion-inline.css", "champion-inline.css"),
+        ("ui-original/manual.html", "manual.html"),
+        ("ui-original/examples.html", "examples.html"),
         ("server.py", "server.py"),
     ):
         source_path = ROOT / "deploy/winddesk" / source_name
         target_path = destination / ("server.py" if target_name == "server.py" else "web/" + target_name)
         shutil.copyfile(source_path, target_path)
+    compact_builtin_models(destination)
+    for generated_script in ("ultra-model.js", "day-model.js"):
+        (destination / "web" / generated_script).unlink(missing_ok=True)
     from scripts.prepare_winddesk_web_assets import prepare as prepare_web_assets
     prepare_web_assets(destination)
     # Unified WebStyle/Classic/Cockpit client assets.
@@ -240,12 +294,12 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         overrides[rel] = path.read_bytes()
     entries = {}
     order = []
-    skip_base = {"web/atlas.js", "web/atlas.css"}
+    skip_base = {"web/atlas.js", "web/atlas.css", "web/ultra-model.js", "web/day-model.js"}
     if "demo12.seed.zst" in overrides:
         skip_base.update({"demo12.seed", "build/demo12.seed"})
     with ZipFile(base_payload) as base:
         for name in base.namelist():
-            if name.endswith("/") or name in skip_base:
+            if name.endswith("/") or name in skip_base or name.endswith(".pyi"):
                 continue
             order.append(name)
             entries[name] = overrides.get(name, base.read(name))
@@ -265,7 +319,7 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
             manifest.write(f"{sha256(data)}\n")
     refs = tools / "microsoft.netframework.referenceassemblies.net48/build/.NETFramework/v4.8"
     compiler = tools / "microsoft.net.compilers.toolset/tasks/netcore/bincore/csc.dll"
-    launcher = candidate / "tests" / "Launcher.cs"
+    launcher = ROOT / "deploy/winddesk/Launcher.cs"
     if not launcher.is_file() or not compiler.is_file():
         raise ValueError("Missing Launcher.cs or local .NET compiler toolset")
     exe = build_dir / "WindDesk-Champion.exe"
@@ -315,8 +369,13 @@ def source_files(commit: str) -> dict[str, bytes]:
         "deploy/winddesk/ui-original/ui.js",
         "deploy/winddesk/ui-original/records.js",
         "deploy/winddesk/ui-original/live.js",
+        "deploy/winddesk/ui-original/import.js",
+        "deploy/winddesk/ui-original/demo.js",
+        "deploy/winddesk/ui-original/manual.html",
+        "deploy/winddesk/ui-original/examples.html",
         "deploy/winddesk/ui-original/champion-inline.js",
         "deploy/winddesk/ui-original/champion-inline.css",
+        "deploy/winddesk/Launcher.cs",
         "deploy/winddesk/server.py",
         "deploy/winddesk/ui-atlas/atlas.html",
         "deploy/winddesk/ui-atlas/atlas-app.js",
@@ -333,7 +392,9 @@ def source_files(commit: str) -> dict[str, bytes]:
         "docs/部署与工程/WindDesk源码核对与接入.md",
         "docs/部署与工程/WindDesk主力模型与界面升级.md",
         "docs/部署与工程/WindDesk界面功能一致性.md",
+        "docs/部署与工程/WindDesk代码审计与修复.md",
         "scripts/verify_winddesk_webstyle.py",
+        "tests/test_winddesk_original_audit.py",
         "tests/test_champion_runtime.py",
         "tests/test_winddesk_ui_variants.py",
         "tests/test_winddesk_models.py",
@@ -352,10 +413,13 @@ def source_files(commit: str) -> dict[str, bytes]:
         if path.is_file() and "__pycache__" not in path.parts:
             rel = path.relative_to(ROOT).as_posix()
             files[rel] = path.read_bytes()
+    for path in sorted((ROOT / "deploy/winddesk/backend").glob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        files[rel] = path.read_bytes()
     files["README-增强版.md"] = """# WindDesk 1.5 主力模型增强版源码包
 
 本包包含三套验证 Champion 的运行时注册、独立校准/推荐、输入校验与回退逻辑，
-以及现有 WindDesk 1.5 网页接入层 `deploy/winddesk/atlas.js` / `atlas.css`
+以及现有 WindDesk 1.5 网页接入层、可维护后端覆盖层 `deploy/winddesk/backend/`
 和 Rust Wind Atlas 服务的性能改进源码。**不包含**真实 SCADA、模型权重、演示库、
 `.env`、站点坐标或任何私有凭据。
 
@@ -442,19 +506,20 @@ def build(args) -> dict:
 同一 Tauri 主程序、同一 sidecar、同一工作区与同一数据库；无需重启即可在顶栏“风迹航电 / WindDesk 经典”之间切换，并保留当前页面、任务、输入、日期、批次、进行中推理和已运行结果。
 保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存（演示库与本机工作区隔离），跨随机端口重启仍生效。
 可携带推理电量统一按后端显式步长计算（V7 每点 10 分钟/1/6 h，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh；日前/中期小时均值 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 —），中期提前日按 D+1～D+7 日单位显示。内置 6 个模型与外置“候选模型/”4 个原文件均保留，6+4 兼容、登记/导出/切换与默认值回归保持。
-体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩，保留全部模型、离线能力与既有功能。
+体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩；派生 R4/R5 以无损增量共享基础权重（运行时重建/导出的模型包 SHA-256 与原版一致），浏览器模型脚本由本机基础模型按需生成；保留全部模型、离线能力与既有功能。
 “启动 WindDesk.cmd”默认独立历史示例库（演示脱敏）；“启动 WindDesk（本机工作区）.cmd”使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """ + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
         }
         outputs = {}
+        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix"}
         for filename, (prefix, extra) in variants.items():
             if only not in ("all", "tauri", "unified"):
                 continue
             files = dict(common); files.update(extra); files["SOURCE_COMMIT"] = (commit + "\n").encode()
             files.update(candidate_models)
-            outputs[prefix] = write_zip(out / (filename + ".zip"), prefix, files,
+            outputs[prefix] = write_zip(out / (output_names.get(filename, filename) + ".zip"), prefix, files,
                 {"WindDesk-Champion-Tauri.exe":0o755,"WindDesk-Champion.exe":0o755,"WebView2Loader.dll":0o755})
         tauri_result = outputs
     return {"commit": commit, "windows_compat": win, "source": source,

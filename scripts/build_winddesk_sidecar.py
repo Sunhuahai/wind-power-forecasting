@@ -54,8 +54,10 @@ def materialize(exe: Path, output: Path, *, clean: bool = False) -> dict:
                      "portable/ultra_short"],
         "test_unlocked": False,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    required = ["server.py", "web/index.html", "web/atlas.js", "atlas/winddesk_extension.py",
-                "atlas/champion_portable.py", "portable/ultra_short/weights.npz"]
+    required = ["server.py", "web/index.html", "web/atlas.html", "web/atlas-cockpit.html",
+                "models/ultra.wdmodel", "models/day.wdmodel",
+                "atlas/winddesk_extension.py", "atlas/champion_portable.py",
+                "portable/ultra_short/weights.npz"]
     missing = [name for name in required if not (output / name).is_file()]
     if missing:
         raise ValueError(f"sidecar 缺少必要文件: {missing}")

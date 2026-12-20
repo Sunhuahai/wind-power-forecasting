@@ -1686,6 +1686,31 @@ def cockpit_suite(browser, base_url, workspace, report):
     check(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
           "cockpit view overflows horizontally")
     assert_masked(page, workspace)
+    # Cockpit masking must be dirty-node only and clock ticks must not trigger full-document walks.
+    walk = page.evaluate(
+        """async () => {
+          let walks = 0, nodes = 0;
+          const original = Document.prototype.createTreeWalker;
+          Document.prototype.createTreeWalker = function (...args) {
+            walks += 1;
+            const w = original.apply(this, args);
+            const next = w.nextNode.bind(w);
+            w.nextNode = function () { nodes += 1; return next(); };
+            return w;
+          };
+          const probe = document.createElement('p');
+          probe.id = 'cockpitMaskProbe';
+          probe.textContent = '旗开风电场 F01 24.75';
+          document.body.appendChild(probe);
+          await new Promise(resolve => setTimeout(resolve, 2300));
+          Document.prototype.createTreeWalker = original;
+          return {walks, nodes, probe: probe.textContent};
+        }"""
+    )
+    check(walk["nodes"] < 200, f"cockpit dirty mask rescanned on clock ticks: {walk}")
+    check("旗开风电场" not in walk["probe"] and "F01" not in walk["probe"]
+          and "24.75" not in walk["probe"], f"cockpit dynamic text not masked: {walk}")
+    result["dirty_mask"] = walk
     geometry = page.evaluate(
         """() => {
           const rect = sel => { const r = document.querySelector(sel).getBoundingClientRect();
