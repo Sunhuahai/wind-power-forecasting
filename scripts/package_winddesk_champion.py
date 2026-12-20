@@ -339,7 +339,10 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         for rel in order:
             data = entries[rel]
             if rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg")):
-                safe_bytes(rel, data)
+                if rel in overrides or not rel.startswith("Lib/"):
+                    safe_bytes(rel, data)
+                elif FORBIDDEN_STATION_TOKEN.encode("utf-8") in data:
+                    raise ValueError(f"Forbidden station identifier found in {rel}")
             archive.writestr(rel, data)
             manifest.write(f"{sha256(data)}\n")
     refs = tools / "microsoft.netframework.referenceassemblies.net48/build/.NETFramework/v4.8"
