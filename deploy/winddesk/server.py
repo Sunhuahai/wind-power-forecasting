@@ -1,5 +1,5 @@
 """WindDesk localhost launcher. CSV pipeline with pandas and NumPy."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import argparse
@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sqlite3
+import time
 import webbrowser
 import threading
 import logging
@@ -22,7 +23,44 @@ from atlas import winddesk_extension
 from predictor import digest
 
 UPLOAD = threading.RLock()
+MAX_INFLIGHT_UPLOAD_BYTES = 160 * 1024**2
+UPLOAD_BUDGET_LOCK = threading.Lock()
+INFLIGHT_UPLOAD_BYTES = 0
+UPLOAD_READ_CHUNK = 1024 * 1024
 SAFETY = None
+
+
+@contextmanager
+def reserve_upload_budget(size):
+    """Bound aggregate in-flight request bytes across concurrent uploads."""
+    global INFLIGHT_UPLOAD_BYTES
+    with UPLOAD_BUDGET_LOCK:
+        if size > MAX_INFLIGHT_UPLOAD_BYTES or INFLIGHT_UPLOAD_BYTES + size > MAX_INFLIGHT_UPLOAD_BYTES:
+            raise BufferError('当前并发上传已达内存上限，请稍后重试')
+        INFLIGHT_UPLOAD_BYTES += size
+    try:
+        yield
+    finally:
+        with UPLOAD_BUDGET_LOCK:
+            INFLIGHT_UPLOAD_BYTES = max(0, INFLIGHT_UPLOAD_BYTES - size)
+
+
+def read_bounded_body(stream, size, max_size, deadline_seconds=90):
+    """Read an exact Content-Length body in chunks without holding global DB locks."""
+    if not 0 < size <= max_size:
+        raise ValueError('空文件或大小超限')
+    buf = bytearray()
+    remaining = size
+    deadline = time.monotonic() + deadline_seconds
+    while remaining > 0:
+        if time.monotonic() > deadline:
+            raise TimeoutError('上传超时，请重试')
+        chunk = stream.read(min(remaining, UPLOAD_READ_CHUNK))
+        if not chunk:
+            raise ValueError('文件传输不完整')
+        buf.extend(chunk)
+        remaining -= len(chunk)
+    return bytes(buf)
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / 'web'
@@ -87,7 +125,7 @@ def entitlements():
 
 def workspace():
     with closing(sqlite3.connect(DB)) as db:
-        return dict(station='旗开风电场', version='1.5',demo=DB.parent.name=='WindDesk-Atlas-History', access=entitlements(),
+        return dict(station='十机风电场', version='1.5',demo=DB.parent.name=='WindDesk-Atlas-History', access=entitlements(),
                     turbines=dict(db.execute('SELECT id,rated_kw FROM turbines ORDER BY id')),
                     prefs=json.loads(db.execute('SELECT prefs FROM settings WHERE id=1').fetchone()[0]))
 
@@ -279,10 +317,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.ui_preference_post()
         if self.path == '/api/atlas':
             return self.atlas_post()
-        with UPLOAD:
-            if getattr(self.server,'stopping',False):
-                return self.send_error(503)
-            return self.post()
+        if getattr(self.server,'stopping',False):
+            return self.send_error(503)
+        return self.post()
 
     def atlas_post(self):
         if not self.allowed() or self.headers.get('Origin') != 'http://' + self.headers.get('Host', ''):
@@ -321,11 +358,14 @@ class Handler(BaseHTTPRequestHandler):
                 size=int(self.headers.get('Content-Length',0))
                 if self.headers.get_content_type()!='application/json' or not 0<size<=8192:
                     return self.send_error(400)
-                p=json.loads(self.rfile.read(size))
+                p=json.loads(read_bounded_body(self.rfile,size,8192,deadline_seconds=15))
                 if not isinstance(p,dict):raise ValueError('参数错误')
-                if self.path=='/api/auto':return self.reply(worker.control(p))
-                with closing(sqlite3.connect(DB)) as db:return self.reply(guangxi.evaluate(db,p))
-            except (ValueError,TypeError,KeyError,sqlite3.Error,OverflowError) as e:
+                with UPLOAD:
+                    if getattr(self.server,'stopping',False):
+                        return self.send_error(503)
+                    if self.path=='/api/auto':return self.reply(worker.control(p))
+                    with closing(sqlite3.connect(DB)) as db:return self.reply(guangxi.evaluate(db,p))
+            except (ValueError,TypeError,KeyError,sqlite3.Error,OverflowError,TimeoutError,OSError) as e:
                 return self.reply(dict(error=str(e)))
         if self.path in ('/api/backup','/api/restore','/api/shutdown'):
             if self.headers.get_content_type()!='application/json':
@@ -335,8 +375,10 @@ class Handler(BaseHTTPRequestHandler):
                 size=int(self.headers.get('Content-Length',0))
                 if not 0<size<=512:
                     return self.send_error(400)
-                params=json.loads(self.rfile.read(size))
+                params=json.loads(read_bounded_body(self.rfile,size,512,deadline_seconds=15))
                 with UPLOAD, closing(sqlite3.connect(DB)) as db:
+                    if getattr(self.server,'stopping',False):
+                        return self.send_error(503)
                     if self.path=='/api/backup':
                         return self.reply(dict(id=SAFETY.save(db,'manual')))
                     if self.path=='/api/restore':
@@ -350,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.stopping=True
                     threading.Thread(target=self.server.shutdown).start()
                     return self.reply(dict(ok=True))
-            except (KeyError,TypeError,ValueError) as e:
+            except (KeyError,TypeError,ValueError,TimeoutError) as e:
                 return self.reply(dict(error=str(e)))
             except (OSError,sqlite3.Error):
                 logging.exception('Snapshot operation failed')
@@ -362,32 +404,44 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(415)
             try:
                 size=int(self.headers.get('Content-Length',0))
-                if not 0<size<=(128*1024**2 if upload else 24*1024**2 if self.path=='/api/register' else 1024):
+                max_size=128*1024**2 if upload else 24*1024**2 if self.path=='/api/register' else 1024
+                if not 0<size<=max_size:
                     raise ValueError('空文件或大小超限')
                 self.connection.settimeout(90)
-                with UPLOAD, closing(sqlite3.connect(DB,timeout=30)) as db:
-                    data=self.rfile.read(size)
-                    if len(data)!=size:
-                        raise ValueError('文件传输不完整')
-                    if upload:
-                        result=ingest.ingest(db,data)
-                    else:
-                        params=json.loads(data)
-                        if self.path=='/api/execute':
-                            return operations.stream(self,db,params)
-                        if self.path=='/api/report':
-                            with db:
-                                db.execute('BEGIN')
-                                data=reports.export(db,params['ids'],params['target'])
-                            self.start('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',len(data))
-                            return self.wfile.write(data)
-                        if self.path=='/api/features':
-                            result=runs.features_for(db,params['task'],params['when'],params.get('hash'))
-                            result['input_hash']=digest(result['input'])
+                with reserve_upload_budget(size):
+                    # Read and parse request body BEFORE acquiring UPLOAD so slow
+                    # uploads never block backup/restore/status endpoints.
+                    data=read_bounded_body(self.rfile,size,max_size,deadline_seconds=90)
+                    params=None if upload else json.loads(data)
+                    with UPLOAD, closing(sqlite3.connect(DB,timeout=30)) as db:
+                        if getattr(self.server,'stopping',False):
+                            return self.send_error(503)
+                        if upload:
+                            result=ingest.ingest(db,data)
                         else:
-                            result=runs.dispatch(db,self.path,params)
+                            if self.path=='/api/execute':
+                                return operations.stream(self,db,params)
+                            if self.path=='/api/report':
+                                with db:
+                                    db.execute('BEGIN')
+                                    data=reports.export(db,params['ids'],params['target'])
+                                self.start('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',len(data))
+                                return self.wfile.write(data)
+                            if self.path=='/api/features':
+                                result=runs.features_for(db,params['task'],params['when'],params.get('hash'))
+                                result['input_hash']=digest(result['input'])
+                            else:
+                                result=runs.dispatch(db,self.path,params)
                 return self.reply(result)
-            except (ValueError,KeyError,TypeError,OverflowError,AttributeError,RecursionError) as e:
+            except BufferError as e:
+                body=json.dumps({'error':str(e)[:230]},ensure_ascii=False).encode('utf-8')
+                self.send_response(429)
+                self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length',str(len(body)))
+                self.send_header('Cache-Control','no-store')
+                self.end_headers()
+                return self.wfile.write(body)
+            except (ValueError,KeyError,TypeError,OverflowError,AttributeError,RecursionError,TimeoutError) as e:
                 return self.reply({'error':str(e)[:230]})
             except sqlite3.Error:
                 return self.reply({'error':'本机数据库写入或读取失败，请检查磁盘空间、权限及占用情况'})
@@ -401,14 +455,17 @@ class Handler(BaseHTTPRequestHandler):
             size=int(self.headers.get('Content-Length','0'))
             if not 0<size<=512:
                 raise ValueError
-            v=json.loads(self.rfile.read(size))
+            v=json.loads(read_bounded_body(self.rfile,size,512,deadline_seconds=15))
             if (not isinstance(v,dict) or v.keys()!=DEFAULT.keys() or v['theme'] not in ('dark','light')
                     or v['task'] not in ('ultra','day') or type(v['compare']) is not bool):
                 raise ValueError
-        except ValueError:
+        except (ValueError,TimeoutError,OSError):
             return self.send_error(400)
-        with closing(sqlite3.connect(DB)) as db, db:
-            db.execute('UPDATE settings SET prefs=? WHERE id=1',(json.dumps(v),))
+        with UPLOAD:
+            if getattr(self.server,'stopping',False):
+                return self.send_error(503)
+            with closing(sqlite3.connect(DB)) as db, db:
+                db.execute('UPDATE settings SET prefs=? WHERE id=1',(json.dumps(v),))
         self.reply(v)
 
 

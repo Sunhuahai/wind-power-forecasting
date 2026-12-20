@@ -247,7 +247,125 @@ def test_fixed_source_contracts_for_paths_and_generated_model_assets():
     assert "clockDate.nodeValue" in cockpit and "maskSubtree" in cockpit and "state.mask.patterns" in cockpit
     assert "setTimeout(applyDemoMask" not in cockpit
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix" in package
+    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix2" in package
+
+
+def test_winddesk_sources_and_packaging_are_deidentified(tmp_path):
+    from scripts import package_winddesk_champion as pkg
+
+    forbidden = "\u65d7\u5f00"
+    for path in sorted((ROOT / "deploy/winddesk").rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix in {".py", ".js", ".css", ".html", ".md", ".txt", ".cs", ".json", ".svg", ".toml", ".rs"}:
+            text = path.read_text(encoding="utf-8")
+            assert forbidden not in text, f"Forbidden station token found in {path}"
+    with pytest.raises(ValueError, match="Forbidden station identifier"):
+        pkg.safe_bytes("web/test.js", f"const s = '{forbidden}';".encode("utf-8"))
+
+    # Packaging overlay de-identifies original generated lab.js without editing source candidate.
+    stage = tmp_path / "stage"
+    (stage / "web").mkdir(parents=True)
+    lab = stage / "web/lab.js"
+    lab.write_text(f"<p>{forbidden}\u98ce\u7535\u573a · 固定历史样本</p>", encoding="utf-8")
+    pkg.patch_original_web_deidentify(stage)
+    assert forbidden not in lab.read_text(encoding="utf-8")
+    assert "十机风电场" in lab.read_text(encoding="utf-8")
+
+
+def test_ingest_error_message_deidentified_and_unit_matching_preserved():
+    header = (
+        "统计时间,设备名称,型号名称,平均网侧有功功率(kW),平均风速(m/s),"
+        "平均叶轮转速瞬时值(rpm),平均发电机转速瞬时值(rpm),"
+        "平均1#变桨桨距角(deg),平均2#变桨桨距角(deg),平均3#变桨桨距角(deg),"
+        "风机正常运行时间(h),风机故障时间(h),风机维护时间(h)\n"
+    )
+    bad_csv = (header + "2024-10-01 00:00,F99,GW191/5270,1000,6,8,1000,0,0,0,0.1667,0,0\n").encode("utf-8")
+    with pytest.raises(ValueError, match="十机风电场 10 台机组不匹配"):
+        ingest.normalise(bad_csv)
+
+    # Confirm valid unit names still pass unit matching.
+    good_csv = (header + "2024-10-01 00:00,F01,GW191/5270,1000,6,8,1000,0,0,0,0.1667,0,0\n").encode("utf-8")
+    table, frame, report = ingest.normalise(good_csv)
+    assert table == "obs" and len(frame) == 1 and report["source"] == "F01"
+
+
+def test_server_bounded_read_and_upload_budget_do_not_hold_lock():
+    import ast
+    import io
+    import time
+
+    source = (ROOT / "deploy/winddesk/server.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    # Extract only the pure helper definitions without importing Windows/atlas deps.
+    ns = {"threading": threading, "time": time, "contextmanager": __import__("contextlib").contextmanager}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in {
+                    "MAX_INFLIGHT_UPLOAD_BYTES",
+                    "UPLOAD_BUDGET_LOCK",
+                    "INFLIGHT_UPLOAD_BYTES",
+                    "UPLOAD_READ_CHUNK",
+                }:
+                    exec(compile(ast.Module([node], []), "server.py", "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in {
+            "reserve_upload_budget",
+            "read_bounded_body",
+        }:
+            exec(compile(ast.Module([node], []), "server.py", "exec"), ns)
+
+    read_bounded_body = ns["read_bounded_body"]
+    reserve_upload_budget = ns["reserve_upload_budget"]
+    assert read_bounded_body(io.BytesIO(b"abcdef"), 6, 10, deadline_seconds=5) == b"abcdef"
+    with pytest.raises(ValueError, match="文件传输不完整"):
+        read_bounded_body(io.BytesIO(b"abc"), 6, 10, deadline_seconds=5)
+    with pytest.raises(ValueError, match="空文件或大小超限"):
+        read_bounded_body(io.BytesIO(b"abc"), 11, 10, deadline_seconds=5)
+
+    class SlowStream:
+        def read(self, _n):
+            time.sleep(0.05)
+            return b"a"
+
+    with pytest.raises(TimeoutError, match="上传超时"):
+        read_bounded_body(SlowStream(), 10, 20, deadline_seconds=0.02)
+
+    cap = ns["MAX_INFLIGHT_UPLOAD_BYTES"]
+    with reserve_upload_budget(cap - 10):
+        assert ns["INFLIGHT_UPLOAD_BYTES"] == cap - 10
+        with pytest.raises(BufferError, match="内存上限"):
+            with reserve_upload_budget(11):
+                pass
+    assert ns["INFLIGHT_UPLOAD_BYTES"] == 0
+
+    # Static check: do_POST must not wrap self.post() inside UPLOAD lock, and
+    # read_bounded_body() must occur before entering `with UPLOAD` in ingest route.
+    assert "with UPLOAD:\n            if getattr(self.server,'stopping',False):\n                return self.send_error(503)\n            return self.post()" not in source
+    ingest_pos = source.index("with reserve_upload_budget(size):")
+    read_pos = source.index("data=read_bounded_body(self.rfile,size,max_size", ingest_pos)
+    lock_pos = source.index("with UPLOAD, closing(sqlite3.connect(DB,timeout=30))", ingest_pos)
+    assert read_pos < lock_pos
+
+
+def test_topbar_switch_css_and_empty_states_and_pref_queue():
+    unified = (ROOT / "deploy/winddesk/ui-atlas/unified.css").read_text(encoding="utf-8")
+    screen = (ROOT / "deploy/winddesk/ui-atlas/screen.css").read_text(encoding="utf-8")
+    full = (ROOT / "deploy/winddesk/ui-atlas/atlas-full.css").read_text(encoding="utf-8")
+    assert ".tools .ui-switch button" in unified and "width: auto;" in unified and "white-space: nowrap;" in unified
+    assert ".tools>button{" in screen and ".tools button{" not in screen
+    assert ".tools > button {" in full and ".tools button {" not in full
+
+    client = (ROOT / "deploy/winddesk/ui-atlas/winddesk-client.js").read_text(encoding="utf-8")
+    assert "flushPreferenceQueue" in client and "prefQueue.pending" in client and "prefQueue.userInteracted" in client
+
+    cockpit = (ROOT / "deploy/winddesk/ui-atlas/atlas-cockpit-app.js").read_text(encoding="utf-8")
+    assert "flushCockpitPreferenceQueue" in cockpit
+
+    safety = (ROOT / "deploy/winddesk/ui-original/safety.js").read_text(encoding="utf-8")
+    assert "暂无备份" in safety and "pick.disabled=true" in safety
+    imp = (ROOT / "deploy/winddesk/ui-original/import.js").read_text(encoding="utf-8")
+    assert "尚未选择 CSV 文件" in imp
 
 
 @pytest.mark.skipif(

@@ -41,10 +41,17 @@ body.cockpit-active #cockpitFrameWrap { display: block !important; }
   vertical-align: middle;
   white-space: nowrap;
 }
-.ui-switch button {
+.ui-switch button,
+.tools .ui-switch button,
+body.atlas-full .wa-header .tools .ui-switch button,
+body.atlas-web .tools .ui-switch button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+  height: auto;
   min-height: 0;
   margin: 0;
   border: 0;
@@ -52,6 +59,7 @@ body.cockpit-active #cockpitFrameWrap { display: block !important; }
   padding: 4px 8px;
   font: inherit;
   line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
   box-shadow: none;
 }
@@ -100,8 +108,27 @@ body.atlas-web .ui-switch button[aria-pressed="true"] {
 body.ui-classic #classicHeader .ui-switch { margin: 0 2px; }
 body.atlas-full #waUiSwitch { margin-right: 2px; }
 
+body.atlas-web header {
+  gap: clamp(8px, 1.3vw, 24px);
+  padding: 0 clamp(10px, 1.2vw, 20px);
+  min-width: 0;
+}
+body.atlas-web header .brand { flex: 0 0 auto; white-space: nowrap; }
+body.atlas-web header nav { flex: 0 1 auto; min-width: 0; gap: clamp(8px, 1.2vw, 20px); white-space: nowrap; }
+body.atlas-web header nav button,
+body.atlas-web header nav a { flex: 0 0 auto; white-space: nowrap; }
+body.atlas-web header .tools { flex: 0 0 auto; gap: 8px; white-space: nowrap; margin-left: auto; }
+body.atlas-web header #mission { display: none; }
+
 @media (max-width: 1180px) {
   body.ui-classic .ui-switch button { font-size: 11px; padding: 3px 6px; }
+  body.atlas-web header .brand small { display: none; }
+  body.atlas-web header #clock span { display: none; }
+  body.atlas-web header .badge { font-size: 11px; padding: 2px 7px; }
+}
+@media (max-width: 1020px) {
+  body.atlas-web header #clock { display: none; }
+  body.atlas-web header nav { font-size: 12px; gap: 10px; }
 }
 @media (max-width: 970px) {
   body.ui-classic .shell { margin-left: 0; }

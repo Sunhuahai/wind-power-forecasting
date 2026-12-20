@@ -122,7 +122,7 @@ body.atlas-full .badge {
 }
 body.atlas-full .badge::before { content: ""; width: 6px; height: 6px; border-radius: 1px; background: currentColor; }
 body.atlas-full #clock { color: var(--secondary); font-size: 12px; white-space: nowrap; }
-body.atlas-full .wa-header .tools button {
+body.atlas-full .wa-header .tools > button {
   display: grid;
   place-items: center;
   width: 26px;
@@ -134,7 +134,7 @@ body.atlas-full .wa-header .tools button {
   color: var(--secondary);
   font-size: 17px;
 }
-body.atlas-full .wa-header .tools button:hover { color: #fff; }
+body.atlas-full .wa-header .tools > button:hover { color: #fff; }
 
 body.atlas-full #nav {
   position: sticky;

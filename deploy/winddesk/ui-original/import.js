@@ -1,7 +1,7 @@
 // Keep imported observations separate from the immutable review archive.
 (()=>{
  const host=$('importer')
- host.innerHTML='<div class="row"><h1>原始数据导入</h1><small>旗开风电场　/　北京时间</small></div>'
+ host.innerHTML='<div class="row"><h1>原始数据导入</h1><small>十机风电场　/　北京时间</small></div>'
  if(local){
   host.innerHTML+='<div class="panel">请双击「启动 WindDesk.cmd」后进入数据管理，启用 CSV 导入和特征处理。当前浏览器预览仅支持下方历史目录。</div>'
   return
@@ -42,8 +42,9 @@
  }
  $('format').onclick=()=>modal('<h2>数据格式与样例</h2><p>首次使用请打开交付目录的「示例数据」，一次选中全部 11 个 CSV，导入后点击「填入示例时间」。样例取自项目原始记录，已去除场名和馈线。</p><p>SCADA 读取设备名称、型号名称、统计时间、平均网侧有功功率、风速、叶轮与发电机转速、三叶片桨距角及运行、故障、维护时长。列名与单位请参照样例，F11 允许缺少叶轮转速。</p><p>GFS 使用 issue_time_bj、valid_time_bj、lead_hour、u100、v100、t2m、sp、rh。温度 K、气压 Pa、湿度 %，时间为北京时间。</p><p>当前只支持项目格式的 UTF-8 或 GB18030 CSV。单文件独立提交，冲突不覆盖。负功率保留，缺口按文件内相邻记录计算。导入数据只存本机，与下方历史数据目录分开。</p>')
  function ready(){
-  $('load').disabled=!$('raw').files.length
-  $('progress').textContent='已选择 '+$('raw').files.length+' 个文件'
+  const count=$('raw').files.length
+  $('load').disabled=!count
+  $('progress').textContent=count?'已选择 '+count+' 个文件':'尚未选择 CSV 文件，请先选择 SCADA 或 GFS 文件后再点击“开始导入”。'
  }
  $('raw').onchange=ready
  $('refresh').onclick=refresh
@@ -110,6 +111,7 @@
   finally{locks.forEach(k=>$(k).disabled=false);$('load').disabled=!$('raw').files.length}
  }
  guide()
+ ready()
  refresh()
 })()
 

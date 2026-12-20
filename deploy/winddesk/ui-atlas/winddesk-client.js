@@ -15,6 +15,7 @@
   const STORAGE_KEY = 'winddesk-ui-preference-v1'
   const DEFAULT_PREF = {ui: 'atlas', atlas_view: 'console'}
   const state = {ui: 'atlas', atlasView: 'console', frameLoaded: false}
+  const prefQueue = {inFlight: false, pending: null, seq: 0, appliedSeq: 0, userInteracted: false}
   const isLocalUi = protocol => protocol === 'file:'
 
   function normalizePreference(raw) {
@@ -37,20 +38,43 @@
     return {...DEFAULT_PREF}
   }
 
+  async function flushPreferenceQueue() {
+    if (prefQueue.inFlight) return
+    prefQueue.inFlight = true
+    try {
+      while (prefQueue.pending) {
+        const job = prefQueue.pending
+        prefQueue.pending = null
+        try {
+          const response = await fetch('/api/ui-preference', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(job.payload),
+            keepalive: true,
+          })
+          await response.text()
+          if (response.ok && job.seq > prefQueue.appliedSeq) {
+            prefQueue.appliedSeq = job.seq
+          }
+        } catch (e) {
+          // Newer queued preference supersedes any failed write.
+        }
+      }
+    } finally {
+      prefQueue.inFlight = false
+      if (prefQueue.pending) flushPreferenceQueue()
+    }
+  }
+
   function persistPreference() {
+    prefQueue.userInteracted = true
     const payload = {ui: state.ui, atlas_view: state.atlasView}
     if (isLocalUi(location.protocol)) {
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(payload)) } catch (e) {}
       return
     }
-    try {
-      fetch('/api/ui-preference', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
-        keepalive: true,
-      }).then(response => response.text()).catch(() => {})
-    } catch (e) {}
+    prefQueue.pending = {payload, seq: ++prefQueue.seq}
+    flushPreferenceQueue()
   }
 
   function updateSwitches() {
@@ -196,8 +220,10 @@
     bind()
     applyUi('atlas', {showView: false})
     const pref = await loadPreference()
-    state.atlasView = pref.atlas_view
-    applyUi(pref.ui, {showView: true})
+    if (!prefQueue.userInteracted && prefQueue.seq === 0) {
+      state.atlasView = pref.atlas_view
+      applyUi(pref.ui, {showView: true})
+    }
     document.body.dataset.uiReady = '1'
   }
 

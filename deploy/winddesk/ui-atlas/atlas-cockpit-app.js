@@ -1175,14 +1175,31 @@
       button.classList.toggle('on', active)
     }
   }
-  async function saveCockpitPreference(ui, view = 'cockpit') {
+  const cockpitPrefQueue = {inFlight: false, pending: null}
+  async function flushCockpitPreferenceQueue() {
+    if (cockpitPrefQueue.inFlight) return
+    cockpitPrefQueue.inFlight = true
     try {
-      const response = await fetch('/api/ui-preference', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ui, atlas_view: view}),
-      })
-      await response.text()
-    } catch (e) {}
+      while (cockpitPrefQueue.pending) {
+        const payload = cockpitPrefQueue.pending
+        cockpitPrefQueue.pending = null
+        try {
+          const response = await fetch('/api/ui-preference', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+            keepalive: true,
+          })
+          await response.text()
+        } catch (e) {}
+      }
+    } finally {
+      cockpitPrefQueue.inFlight = false
+      if (cockpitPrefQueue.pending) flushCockpitPreferenceQueue()
+    }
+  }
+  async function saveCockpitPreference(ui, view = 'cockpit') {
+    cockpitPrefQueue.pending = {ui, atlas_view: view}
+    await flushCockpitPreferenceQueue()
   }
   const fullConsoleLink = document.getElementById('fullConsoleLink')
   if (embeddedFrame) {

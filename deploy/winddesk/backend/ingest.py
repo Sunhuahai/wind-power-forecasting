@@ -89,7 +89,7 @@ def normalise(raw):
         keys=['unit','stamp']
         d['stamp']=clock(d.stamp,10)
         if not d.unit.isin(RATED_KW).all():
-            raise ValueError('设备名称与旗开风电场 10 台机组不匹配')
+            raise ValueError('设备名称与十机风电场 10 台机组不匹配')
         rated=d.unit.map(RATED_KW)
         if not d.model.eq('GW191/'+rated.astype(int).astype(str)).fillna(False).all():
             raise ValueError('机组型号与额定容量不符')

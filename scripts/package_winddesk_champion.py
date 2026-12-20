@@ -24,7 +24,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 STAMP = (2026, 12, 19, 0, 0, 0)
-PRIVATE_MARKERS = (b"/" + b"home/", b"/" + b"Users/", b"postgres" + b"ql://", b"windpower" + b"_local", b"PRIVATE " + b"KEY")
+PRIVATE_MARKERS = (
+    b"/" + b"home/",
+    b"/" + b"Users/",
+    b"postgres" + b"ql://",
+    b"windpower" + b"_local",
+    b"PRIVATE " + b"KEY",
+)
+# Encoded without raw literal station name to prevent re-introducing it in packaging code.
+FORBIDDEN_STATION_TOKEN = "\u65d7\u5f00"
+FORBIDDEN_STATION_FULL = "\u65d7\u5f00\u98ce\u7535\u573a"
+NEUTRAL_STATION_LABEL = "十机风电场"
 CANDIDATE_MODEL_NAMES = (
     "day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
 )
@@ -42,6 +52,19 @@ def safe_bytes(name: str, data: bytes):
     for marker in PRIVATE_MARKERS:
         if marker in data:
             raise ValueError(f"Private marker {marker!r} found in {name}")
+    if FORBIDDEN_STATION_TOKEN.encode("utf-8") in data:
+        raise ValueError(f"Forbidden station identifier found in {name}")
+
+
+def patch_original_web_deidentify(destination: Path) -> None:
+    """De-identify original generated web assets in the copied staging tree only."""
+    lab_path = destination / "web" / "lab.js"
+    if lab_path.is_file():
+        text = lab_path.read_text(encoding="utf-8")
+        if FORBIDDEN_STATION_FULL in text or FORBIDDEN_STATION_TOKEN in text:
+            text = text.replace(FORBIDDEN_STATION_FULL, NEUTRAL_STATION_LABEL)
+            text = text.replace(FORBIDDEN_STATION_TOKEN, NEUTRAL_STATION_LABEL)
+            lab_path.write_text(text, encoding="utf-8")
 
 
 def zip_entry(archive: ZipFile, name: str, data: bytes, mode: int = 0o644):
@@ -183,6 +206,7 @@ def refresh_candidate(source_candidate: Path, destination: Path):
         ("ui-original/live.js", "live.js"),
         ("ui-original/import.js", "import.js"),
         ("ui-original/demo.js", "demo.js"),
+        ("ui-original/safety.js", "safety.js"),
         ("ui-original/champion-inline.js", "champion-inline.js"),
         ("ui-original/champion-inline.css", "champion-inline.css"),
         ("ui-original/manual.html", "manual.html"),
@@ -197,6 +221,7 @@ def refresh_candidate(source_candidate: Path, destination: Path):
         (destination / "web" / generated_script).unlink(missing_ok=True)
     from scripts.prepare_winddesk_web_assets import prepare as prepare_web_assets
     prepare_web_assets(destination)
+    patch_original_web_deidentify(destination)
     # Unified WebStyle/Classic/Cockpit client assets.
     for source_name, target_name in (
         ("ui-atlas/atlas.html", "atlas.html"),
@@ -313,7 +338,7 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
     with ZipFile(payload_path, "w", ZIP_DEFLATED, compresslevel=9) as archive, manifest_path.open("w") as manifest:
         for rel in order:
             data = entries[rel]
-            if rel in overrides and rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd")):
+            if rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd", ".svg")):
                 safe_bytes(rel, data)
             archive.writestr(rel, data)
             manifest.write(f"{sha256(data)}\n")
@@ -371,6 +396,7 @@ def source_files(commit: str) -> dict[str, bytes]:
         "deploy/winddesk/ui-original/live.js",
         "deploy/winddesk/ui-original/import.js",
         "deploy/winddesk/ui-original/demo.js",
+        "deploy/winddesk/ui-original/safety.js",
         "deploy/winddesk/ui-original/manual.html",
         "deploy/winddesk/ui-original/examples.html",
         "deploy/winddesk/ui-original/champion-inline.js",
@@ -502,9 +528,10 @@ def build(args) -> dict:
             "WindDesk-Tauri-Unified-win-x64": ("WindDesk-Tauri-Unified", {
                 "启动 WindDesk.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
                 "启动 WindDesk（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，EnergyFix）
+                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，AuditFix2）
 同一 Tauri 主程序、同一 sidecar、同一工作区与同一数据库；无需重启即可在顶栏“风迹航电 / WindDesk 经典”之间切换，并保留当前页面、任务、输入、日期、批次、进行中推理和已运行结果。
-保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存（演示库与本机工作区隔离），跨随机端口重启仍生效。
+保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存并串行提交（最新选择优先，演示库与本机工作区隔离），跨随机端口重启仍生效。
+本次修复：修复三栏航电顶栏界面切换按钮被压缩重叠并完成 1366×768/1093×614/911×512 三视图尺寸核查；完善备份空态与未选 CSV 文件提示；界面偏好保存改为最新优先串行队列；上传与大 JSON 读取移出全局 UPLOAD 锁并增加并发内存上限；对外可见源码、文档、提示与演示展示统一去标识化。
 可携带推理电量统一按后端显式步长计算（V7 每点 10 分钟/1/6 h，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh；日前/中期小时均值 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 —），中期提前日按 D+1～D+7 日单位显示。内置 6 个模型与外置“候选模型/”4 个原文件均保留，6+4 兼容、登记/导出/切换与默认值回归保持。
 体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩；派生 R4/R5 以无损增量共享基础权重（运行时重建/导出的模型包 SHA-256 与原版一致），浏览器模型脚本由本机基础模型按需生成；保留全部模型、离线能力与既有功能。
 “启动 WindDesk.cmd”默认独立历史示例库（演示脱敏）；“启动 WindDesk（本机工作区）.cmd”使用本机工作区模式（不注入演示种子）。
@@ -513,7 +540,7 @@ def build(args) -> dict:
             }),
         }
         outputs = {}
-        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix"}
+        output_names = {"WindDesk-Tauri-Unified-win-x64": "WindDesk-Tauri-Unified-win-x64-AuditFix2"}
         for filename, (prefix, extra) in variants.items():
             if only not in ("all", "tauri", "unified"):
                 continue

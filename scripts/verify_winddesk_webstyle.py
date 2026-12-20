@@ -1106,11 +1106,17 @@ def functional_suite(browser, base_url, workspace, proc, work, report):
     page.wait_for_function("() => (document.querySelector('#saved').textContent||'').includes('已保存')", timeout=10000)
     check(page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(0, 0, 0)",
           "settings theme broke dark avionics palette")
-    before_snapshots = page.locator("#snapshots option").count()
+    before_snapshots = page.locator('#snapshots option:not([value=""])').count()
+    if before_snapshots == 0:
+        check(page.locator("#restore").is_disabled(), "restore button should be disabled when no backups exist")
+        check("暂无备份" in page.locator("#snapshots").inner_text(), "empty backups placeholder missing")
     page.click("#backup")
     page.wait_for_function("() => (document.querySelector('#safetyStatus').textContent||'').includes('备份已完成')", timeout=30000)
-    page.wait_for_function("(n) => document.querySelectorAll('#snapshots option').length>n", arg=before_snapshots, timeout=30000)
-    after_snapshots = page.locator("#snapshots option").count()
+    page.wait_for_function(
+        "(n) => document.querySelectorAll('#snapshots option:not([value=\"\"])').length>n",
+        arg=before_snapshots, timeout=30000,
+    )
+    after_snapshots = page.locator('#snapshots option:not([value=""])').count()
     page.select_option("#snapshots", index=0)
     page.once("dialog", lambda dialog: dialog.accept())
     with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
@@ -1549,7 +1555,7 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
     page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
     wait_boot(page)
     page.wait_for_timeout(500)
-    assert_masked(page, {"station": "旗开风电场", "turbines": {}})
+    assert_masked(page, {"station": "\u65d7\u5f00\u98ce\u7535\u573a", "turbines": {}})
     page.click('#nav a[href="#models"]')
     wait_page(page, "models")
     page.wait_for_function("() => document.querySelectorAll('#registry tbody tr').length===6", timeout=15000)
@@ -1695,8 +1701,9 @@ def cockpit_suite(browser, base_url, workspace, report):
           "cockpit view overflows horizontally")
     assert_masked(page, workspace)
     # Cockpit masking must be dirty-node only and clock ticks must not trigger full-document walks.
+    probe_station = workspace.get("station") or "十机风电场"
     walk = page.evaluate(
-        """async () => {
+        """async (stationName) => {
           let walks = 0, nodes = 0;
           const original = Document.prototype.createTreeWalker;
           Document.prototype.createTreeWalker = function (...args) {
@@ -1708,15 +1715,16 @@ def cockpit_suite(browser, base_url, workspace, report):
           };
           const probe = document.createElement('p');
           probe.id = 'cockpitMaskProbe';
-          probe.textContent = '旗开风电场 F01 24.75';
+          probe.textContent = stationName + ' F01 24.75';
           document.body.appendChild(probe);
           await new Promise(resolve => setTimeout(resolve, 2300));
           Document.prototype.createTreeWalker = original;
           return {walks, nodes, probe: probe.textContent};
-        }"""
+        }""",
+        probe_station,
     )
     check(walk["nodes"] < 200, f"cockpit dirty mask rescanned on clock ticks: {walk}")
-    check("旗开风电场" not in walk["probe"] and "F01" not in walk["probe"]
+    check(probe_station not in walk["probe"] and "F01" not in walk["probe"]
           and "24.75" not in walk["probe"], f"cockpit dynamic text not masked: {walk}")
     result["dirty_mask"] = walk
     geometry = page.evaluate(
@@ -2348,6 +2356,154 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
             stop_server(server)
         shutil.rmtree(restart_work, ignore_errors=True)
 
+    # 3) Multi-viewport topbar .ui-switch DOM dimension, non-clipping, non-overlap regression
+    #    and screenshots for atlas, classic, and cockpit at 1366x768, 1093x614, 911x512.
+    def measure_topbar_switch(target, switch_selector, header_selector):
+        return target.evaluate(
+            """([swSel, hdrSel]) => {
+              const sw = document.querySelector(swSel);
+              const hdr = document.querySelector(hdrSel);
+              if (!sw || !hdr) return { ok: false, reason: 'missing switch or header' };
+              const hdrRect = hdr.getBoundingClientRect();
+              const swRect = sw.getBoundingClientRect();
+              const buttons = Array.from(sw.querySelectorAll('button')).map(b => {
+                const r = b.getBoundingClientRect();
+                return {
+                  text: (b.textContent || '').trim(),
+                  width: r.width,
+                  height: r.height,
+                  left: r.left,
+                  right: r.right,
+                  top: r.top,
+                  bottom: r.bottom,
+                  scrollWidth: b.scrollWidth,
+                  clientWidth: b.clientWidth,
+                  scrollHeight: b.scrollHeight,
+                  clientHeight: b.clientHeight,
+                };
+              });
+              const badge = hdr.querySelector('.badge, #badge');
+              const badgeRect = badge && badge.offsetParent !== null ? badge.getBoundingClientRect() : null;
+              const nav = hdr.querySelector('nav');
+              const navRect = nav && nav.offsetParent !== null ? nav.getBoundingClientRect() : null;
+              const overlaps = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1);
+              return {
+                ok: true,
+                header: { left: hdrRect.left, right: hdrRect.right, width: hdrRect.width, scrollWidth: hdr.scrollWidth },
+                sw: { left: swRect.left, right: swRect.right, width: swRect.width, height: swRect.height },
+                buttons,
+                badgeOverlap: badgeRect ? overlaps(swRect, badgeRect) : false,
+                navOverlap: navRect ? overlaps(swRect, navRect) : false,
+              };
+            }""",
+            [switch_selector, header_selector],
+        )
+
+    def reset_pref(base_url_value, ui="atlas", atlas_view="console"):
+        req = urllib.request.Request(
+            base_url_value + "/api/ui-preference",
+            data=json.dumps({"ui": ui, "atlas_view": atlas_view}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base_url_value},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    topbar_matrix = {}
+    for vw, vh in VIEWPORTS:
+        reset_pref(base_url, "atlas", "console")
+        ctx = browser.new_context(viewport={"width": vw, "height": vh})
+        pg = ctx.new_page()
+        pg.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(pg)
+        wait_ui(pg, "atlas")
+        atlas_m = measure_topbar_switch(pg, "#waUiSwitch", ".wa-header")
+        pg.screenshot(path=str(screenshots_dir / f"unified-atlas-{vw}x{vh}.png"), full_page=False)
+        pg.click('#waUiSwitch button[data-ui-choice="classic"]')
+        wait_ui(pg, "classic")
+        pg.wait_for_timeout(120)
+        classic_m = measure_topbar_switch(pg, "#classicUiSwitch", "#classicHeader")
+        pg.screenshot(path=str(screenshots_dir / f"unified-classic-{vw}x{vh}.png"), full_page=False)
+        pg.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+        wait_ui(pg, "atlas")
+        pg.click("#waCockpit")
+        pg.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
+        pg.wait_for_function(
+            "() => { const f=document.querySelector('#cockpitFrame'); return f && f.contentDocument && "
+            "f.contentDocument.querySelector('#cockpitUiSwitch button'); }", timeout=30000,
+        )
+        pg.wait_for_timeout(200)
+        cockpit_frame = pg.frame(url=re.compile(r"atlas-cockpit\.html"))
+        cockpit_m = measure_topbar_switch(cockpit_frame, "#cockpitUiSwitch", "header")
+        pg.screenshot(path=str(screenshots_dir / f"unified-cockpit-{vw}x{vh}.png"), full_page=False)
+        for view_name, metric in (("atlas", atlas_m), ("classic", classic_m), ("cockpit", cockpit_m)):
+            check(metric.get("ok"), f"{view_name} {vw}x{vh} topbar switch missing: {metric}")
+            btns = metric["buttons"]
+            check(len(btns) == 2, f"{view_name} {vw}x{vh} expected 2 switch buttons, got {len(btns)}")
+            for b in btns:
+                check(b["width"] >= 45 and b["height"] >= 18,
+                      f"{view_name} {vw}x{vh} button '{b['text']}' squished: {b}")
+                check(b["scrollWidth"] <= b["clientWidth"] + 2,
+                      f"{view_name} {vw}x{vh} button '{b['text']}' text clipped: {b}")
+            check(btns[0]["right"] <= btns[1]["left"] + 1,
+                  f"{view_name} {vw}x{vh} switch buttons overlap: {btns}")
+            check(not metric["badgeOverlap"], f"{view_name} {vw}x{vh} switch overlaps badge: {metric}")
+            check(not metric["navOverlap"], f"{view_name} {vw}x{vh} switch overlaps nav: {metric}")
+            check(metric["sw"]["right"] <= metric["header"]["right"] + 2,
+                  f"{view_name} {vw}x{vh} switch overflows header: {metric}")
+        topbar_matrix[f"{vw}x{vh}"] = {"atlas": atlas_m, "classic": classic_m, "cockpit": cockpit_m}
+        ctx.close()
+    result["topbar_switch_matrix"] = topbar_matrix
+
+    # 4) Delayed-response rapid switching race test: first POST delayed 450ms in-page
+    #    (non-blocking), firing all 4 clicks synchronously to test serialization & latest-wins.
+    reset_pref(base_url, "atlas", "console")
+    race_ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+    race_pg = race_ctx.new_page()
+    race_pg.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(race_pg)
+    wait_ui(race_pg, "atlas")
+    race_result = race_pg.evaluate(
+        """async () => {
+          const origFetch = window.fetch.bind(window);
+          const sent = [];
+          let cur = 0, maxCur = 0;
+          window.fetch = async (url, init = {}) => {
+            if (String(url).includes('/api/ui-preference') && String(init.method || 'GET').toUpperCase() === 'POST') {
+              const idx = sent.length;
+              sent.push(JSON.parse(init.body || '{}'));
+              cur += 1;
+              if (cur > maxCur) maxCur = cur;
+              if (idx === 0) await new Promise(r => setTimeout(r, 450));
+              try {
+                return await origFetch(url, init);
+              } finally {
+                cur -= 1;
+              }
+            }
+            return origFetch(url, init);
+          };
+          document.querySelector('#waUiSwitch button[data-ui-choice="classic"]').click();
+          document.querySelector('#classicUiSwitch button[data-ui-choice="atlas"]').click();
+          document.querySelector('#waUiSwitch button[data-ui-choice="classic"]').click();
+          document.querySelector('#classicUiSwitch button[data-ui-choice="atlas"]').click();
+          await new Promise(r => setTimeout(r, 900));
+          window.fetch = origFetch;
+          return { maxConcurrent: maxCur, sent };
+        }"""
+    )
+    final_pref = wait_pref(base_url, "atlas", "console")
+    check(race_result["maxConcurrent"] == 1,
+          f"ui-preference POSTs overlapped (max concurrent {race_result['maxConcurrent']})")
+    check(race_result["sent"] and race_result["sent"][-1] == {"ui": "atlas", "atlas_view": "console"},
+          f"delayed rapid switch did not end with atlas/console: {race_result['sent']}")
+    result["preference_race"] = {
+        "max_concurrent": race_result["maxConcurrent"],
+        "sequence_sent": race_result["sent"],
+        "final_persisted": final_pref,
+    }
+    race_ctx.close()
+
     report["unified_client"] = result
 
 
@@ -2471,6 +2627,8 @@ def main() -> int:
         }, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
         report["passed"] = False
         report["error"] = f"{type(exc).__name__}: {exc}"
         print(f"VERIFY_FAILED: {report['error']}", file=sys.stderr)
