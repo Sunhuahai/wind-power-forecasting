@@ -1177,10 +1177,11 @@
   }
   async function saveCockpitPreference(ui, view = 'cockpit') {
     try {
-      await fetch('/api/ui-preference', {
+      const response = await fetch('/api/ui-preference', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ui, atlas_view: view}),
       })
+      await response.text()
     } catch (e) {}
   }
   const fullConsoleLink = document.getElementById('fullConsoleLink')

@@ -89,6 +89,18 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 30.0):
         return json.loads(response.read())
 
 
+def wait_registry_active(base_url: str, task: str, version: str, timeout: float = 10.0):
+    """Poll the registry over HTTP without relying on Playwright's Promise truthiness."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        info = http_json(base_url + "/api/registry")
+        if any(p["task"] == task and p["active"] and p["version"] == version
+               for p in info["packages"]):
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"registry default not restored: {task}={version}")
+
+
 def start_server(candidate: Path, work: Path, demo: bool = True):
     env = os.environ.copy()
     env["LOCALAPPDATA"] = str(work / "localappdata")
@@ -1583,18 +1595,10 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
         original_version = defaults[task]["version"]
         page.wait_for_selector(f'#registry button[data-use="{candidate_hash}"]', timeout=10000)
         page.click(f'#registry button[data-use="{candidate_hash}"]')
-        page.wait_for_function(
-            "(arg) => fetch('/api/registry').then(r=>r.json()).then(d=>"
-            "d.packages.some(p=>p.task===arg.task && p.active && p.version===arg.version))",
-            arg={"task": task, "version": candidate_version}, timeout=10000,
-        )
+        wait_registry_active(base_url, task, candidate_version)
         page.wait_for_selector(f'#registry button[data-use="{original_hash}"]', timeout=10000)
         page.click(f'#registry button[data-use="{original_hash}"]')
-        page.wait_for_function(
-            "(arg) => fetch('/api/registry').then(r=>r.json()).then(d=>"
-            "d.packages.some(p=>p.task===arg.task && p.active && p.version===arg.version))",
-            arg={"task": task, "version": original_version}, timeout=10000,
-        )
+        wait_registry_active(base_url, task, original_version)
         switches.append({"task": task, "candidate": candidate_version, "restored_default": original_version})
 
     final = http_json(base_url + "/api/registry")
@@ -1668,7 +1672,11 @@ def cockpit_suite(browser, base_url, workspace, report):
     page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
     wait_boot(page)
     page.wait_for_selector('#waCockpit[href="/atlas-cockpit.html"]', timeout=10000)
-    page.click("#waCockpit")
+    with page.expect_response(
+        lambda response: response.url.endswith("/api/ui-preference")
+        and response.request.method == "POST", timeout=10000,
+    ):
+        page.click("#waCockpit")
     page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
     page.wait_for_function(
         "() => { const f=document.querySelector('#cockpitFrame'); "

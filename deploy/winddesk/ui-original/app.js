@@ -110,6 +110,7 @@ $('commit').onclick=async()=>{
   else{
    const res=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(prefs)})
    if(!res.ok)throw Error('写入失败')
+   await res.text()
   }
   config.prefs=prefs;document.body.dataset.theme=prefs.theme;$('compare').checked=prefs.compare;render()
   $('saved').textContent='已保存。默认任务在下次启动时生效。'
