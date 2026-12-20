@@ -29,6 +29,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from windpower.fleet.winddesk_verify_support import (  # noqa: E402
+    LAUNCHER,
+    Recorder,
+    check,
+    expected_energy_mwh,
+    get_ui_preference,
+    http_json,
+    parse_energy_text,
+    set_ui_preference,
+    start_server,
+    stop_server,
+    wait_preference,
+    wait_registry_active,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CANDIDATE = ROOT / "runs/winddesk15/champion_package/champion_candidate"
 DEFAULT_OUTPUT = ROOT / "runs/winddesk15/bench/webstyle_full_verify.json"
 DEFAULT_SCREENSHOTS = ROOT / "runs/winddesk15/screenshots"
@@ -59,124 +78,6 @@ PAGE_READY = {
     "settings": "document.body.dataset.page==='settings' && !document.querySelector('#safety')?.hidden && (document.querySelector('#system')?.textContent||'').length>0",
 }
 
-LAUNCHER = r'''
-import subprocess, fcntl, os, runpy, sys, types
-sys.modules['msvcrt'] = types.SimpleNamespace(
-    LK_NBLCK=fcntl.LOCK_EX | fcntl.LOCK_NB,
-    locking=lambda fd, mode, n: fcntl.lockf(fd, mode, n))
-sys.path.insert(0, os.getcwd())
-import atlas.winddesk_extension as ext
-ext._champion_module = lambda: None
-runpy.run_path('server.py', run_name='__main__')
-'''
-
-
-def check(condition, message):
-    if not condition:
-        raise AssertionError(message)
-
-
-def http_json(url: str, payload: dict | None = None, timeout: float = 30.0):
-    data = None
-    headers = {}
-    if payload is not None:
-        data = json.dumps(payload).encode()
-        headers["Content-Type"] = "application/json"
-        parts = url.split("/")
-        headers["Origin"] = "/".join(parts[:3])
-    req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return json.loads(response.read())
-
-
-def wait_registry_active(base_url: str, task: str, version: str, timeout: float = 10.0):
-    """Poll the registry over HTTP without relying on Playwright's Promise truthiness."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        info = http_json(base_url + "/api/registry")
-        if any(p["task"] == task and p["active"] and p["version"] == version
-               for p in info["packages"]):
-            return
-        time.sleep(0.05)
-    raise TimeoutError(f"registry default not restored: {task}={version}")
-
-
-def start_server(candidate: Path, work: Path, demo: bool = True):
-    env = os.environ.copy()
-    env["LOCALAPPDATA"] = str(work / "localappdata")
-    env["WIND_ATLAS_PROJECT_ROOT"] = str(work / "jobs")
-    env.setdefault("OPENBLAS_NUM_THREADS", "1")
-    env.setdefault("OMP_NUM_THREADS", "1")
-    env.setdefault("MKL_NUM_THREADS", "1")
-    (work / "localappdata").mkdir(parents=True, exist_ok=True)
-    (work / "jobs").mkdir(parents=True, exist_ok=True)
-    started = time.perf_counter()
-    command = [sys.executable, "-c", LAUNCHER, "--no-browser", "--port", "0"]
-    if demo:
-        command.insert(3, "--demo")
-    proc = subprocess.Popen(
-        command,
-        cwd=candidate, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1,
-    )
-    url = None
-    deadline = time.perf_counter() + 30
-    while time.perf_counter() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            if proc.poll() is not None:
-                raise RuntimeError(f"Server exited early: {proc.returncode}")
-            continue
-        for word in line.split():
-            if word.startswith("http://127.0.0.1:"):
-                url = word.rstrip("/")
-                break
-        if url:
-            break
-    if not url:
-        proc.kill()
-        raise RuntimeError("Server did not announce its URL")
-    while True:
-        try:
-            http_json(url + "/api/workspace", timeout=5)
-            break
-        except Exception:
-            if time.perf_counter() > deadline:
-                proc.kill()
-                raise
-            time.sleep(0.02)
-    ready = time.perf_counter() - started
-
-    def drain():
-        try:
-            for _ in proc.stdout:
-                pass
-        except Exception:
-            pass
-
-    threading.Thread(target=drain, name="webstyle-server-drain", daemon=True).start()
-    return proc, url, ready
-
-
-class Recorder:
-    def __init__(self, page, ignore_aborted=False):
-        self.console = []
-        self.failed = []
-        self.http_errors = []
-        page.on("console", lambda m: self.console.append((m.type, m.text))
-                if m.type in ("error", "warning") else None)
-        page.on("pageerror", lambda e: self.console.append(("pageerror", str(e))))
-        page.on("requestfailed", lambda r: self.failed.append((r.url, r.failure))
-                if not (ignore_aborted and r.failure == "net::ERR_ABORTED") else None)
-        page.on("response", lambda r: self.http_errors.append((r.status, r.url))
-                if r.status >= 400 else None)
-
-    def assert_clean(self, label):
-        check(not self.console, f"{label}: console/page errors: {self.console[:5]}")
-        check(not self.failed, f"{label}: failed requests: {self.failed[:5]}")
-        check(not self.http_errors, f"{label}: HTTP errors: {self.http_errors[:5]}")
-
-
 def wait_boot(page, timeout=30000):
     page.wait_for_function(
         "() => document.querySelectorAll('#nav a').length>=12 && "
@@ -185,28 +86,6 @@ def wait_boot(page, timeout=30000):
         "document.body.dataset.uiReady==='1'",
         timeout=timeout,
     )
-
-
-def set_ui_preference(base_url, ui="atlas", atlas_view="console"):
-    payload = {"ui": ui, "atlas_view": atlas_view}
-    return http_json(base_url.rstrip("/") + "/api/ui-preference", payload)
-
-
-def get_ui_preference(base_url):
-    return http_json(base_url.rstrip("/") + "/api/ui-preference")
-
-
-def wait_preference(base_url, ui, atlas_view=None, timeout=5.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        pref = get_ui_preference(base_url)
-        if pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view):
-            return pref
-        time.sleep(0.04)
-    pref = get_ui_preference(base_url)
-    check(pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view),
-          f"preference did not persist: expected {ui}/{atlas_view}, got {pref}")
-    return pref
 
 
 def wait_page(page, key, timeout=30000):
@@ -426,27 +305,6 @@ def close_modal(page):
         page.locator("#modal form button").click()
         page.wait_for_timeout(150)
 
-
-
-def expected_energy_mwh(series):
-    if not isinstance(series, dict):
-        return None
-    step = series.get("step_hours")
-    if step is None and series.get("step_minutes") is not None:
-        step = float(series["step_minutes"]) / 60.0
-    if step is None:
-        return None
-    values = [float(v) for v in (series.get("values_mw") or []) if v is not None]
-    if not values:
-        return None
-    return sum(values) * float(step)
-
-
-def parse_energy_text(text, label="电量"):
-    match = re.search(re.escape(label) + r".*?(\d+(?:\.\d+)?|—)\s*MWh", text, re.S)
-    if not match:
-        return None
-    return None if match.group(1) == "—" else float(match.group(1))
 
 
 def install_champion_job_capture(page):
@@ -2505,17 +2363,6 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
     race_ctx.close()
 
     report["unified_client"] = result
-
-
-def stop_server(proc):
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-
 
 
 def main() -> int:

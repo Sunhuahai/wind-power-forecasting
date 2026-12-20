@@ -5,17 +5,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_two_ui_variants_share_backend_and_keep_demo_masking():
     original = ROOT / "deploy/winddesk/ui-original"
+    shared = ROOT / "deploy/winddesk/ui-shared"
     web = ROOT / "deploy/winddesk/ui-atlas"
+    assert (shared / "winddesk-shared.js").is_file()
     for name in ("index.html", "app.js", "engine.js", "ui.js", "records.js",
-                 "live.js", "champion-inline.js", "champion-inline.css"):
+                 "live.js", "champion-inline-curve.js", "champion-inline.js", "champion-inline.css"):
         assert (original / name).is_file()
     for name in ("atlas.html", "atlas-app.js", "atlas-full.css",
                  "unified.css", "winddesk-client.js",
-                 "atlas-cockpit.html", "atlas-cockpit-app.js",
+                 "atlas-cockpit.html", "atlas-cockpit-charts.js",
+                 "atlas-cockpit-panels.js", "atlas-cockpit-bridge.js",
+                 "atlas-cockpit-app.js",
                  "atlas-instruments.js", "screen.css"):
         assert (web / name).is_file()
     original_html = (original / "index.html").read_text(encoding="utf-8")
+    shared_js = (shared / "winddesk-shared.js").read_text(encoding="utf-8")
+    original_curve_js = (original / "champion-inline-curve.js").read_text(encoding="utf-8")
     original_js = (original / "champion-inline.js").read_text(encoding="utf-8")
+    original_combined = "\n".join((shared_js, original_curve_js, original_js))
     original_ui = (original / "ui.js").read_text(encoding="utf-8")
     original_records = (original / "records.js").read_text(encoding="utf-8")
     original_app = (original / "app.js").read_text(encoding="utf-8")
@@ -23,14 +30,21 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     web_html = (web / "atlas.html").read_text(encoding="utf-8")
     web_css = (web / "atlas-full.css").read_text(encoding="utf-8")
     cockpit_html = (web / "atlas-cockpit.html").read_text(encoding="utf-8")
-    cockpit_js = (web / "atlas-cockpit-app.js").read_text(encoding="utf-8")
+    cockpit_js = "\n".join((
+        shared_js,
+        (web / "atlas-cockpit-charts.js").read_text(encoding="utf-8"),
+        (web / "atlas-cockpit-panels.js").read_text(encoding="utf-8"),
+        (web / "atlas-cockpit-bridge.js").read_text(encoding="utf-8"),
+        (web / "atlas-cockpit-app.js").read_text(encoding="utf-8"),
+    ))
     client_js = (web / "winddesk-client.js").read_text(encoding="utf-8")
     unified_css = (web / "unified.css").read_text(encoding="utf-8")
     # Original style keeps its native navigation and places the compact panel in-place.
     assert "championInline" in original_html
     assert "id=\"atlas\"" not in original_html
+    assert "winddesk-shared.js" in original_html and "champion-inline-curve.js" in original_html
     assert "champion-inline.js" in original_html
-    assert "示范风电场" in original_js and "机组" in original_js and "24\\.75" in original_js and "109\\.75" in original_js
+    assert "示范风电场" in original_combined and "机组" in original_combined and "24\\.75" in original_combined and "109\\.75" in original_combined
     # Web style keeps the fleet-dashboard black avionics palette and masks demo display text.
     assert "atlas-screen.css" in web_html
     assert "atlas-full.css" in web_html
@@ -39,21 +53,21 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     for token in ("--canvas: #000", "--surface: #030508", "--primary: #38bdf8",
                   "--normal: #10b981", "--text: #fff"):
         assert token in web_css
-    # Shared champion panel owns display-only dirty-node masking and isolated
-    # submission contexts; WebStyle no longer rescans the page from its shell.
-    assert "示范风电场" in original_js and "24\\.75" in original_js and "109\\.75" in original_js
-    assert "record.addedNodes" in original_js and "record.type === 'characterData'" in original_js
-    assert "state.mask.observer" in original_js
-    assert "state.contexts" in original_js and "job.job_id !== submission.jobId" in original_js
+    # Shared champion panel + winddesk-shared.js own display-only dirty-node masking
+    # and isolated submission contexts; WebStyle no longer rescans from its shell.
+    assert "示范风电场" in original_combined and "24\\.75" in original_combined and "109\\.75" in original_combined
+    assert "record.addedNodes" in original_combined and "record.type === 'characterData'" in original_combined
+    assert "state.observer" in shared_js
+    assert "state.contexts" in original_combined and "job.job_id !== submission.jobId" in original_combined
     assert "const ctx = contextFor()" in original_js
-    assert "导出时验证最大差" in original_js and "不是本次推理的独立实测" in original_js
-    assert "v !== null && v !== undefined" in original_js
-    assert "ciLead" in original_js and "series_by_lead" in original_js
-    assert "renderCurve" in original_js and "live_steps" in original_js
-    assert "stepHoursFromSeries" in original_js and "energyFromSeries" in original_js
-    assert "step_minutes" in original_js and "step_hours" in original_js and "lead_days" in original_js
-    assert "hourly_mean' ? 1 : 0.25" not in original_js
-    assert "leadUnitTitle" in original_js
+    assert "导出时验证最大差" in original_combined and "不是本次推理的独立实测" in original_combined
+    assert "v !== null && v !== undefined" in original_combined
+    assert "ciLead" in original_combined and "series_by_lead" in original_combined
+    assert "renderCurve" in original_combined and "live_steps" in original_combined
+    assert "stepHoursFromSeries" in original_combined and "energyFromSeries" in original_combined
+    assert "step_minutes" in original_combined and "step_hours" in original_combined and "lead_days" in original_combined
+    assert "hourly_mean' ? 1 : 0.25" not in original_combined
+    assert "leadUnitTitle" in original_combined
     assert "maskText" not in web_js and "applyShellMask" not in web_js
     assert "clockDate.nodeValue" in web_js
     assert "/api/atlas" in web_js
@@ -98,7 +112,7 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
                   "step_minutes", "lead_days", "预计电量",
                   "cockpitUiSwitch", "window.parent !== window", "winddesk-ui-state",
                   "winddesk-view", "winddesk-ui"):
-        assert token in cockpit_js
+        assert token in cockpit_js, token
     for token in ("cockpitUiSwitch", "unified.css", "data-ui-choice=\"atlas\"",
                   'data-ui-choice="classic"'):
         assert token in cockpit_html
@@ -129,9 +143,11 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "read_first_line(stdout, startup_timeout())" in tauri_main
     assert "stop_child(&mut child)" in tauri_main and "MIN_STARTUP_TIMEOUT" in sidecar_rs
     # Package produces independently launched Windows x64 Tauri zips.
-    package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
+    package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8") + "\n" + (
+        ROOT / "src/windpower/fleet/winddesk_packaging.py"
+    ).read_text(encoding="utf-8")
     assert "WindDesk-Tauri-Unified-win-x64" in package
-    assert '"WindDesk-Tauri-Unified", {' in package
+    assert 'prefix = "WindDesk-Tauri-Unified"' in package
     assert "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix" not in package
     assert "WindDesk-Tauri-WebStyle-win-x64-EnergyFix" not in package
     assert '"WindDesk-Tauri-OriginalStyle-win-x64-Perf":' not in package

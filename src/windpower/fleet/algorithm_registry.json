@@ -1,0 +1,148 @@
+{
+  "schema": "winddesk-algorithm-registry-v1",
+  "tasks": {
+    "ultra_short": {
+      "task_name": "超短期",
+      "replay_task": "ultra",
+      "threshold": 0.6,
+      "step_minutes": 10,
+      "default_lead": 60,
+      "lead_unit": "minute",
+      "primary_lead": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240],
+      "portable_format": "numpy_ultra_npz_v1",
+      "portable_runner": "ultra_npz_v1"
+    },
+    "day_ahead": {
+      "task_name": "日前",
+      "replay_task": "day",
+      "threshold": 0.6,
+      "step_minutes": 60,
+      "default_lead": 0,
+      "lead_unit": "day",
+      "primary_lead": 1,
+      "portable_format": "numpy_fleet_npz_v1",
+      "portable_runner": "fleet_npz_v1"
+    },
+    "medium_term": {
+      "task_name": "中期",
+      "ui_label": "中期七日",
+      "replay_task": "medium",
+      "threshold": 0.4,
+      "step_minutes": 60,
+      "default_lead": 4,
+      "lead_unit": "day",
+      "primary_lead": 4,
+      "portable_format": "numpy_fleet_npz_v1",
+      "portable_runner": "fleet_npz_v1"
+    }
+  },
+  "curve_names": {
+    "V7": "空间风场网络",
+    "V38": "多源时序融合",
+    "V33": "分时效加权融合",
+    "V6": "集合风场融合",
+    "V2": "历史功率对照",
+    "V40": "时序注意力对照"
+  },
+  "models": [
+    {
+      "id": "v7_us_01_ifs_spatial_3x3_rolling",
+      "task": "ultra_short",
+      "display_name": "空间风场网络",
+      "role": "champion",
+      "config": "v7_us_01_ifs_spatial_3x3_rolling.json",
+      "frozen_run": "v7_us_01_ifs_spatial_3x3_rolling",
+      "threshold": 0.6,
+      "primary_lead": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240],
+      "required_snapshots": ["1FHQ2G46NVB9HG3TYFJ0", "B4R78CVRHN7JF80GASN0"],
+      "portable_runner": "ultra_npz_v1",
+      "curve_key": "V7"
+    },
+    {
+      "id": "v6_us_01_ifs_ens_rolling",
+      "task": "ultra_short",
+      "display_name": "集合风场融合",
+      "role": "baseline",
+      "curve_key": "V6"
+    },
+    {
+      "id": "v2_us_01_dedicated_oof",
+      "task": "ultra_short",
+      "display_name": "历史功率对照",
+      "role": "comparison",
+      "curve_key": "V2"
+    },
+    {
+      "id": "v38_d1_01_season_upwind_timexer",
+      "task": "day_ahead",
+      "display_name": "多源时序融合",
+      "role": "champion",
+      "config": "v38_d1_01_season_upwind_timexer.json",
+      "frozen_run": "v38_d1_01_season_upwind_timexer",
+      "threshold": 0.6,
+      "primary_lead": 1,
+      "required_snapshots": [
+        "1FHQ2G46NVB9HG3TYFJ0",
+        "B4R78CVRHN7JF80GASN0",
+        "554288869446f4b525bf77485f2f640b5a093a5bc26ca0ba7b43409387d0c6b1",
+        "17538a4e4165e81bb24437596a2ef6a675ce170ecda9619de6b1e7c4b4ddbd3b",
+        "f1a405452a0f86a2573496bd3e75905f49c3ee33cc33c3200b9ad629e1dae171"
+      ],
+      "portable_runner": "fleet_npz_v1",
+      "curve_key": "V38"
+    },
+    {
+      "id": "v6_d1_01_ifs_ens_spatial_3x3",
+      "task": "day_ahead",
+      "display_name": "集合风场融合",
+      "role": "baseline",
+      "curve_key": "V6"
+    },
+    {
+      "id": "v33_med_01_d4_oof_weights",
+      "task": "medium_term",
+      "display_name": "分时效加权融合",
+      "role": "champion",
+      "config": "v33_med_01_d4_oof_weights.json",
+      "frozen_run": "v33_med_01_d4_oof_weights",
+      "threshold": 0.4,
+      "primary_lead": 4,
+      "required_snapshots": [
+        "1FHQ2G46NVB9HG3TYFJ0",
+        "B4R78CVRHN7JF80GASN0",
+        "G1ZWCYM0BXRPX9KCFYG0"
+      ],
+      "portable_runner": "fleet_npz_v1",
+      "curve_key": "V33"
+    },
+    {
+      "id": "v6_med_02_d4_gefs_ens",
+      "task": "medium_term",
+      "display_name": "GFS 固定融合",
+      "role": "baseline",
+      "curve_key": "V6"
+    },
+    {
+      "id": "v40_med_01_d4_timexer_cross_attn",
+      "task": "medium_term",
+      "display_name": "时序注意力对照",
+      "role": "comparison",
+      "curve_key": "V40"
+    }
+  ],
+  "fallback": {
+    "id": "desktop-lightweight",
+    "display_name": "轻量后备模型",
+    "role": "fallback",
+    "module_rel": "src/windpower/fleet/desktop_models.py",
+    "note": "轻量后备未做完整日历史校准，不输出概率"
+  },
+  "snapshots": {
+    "1FHQ2G46NVB9HG3TYFJ0": [["research_nwp.fleet_gfs_d1", "valid_at"]],
+    "B4R78CVRHN7JF80GASN0": [["research_nwp.fleet_ifs_ens_stats", "issued_at"]],
+    "554288869446f4b525bf77485f2f640b5a093a5bc26ca0ba7b43409387d0c6b1": [["research_nwp.fleet_ecmwf_12z_members", "issued_at"]],
+    "17538a4e4165e81bb24437596a2ef6a675ce170ecda9619de6b1e7c4b4ddbd3b": [["research_nwp.fleet_ecmwf_12z_members", "issued_at"]],
+    "f1a405452a0f86a2573496bd3e75905f49c3ee33cc33c3200b9ad629e1dae171": [["research_nwp.fleet_ecmwf_12z_members", "issued_at"]],
+    "G1ZWCYM0BXRPX9KCFYG0": [["research_nwp.fleet_gefs_ens_stats", "issued_at"]]
+  }
+}

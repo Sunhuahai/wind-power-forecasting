@@ -244,10 +244,11 @@ def test_fixed_source_contracts_for_paths_and_generated_model_assets():
     assert 'Path.Combine(home,"WindDesk-Atlas","runtime-"' in launcher
     assert 'Path.Combine(home,"WindDesk","runtime-"' not in launcher
     cockpit = (ROOT / "deploy/winddesk/ui-atlas/atlas-cockpit-app.js").read_text(encoding="utf-8")
-    assert "clockDate.nodeValue" in cockpit and "maskSubtree" in cockpit and "state.mask.patterns" in cockpit
+    shared = (ROOT / "deploy/winddesk/ui-shared/winddesk-shared.js").read_text(encoding="utf-8")
+    assert "clockDate.nodeValue" in cockpit and "maskSubtree" in shared and "state.patterns" in shared
     assert "setTimeout(applyDemoMask" not in cockpit
-    package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "compact_builtin_models" in package and "WindDesk-Tauri-Unified-win-x64-AuditFix4" in package
+    package_src = (ROOT / "src/windpower/fleet/winddesk_packaging.py").read_text(encoding="utf-8")
+    assert "compact_builtin_models" in package_src and "WindDesk-Tauri-Unified-win-x64-Maintainable" in package_src
 
 
 def test_atlas_grid_deidentification_preserves_inference_and_rejects_wrong_grid():
@@ -455,8 +456,8 @@ def test_topbar_switch_css_and_empty_states_and_pref_queue():
     client = (ROOT / "deploy/winddesk/ui-atlas/winddesk-client.js").read_text(encoding="utf-8")
     assert "flushPreferenceQueue" in client and "prefQueue.pending" in client and "prefQueue.userInteracted" in client
 
-    cockpit = (ROOT / "deploy/winddesk/ui-atlas/atlas-cockpit-app.js").read_text(encoding="utf-8")
-    assert "flushCockpitPreferenceQueue" in cockpit
+    cockpit_bridge = (ROOT / "deploy/winddesk/ui-atlas/atlas-cockpit-bridge.js").read_text(encoding="utf-8")
+    assert "flushPreferenceQueue" in cockpit_bridge
 
     safety = (ROOT / "deploy/winddesk/ui-original/safety.js").read_text(encoding="utf-8")
     assert "暂无备份" in safety and "pick.disabled=true" in safety

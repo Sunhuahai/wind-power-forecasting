@@ -184,13 +184,28 @@ def _portable_module():
         return None
 
 
+def _registry_module():
+    try:
+        from . import algorithm_registry
+        return algorithm_registry
+    except Exception:
+        pass
+    try:
+        from windpower.fleet import algorithm_registry
+        return algorithm_registry
+    except Exception:
+        return None
+
+
 def _curve_step_metadata(task: str) -> dict:
     """Explicit displayed-point step for front-end energy integration.
 
-    Ultra-short portable curves are 10-minute steps regardless of the selected
-    lead; day-ahead and medium-term curves are hourly means (1 h).  Native
-    WindDesk 15-minute forecasts keep their own 0.25 h contract in ui.js.
+    Reads from the unified algorithm registry when available; falls back to
+    10-minute ultra-short / 60-minute day-ahead & medium-term defaults.
     """
+    reg = _registry_module()
+    if reg is not None:
+        return reg.task_step_metadata(task)
     minutes = 10 if task == "ultra_short" else 60
     return {"step_minutes": minutes, "step_hours": minutes / 60.0}
 
@@ -279,7 +294,10 @@ def _series_by_lead_from_csv(path: Path, task: str = "ultra_short",
                          "十机合计小时均值，日前可携带权重在固定验证输入切片上的实际新推理"),
             }
         series_by_lead[str(lead)] = block
-    if task == "ultra_short":
+    reg = _registry_module()
+    if reg is not None:
+        default_lead = reg.default_lead_for(task, leads)
+    elif task == "ultra_short":
         default_lead = 60 if 60 in by_lead else leads[0]
     elif task == "medium_term":
         default_lead = 4 if 4 in by_lead else leads[0]
@@ -305,11 +323,23 @@ def _series_from_csv(path: Path, task: str = "ultra_short", lead_minutes: int = 
         raise ValueError("提前量超出范围")
     return bundle["series_by_lead"][wanted]
 
+def _known_tasks() -> tuple[str, ...]:
+    reg = _registry_module()
+    if reg is not None:
+        return tuple(reg.task_names())
+    catalog = _packaged_catalog()
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if isinstance(models, dict) and models:
+        return tuple(models)
+    return ("ultra_short", "day_ahead", "medium_term")
+
+
 def _start_champion_infer(params: dict):
     runtime = _champion_module()
     task = params.get("task")
-    if task not in ("ultra_short", "day_ahead", "medium_term"):
-        raise ValueError("任务须为 ultra_short、day_ahead 或 medium_term")
+    allowed = _known_tasks()
+    if task not in allowed:
+        raise ValueError(f"任务须为 {'、'.join(allowed)}")
     try:
         target = date.fromisoformat(str(params.get("target_day")))
     except ValueError as exc:

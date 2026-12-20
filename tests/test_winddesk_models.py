@@ -87,7 +87,9 @@ def test_six_builtin_and_four_candidate_models_are_compatible():
 
 
 def test_windows_packages_include_external_candidate_models_and_document_isolation():
-    package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
+    package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8") + "\n" + (
+        ROOT / "src/windpower/fleet/winddesk_packaging.py"
+    ).read_text(encoding="utf-8")
     server = (ROOT / "deploy/winddesk/server.py").read_text(encoding="utf-8")
     for token in ("day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
                   "CANDIDATE_NOTE", "**candidate_models", "files.update(candidate_models)",

@@ -16,65 +16,19 @@ from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
+from . import algorithm_registry as _registry
+
 ROOT = Path(__file__).resolve().parents[3]
 RUNS = ROOT / "runs"
 PORTABLE_ROOT = RUNS / "champion_portable"
 CONFIG_DIR = ROOT / "configs" / "experiments"
 
-
-@dataclass(frozen=True)
-class ModelSpec:
-    id: str
-    task: str
-    display_name: str
-    config: str
-    frozen_run: str
-    role: str
-    threshold: float
-    primary_lead: int | tuple[int, ...]
-    required_snapshots: tuple[str, ...] = ()
-
-
-CHAMPIONS = {
-    "ultra_short": ModelSpec(
-        "v7_us_01_ifs_spatial_3x3_rolling", "ultra_short", "空间风场网络",
-        "v7_us_01_ifs_spatial_3x3_rolling.json", "v7_us_01_ifs_spatial_3x3_rolling",
-        "champion", 0.60, (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140,
-                            150, 160, 170, 180, 190, 200, 210, 220, 230, 240),
-        ("1FHQ2G46NVB9HG3TYFJ0", "B4R78CVRHN7JF80GASN0"),
-    ),
-    "day_ahead": ModelSpec(
-        "v38_d1_01_season_upwind_timexer", "day_ahead", "多源时序融合",
-        "v38_d1_01_season_upwind_timexer.json", "v38_d1_01_season_upwind_timexer",
-        "champion", 0.60, 1,
-        ("1FHQ2G46NVB9HG3TYFJ0", "B4R78CVRHN7JF80GASN0",
-         "554288869446f4b525bf77485f2f640b5a093a5bc26ca0ba7b43409387d0c6b1",
-         "17538a4e4165e81bb24437596a2ef6a675ce170ecda9619de6b1e7c4b4ddbd3b",
-         "f1a405452a0f86a2573496bd3e75905f49c3ee33cc33c3200b9ad629e1dae171"),
-    ),
-    "medium_term": ModelSpec(
-        "v33_med_01_d4_oof_weights", "medium_term", "分时效加权融合",
-        "v33_med_01_d4_oof_weights.json", "v33_med_01_d4_oof_weights",
-        "champion", 0.40, 4,
-        ("1FHQ2G46NVB9HG3TYFJ0", "B4R78CVRHN7JF80GASN0", "G1ZWCYM0BXRPX9KCFYG0"),
-    ),
-}
-
-BASELINES = {
-    "ultra_short": [
-        ("v6_us_01_ifs_ens_rolling", "集合风场融合", "baseline"),
-        ("v2_us_01_dedicated_oof", "历史功率对照", "comparison"),
-    ],
-    "day_ahead": [
-        ("v6_d1_01_ifs_ens_spatial_3x3", "集合风场融合", "baseline"),
-    ],
-    "medium_term": [
-        ("v6_med_02_d4_gefs_ens", "GFS 固定融合", "baseline"),
-        ("v40_med_01_d4_timexer_cross_attn", "时序注意力对照", "comparison"),
-    ],
-}
-
-TASK_NAMES = {"ultra_short": "超短期", "day_ahead": "日前", "medium_term": "中期"}
+ModelSpec = _registry.ModelSpec
+CHAMPIONS = _registry.champion_specs()
+BASELINES = _registry.baseline_entries()
+TASK_NAMES = _registry.task_names()
+_FALLBACK = _registry.fallback_entry()
+_SNAPSHOT_DEFINITIONS = _registry.snapshot_definitions()
 
 
 def today_cst() -> date:
@@ -209,11 +163,21 @@ def calibration(task: str, model_id: str, minimum_days: int = 30) -> dict:
     }
 
 
-def catalog(task: str | None = None) -> dict:
-    tasks = [task] if task in CHAMPIONS else list(CHAMPIONS)
+def catalog(task: str | None = None, *, registry_path: Path | str | None = None) -> dict:
+    if registry_path is not None:
+        reg = _registry.load_registry(registry_path)
+        champions = _registry.champion_specs(reg)
+        baselines = _registry.baseline_entries(reg)
+        task_names_map = _registry.task_names(reg)
+        fallback = _registry.fallback_entry(reg)
+    else:
+        reg = _registry.load_registry()
+        champions, baselines, task_names_map, fallback = CHAMPIONS, BASELINES, TASK_NAMES, _FALLBACK
+    tasks = [task] if task in champions else list(champions)
     result = {}
     for key in tasks:
-        spec = CHAMPIONS[key]
+        spec = champions[key]
+        t_info = reg["tasks"][key]
         portable = portable_status(key)
         verified = (RUNS / spec.frozen_run / "per_day.csv").is_file()
         entries = [{
@@ -221,22 +185,39 @@ def catalog(task: str | None = None) -> dict:
             "threshold": spec.threshold, "available": portable["available"] and verified,
             "verified_validation": verified, "portable_target_day": portable.get("target_day"),
             "portable_reason": portable["reason"],
-            "calibration": calibration(key, spec.id),
+            "calibration": calibration(key, spec.id) if key in CHAMPIONS else {
+                "model_id": spec.id, "basis": "该算法本机验证完整日历史达标频率",
+                "threshold": spec.threshold, "days": 0, "hits": 0, "probability": None,
+                "note": "样本不足（0/30 个完整验证日），不输出概率",
+                "scope": "validation_only_research_proxy",
+            },
         }]
-        for model_id, name, role in BASELINES[key]:
+        for model_id, name, role in baselines.get(key, ()):
             entries.append({
                 "id": model_id, "name": name, "role": role,
                 "threshold": spec.threshold, "available": (RUNS / model_id / "per_day.csv").is_file(),
-                "calibration": calibration(key, model_id),
+                "calibration": calibration(key, model_id) if key in CHAMPIONS else {
+                    "model_id": model_id, "basis": "该算法本机验证完整日历史达标频率",
+                    "threshold": spec.threshold, "days": 0, "hits": 0, "probability": None,
+                    "note": "样本不足（0/30 个完整验证日），不输出概率",
+                    "scope": "validation_only_research_proxy",
+                },
             })
         entries.append({
-            "id": "desktop-lightweight", "name": "轻量后备模型", "role": "fallback",
-            "threshold": spec.threshold, "available": (ROOT / "src/windpower/fleet/desktop_models.py").is_file(),
+            "id": fallback["id"], "name": fallback["display_name"], "role": fallback["role"],
+            "threshold": spec.threshold, "available": (ROOT / fallback.get("module_rel", "src/windpower/fleet/desktop_models.py")).is_file(),
             "calibration": {"days": 0, "hits": 0, "probability": None,
-                            "note": "轻量后备未做完整日历史校准，不输出概率",
+                            "note": fallback.get("note", "轻量后备未做完整日历史校准，不输出概率"),
                             "basis": "fallback", "scope": "research_proxy"},
         })
-        result[key] = {"task_name": TASK_NAMES[key], "models": entries}
+        result[key] = {
+            "task_name": task_names_map[key],
+            "ui_label": t_info.get("ui_label") or task_names_map[key],
+            "replay_task": t_info.get("replay_task"),
+            "lead_unit": t_info.get("lead_unit"),
+            "step_minutes": t_info.get("step_minutes"),
+            "models": entries,
+        }
     return result
 
 
@@ -265,17 +246,7 @@ def _snapshot_dates(table: str, snapshot: str, column: str) -> tuple[str | None,
 def database_snapshot_status(task: str) -> list[dict]:
     spec = CHAMPIONS[task]
     checks = []
-    definitions = {
-        "1FHQ2G46NVB9HG3TYFJ0": [("research_nwp.fleet_gfs_d1", "valid_at")],
-        "B4R78CVRHN7JF80GASN0": [("research_nwp.fleet_ifs_ens_stats", "issued_at")],
-        "554288869446f4b525bf77485f2f640b5a093a5bc26ca0ba7b43409387d0c6b1":
-            [("research_nwp.fleet_ecmwf_12z_members", "issued_at")],
-        "17538a4e4165e81bb24437596a2ef6a675ce170ecda9619de6b1e7c4b4ddbd3b":
-            [("research_nwp.fleet_ecmwf_12z_members", "issued_at")],
-        "f1a405452a0f86a2573496bd3e75905f49c3ee33cc33c3200b9ad629e1dae171":
-            [("research_nwp.fleet_ecmwf_12z_members", "issued_at")],
-        "G1ZWCYM0BXRPX9KCFYG0": [("research_nwp.fleet_gefs_ens_stats", "issued_at")],
-    }
+    definitions = _SNAPSHOT_DEFINITIONS
     for snapshot in spec.required_snapshots:
         found = False
         for table, column in definitions.get(snapshot, ()):
@@ -534,9 +505,8 @@ def live_validation_config(task: str, target: date, out_dir: Path) -> Path:
 
 
 def _curve_step_metadata(task: str) -> dict:
-    """Explicit displayed-point step: 10 min raw for ultra-short, 1 h hourly means otherwise."""
-    minutes = 10 if task == "ultra_short" else 60
-    return {"step_minutes": minutes, "step_hours": minutes / 60.0}
+    """Explicit displayed-point step from the unified algorithm registry."""
+    return _registry.task_step_metadata(task)
 
 
 def run_portable_inference(task: str, target: date, out_dir: Path, *, timeout: int = 120) -> Path:
@@ -702,9 +672,11 @@ def run_live_validation(task: str, target: date, out_dir: Path) -> Path:
     return run_dir
 
 
-def status_payload() -> dict:
+def status_payload(*, registry_path: Path | str | None = None) -> dict:
+    reg = _registry.load_registry(registry_path) if registry_path is not None else _registry.load_registry()
     return {
-        "models": catalog(),
+        "models": catalog(registry_path=registry_path),
+        "curve_names": _registry.curve_names(reg),
         "portable": {task: portable_status(task) for task in CHAMPIONS},
         "decisions": {task: model_decision(task) for task in CHAMPIONS},
         "inputs": {task: input_status(task) for task in CHAMPIONS},

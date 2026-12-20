@@ -883,12 +883,42 @@ def predict_fleet(artifact: Path, input_path: Path, output_path: Path) -> dict:
     return _predict_fleet_state(state, artifact, Path(input_path), Path(output_path))
 
 
+_PORTABLE_RUNNERS: dict[str, object] = {}
+
+
+def register_portable_runner(name: str, handler) -> None:
+    """Register a portable inference runner by name for registry-driven dispatch."""
+    if not name or not callable(handler):
+        raise ValueError("Runner name must be non-empty and handler must be callable")
+    _PORTABLE_RUNNERS[str(name)] = handler
+
+
+def registered_portable_runners() -> tuple[str, ...]:
+    return tuple(sorted(_PORTABLE_RUNNERS))
+
+
+def _resolve_portable_runner(meta: dict):
+    explicit = meta.get("portable_runner")
+    if explicit:
+        handler = _PORTABLE_RUNNERS.get(str(explicit))
+        if handler is None:
+            raise ValueError(f"未注册的可携带推理运行器: {explicit}")
+        return handler
+    fmt = meta.get("format")
+    if fmt == "numpy_ultra_npz_v1" or meta.get("task") == "ultra_short":
+        return _PORTABLE_RUNNERS["ultra_npz_v1"]
+    return _PORTABLE_RUNNERS["fleet_npz_v1"]
+
+
 def predict_artifact(artifact: Path, input_path: Path, output_path: Path) -> dict:
     artifact = Path(artifact)
     state = _artifact_state(artifact)
-    if state.meta.get("task") == "ultra_short":
-        return _predict_ultra_state(state, artifact, Path(input_path), Path(output_path))
-    return _predict_fleet_state(state, artifact, Path(input_path), Path(output_path))
+    runner = _resolve_portable_runner(state.meta)
+    return runner(state, artifact, Path(input_path), Path(output_path))
+
+
+register_portable_runner("ultra_npz_v1", _predict_ultra_state)
+register_portable_runner("fleet_npz_v1", _predict_fleet_state)
 
 
 def main() -> int:
