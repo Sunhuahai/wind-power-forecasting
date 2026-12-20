@@ -227,6 +227,8 @@ def test_fixed_source_contracts_for_paths_and_generated_model_assets():
     assert "MODEL_SCRIPTS" in server and "'/ultra-model.js'" in server and "'/day-model.js'" in server
     assert "runs.features_for(db,params['task'],params['when'],params.get('hash'))" in server
     assert "with UPLOAD:\n                return self.reply(write_ui_preference(params))" in server
+    assert "self.start('application/json',len(data),'no-store')" in server
+    assert "cache:'no-store'" in (ROOT / "deploy/winddesk/ui-original/records.js").read_text(encoding="utf-8")
     import_js = (ROOT / "deploy/winddesk/ui-original/import.js").read_text(encoding="utf-8")
     assert "...(active?{hash:active.hash}:{})" in import_js
     assert "createRun(task,when,input_hash,active?.hash||'')" in import_js

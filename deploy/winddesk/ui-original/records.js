@@ -2,7 +2,7 @@
 let savedRun=null,registry={packages:[],history:[]},requestNo=0,registryNo=0
 const taskText=t=>t==='ultra'?'超短期':'日前'
 async function engineAPI(action,data){
- const res=await fetch('/api/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:typeof data==='string'?data:JSON.stringify(data)}:{})
+ const res=await fetch('/api/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:typeof data==='string'?data:JSON.stringify(data)}:{cache:'no-store'})
  if(!res.ok)throw Error('本地服务返回 '+res.status)
  const obj=await res.json()
  if(obj.error)throw Error(obj.error)

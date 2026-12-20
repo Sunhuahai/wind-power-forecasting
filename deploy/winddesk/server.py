@@ -158,18 +158,18 @@ class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
 
-    def start(self, mime, size):
+    def start(self, mime, size, cache='no-cache'):
         self.send_response(200)
         self.send_header('Content-Type',mime)
         self.send_header('Content-Length',str(size))
-        self.send_header('Cache-Control','no-cache')
+        self.send_header('Cache-Control',cache)
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('X-Frame-Options','SAMEORIGIN')
         self.end_headers()
 
     def reply(self, obj):
         data=json.dumps(obj).encode()
-        self.start('application/json',len(data))
+        self.start('application/json',len(data),'no-store')
         self.wfile.write(data)
 
     def model_script_asset(self, task, variable):

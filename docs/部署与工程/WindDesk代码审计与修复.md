@@ -15,6 +15,7 @@
 | 7 | `web/index.html:46`、`web/demo.js:37`、`web/manual.html:27,44,50`、`web/examples.html:5,9,29` | 增强版界面/手册仍提示把备份复制到旧版 `%LOCALAPPDATA%\WindDesk\backups`，演示备份提示 `WindDesk-History-1.5`，手册还要求双击不存在的 `启动历史示例.cmd`/`WindDesk.exe`。会引导用户备份错目录或复刻旧路径。 | 统一为 `WindDesk-Atlas\backups` / `WindDesk-Atlas-History\backups`、`启动 WindDesk.cmd`、`启动 WindDesk（本机工作区）.cmd`，并明确旧目录保持不动。 | 静态契约测试 + 端到端页面回归。 |
 | 8 | 增强层 `deploy/winddesk/ui-atlas/atlas-cockpit-app.js:153-242` | 三栏主视图时钟每秒 `innerHTML` 重写，叠加 `MutationObserver` 每次触发整页 `TreeWalker` 遮罩，且 `maskText` 每节点重新编译正则；空闲时每秒整页扫描，标签页长期运行浪费 CPU。 | 时钟只更新缓存文本节点；遮罩改脏节点处理（新增子树/文本/属性），预编译机号正则，仅首次全页扫描。 | 端到端回归 `cockpit_suite` 的 `dirty_mask`：2.3 s 时钟窗口内 `createTreeWalker` 不触发，动态插入敏感文本被遮罩。 |
 | 9 | `server.py`（增强层）`/api/ui-preference` | 偏好 POST 在全局上传锁之前执行，固定临时文件供并发写，重连/快速切换时可能互相覆盖；前端持久化请求也未串行。 | 服务端写入纳入 `UPLOAD` 串行，前端持久化 Promise 队列按操作顺序提交。 | 端到端跨端口重启偏好回归。 |
+| 10 | `server.py`（增强层）JSON `reply` 缓存头 | API JSON 仅返回 `Cache-Control: no-cache` 且无校验器，浏览器在快速连续“设为默认”等操作时会读到前一次缓存的旧注册表，导致模型默认切换偶发显示/校验到过期状态。 | 所有 JSON API 响应改为 `Cache-Control: no-store`；共享 `engineAPI` 的 GET 请求加 `cache:'no-store'`。 | 策略断言测试 + 多次连续模型默认切换端到端回归。 |
 
 ## 2. 体积、首次落盘与启动优化
 
