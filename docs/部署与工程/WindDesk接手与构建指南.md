@@ -110,6 +110,13 @@ uv run python scripts/build_winddesk_unified.py --check-only
 
 缺失项会以 JSON 结构化返回并给出非零退出码与准备提示。
 
+**在干净目录复现同一份算法目录时**，还需在仓库根目录准备以下本地输入。`--check-only` 不校验这两类记录，`--portable-dir` 只指定推理制品目录。
+
+- 按 `src/windpower/fleet/algorithm_registry.json` 的 `models` 清单，将原构建使用的逐日验证记录放到 `runs/<模型 ID>/per_day.csv`。主模型目录用 `frozen_run`，对比模型目录用 `id`。仅使用 validation 数据。缺少记录时，模型即使携带权重也可能显示不可用，历史达标率与推荐结果也会变化。
+- 要复现采集状态，需准备同批次的 `runs/nwp_sync/latest.json`。采集状态还受构建日期影响。历史快照仅供复核，新发布时应使用实际采集记录。
+
+这些输入仅供本地构建，不入库。复核时可对照两个构建目录下的 `champion_candidate/atlas/champion_catalog.json`，逐项检查 `models`、`inputs`、`recommendations` 和 `portable`。
+
 ### 5.2 独立构建目录打包（不覆盖历史交付包）
 
 ```sh
