@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sqlite3
 import webbrowser
 import threading
@@ -30,11 +31,14 @@ ASSETS = {p.name: p for p in WEB.iterdir() if p.suffix in {'.html', '.js', '.css
 STATIC_MIME = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.svg':'image/svg+xml',
                '.f32':'application/octet-stream'}
 DEFAULT = {'theme':'light','task':'ultra','compare':False}
+UI_PREFERENCES = {'ui':'atlas','atlas_view':'console'}
+UI_PREFERENCE_FILE = 'ui_preference.json'
 
 
 def static_asset(path_name):
+    path_name = path_name.split('?', 1)[0]
     if path_name in ('', '/'):
-        path_name = '/index.html'
+        path_name = '/atlas.html'
     clean = path_name[1:] if path_name.startswith('/') else path_name
     if '/' in clean:
         parts = clean.split('/')
@@ -87,6 +91,68 @@ def workspace():
                     prefs=json.loads(db.execute('SELECT prefs FROM settings WHERE id=1').fetchone()[0]))
 
 
+def ui_preference_path():
+    return DB.parent / UI_PREFERENCE_FILE
+
+
+def read_ui_preference():
+    preference = dict(UI_PREFERENCES)
+    try:
+        raw = json.loads(ui_preference_path().read_text(encoding='utf-8'))
+        if isinstance(raw, dict):
+            if raw.get('ui') in ('atlas', 'classic'):
+                preference['ui'] = raw['ui']
+            if raw.get('atlas_view') in ('console', 'cockpit'):
+                preference['atlas_view'] = raw['atlas_view']
+    except (OSError, ValueError, TypeError):
+        pass
+    return preference
+
+
+def write_ui_preference(params):
+    if not isinstance(params, dict):
+        raise ValueError('界面偏好格式错误')
+    preference = read_ui_preference()
+    if 'ui' in params:
+        if params['ui'] not in ('atlas', 'classic'):
+            raise ValueError('界面风格无效')
+        preference['ui'] = params['ui']
+    if 'atlas_view' in params:
+        if params['atlas_view'] not in ('console', 'cockpit'):
+            raise ValueError('风迹视图无效')
+        preference['atlas_view'] = params['atlas_view']
+    path = ui_preference_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.part')
+    temp.write_text(json.dumps(preference, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    temp.replace(path)
+    return preference
+
+
+def materialize_demo_seed(destination):
+    compressed = ROOT / 'demo12.seed.zst'
+    temp = destination.with_suffix('.part')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if compressed.is_file():
+        try:
+            try:
+                from compression import zstd
+                with zstd.open(compressed, 'rb') as src, temp.open('wb') as dst:
+                    shutil.copyfileobj(src, dst, 256 * 1024)
+            except ImportError:
+                subprocess.run(['zstd', '-d', '-q', '-f', str(compressed), '-o', str(temp)], check=True)
+            temp.replace(destination)
+            return
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
+    seed = ROOT / 'demo12.seed'
+    if not seed.exists():
+        seed = ROOT / 'build' / 'demo12.seed'
+    shutil.copyfile(seed, temp)
+    temp.replace(destination)
+
+
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
@@ -97,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(size))
         self.send_header('Cache-Control','no-cache')
         self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('X-Frame-Options','DENY')
+        self.send_header('X-Frame-Options','SAMEORIGIN')
         self.end_headers()
 
     def reply(self, obj):
@@ -116,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(dict(items=SAFETY.catalogue(),notice=SAFETY.notice))
         if self.path == '/api/workspace':
             return self.reply(workspace())
+        if self.path == '/api/ui-preference':
+            return self.reply(read_ui_preference())
         if self.path == '/api/registry':
             with closing(sqlite3.connect(DB,timeout=30)) as db:
                 return self.reply(dict(packages=runs.catalogue(db),history=runs.history(db),suggest=operations.suggest(db)))
@@ -139,13 +207,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-cache')
         self.send_header('ETag',etag)
         self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('X-Frame-Options','DENY')
+        self.send_header('X-Frame-Options','SAMEORIGIN')
         self.end_headers()
         with path.open('rb') as src:
             shutil.copyfileobj(src,self.wfile,256*1024)
 
+    def ui_preference_post(self):
+        if not self.allowed() or self.headers.get('Origin') != 'http://' + self.headers.get('Host', ''):
+            return self.send_error(403)
+        if self.headers.get_content_type() != 'application/json':
+            return self.send_error(415)
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+            if not 0 < size <= 512:
+                raise ValueError
+            params = json.loads(self.rfile.read(size))
+            return self.reply(write_ui_preference(params))
+        except (ValueError, TypeError, KeyError, OSError):
+            return self.send_error(400)
+
     def do_POST(self):
         self.connection.settimeout(90)
+        if self.path == '/api/ui-preference':
+            return self.ui_preference_post()
         if self.path == '/api/atlas':
             return self.atlas_post()
         with UPLOAD:
@@ -295,12 +379,7 @@ if __name__=='__main__':
     had_workspace = DB.exists()
     SAFETY.begin()
     if args.demo and not DB.exists():
-        seed=ROOT/'demo12.seed'
-        if not seed.exists():
-            seed=ROOT/'build'/'demo12.seed'
-        tmp=DB.with_suffix('.part')
-        shutil.copyfile(seed,tmp)
-        tmp.rename(DB)
+        materialize_demo_seed(DB)
     init()
     worker=automation.Worker(DB,UPLOAD,args.demo)
     if had_workspace:

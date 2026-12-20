@@ -104,14 +104,14 @@ def load_candidate_models(directory: Path | None) -> dict[str, bytes]:
 
 
 def refresh_candidate(source_candidate: Path, destination: Path):
-    """Copy the restored WindDesk tree and overlay the champion extension files."""
+    """Copy the restored WindDesk tree and overlay the unified WindDesk client files."""
     if destination.resolve() == source_candidate.resolve():
         raise ValueError("Use a separate destination for the refreshed candidate tree")
     shutil.rmtree(destination, ignore_errors=True)
     shutil.copytree(source_candidate, destination,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.log", "*.sqlite3*"))
-    # The original-style UI keeps the pristine WindDesk navigation without the
-    # old separate "atlas" page; the web-style UI is opened at /atlas.html.
+    # The unified client keeps all 12 original feature pages and both classic and
+    # avionics skins in one page; unused legacy atlas.js/css assets are omitted.
     server_path = destination / "server.py"
     server_text = server_path.read_text(encoding="utf-8")
     server_path.write_text(server_text.replace(
@@ -121,18 +121,14 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     for name in ("payload.zip", "manifest"):
         (destination / "build" / name).unlink(missing_ok=True)
     (destination / "build").mkdir(exist_ok=True)
-    if not (destination / "build" / "demo12.seed").exists() and (destination / "demo12.seed").exists():
-        shutil.copyfile(destination / "demo12.seed", destination / "build" / "demo12.seed")
+    (destination / "build" / "demo12.seed").unlink(missing_ok=True)
     atlas = destination / "atlas"
     atlas.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "src/windpower/fleet/winddesk_extension.py", atlas / "winddesk_extension.py")
     shutil.copyfile(ROOT / "src/windpower/fleet/champion_portable.py", atlas / "champion_portable.py")
-    shutil.copyfile(ROOT / "deploy/winddesk/atlas.js", destination / "web/atlas.js")
-    shutil.copyfile(ROOT / "deploy/winddesk/atlas.css", destination / "web/atlas.css")
-    # Original-style UI: pristine WindDesk 1.5 plus compact in-place champion panel
-    # and lazy/binary asset loading for faster start-up and lower memory.
+
+    # Shared functional scripts (used by both classic and black skins in-place).
     for source_name, target_name in (
-        ("ui-original/index.html", "index.html"),
         ("ui-original/app.js", "app.js"),
         ("ui-original/engine.js", "engine.js"),
         ("ui-original/ui.js", "ui.js"),
@@ -147,10 +143,12 @@ def refresh_candidate(source_candidate: Path, destination: Path):
         shutil.copyfile(source_path, target_path)
     from scripts.prepare_winddesk_web_assets import prepare as prepare_web_assets
     prepare_web_assets(destination)
-    # Web/Atlas-style UI: black avionics three-column layout reusing fleet-dashboard assets.
+    # Unified WebStyle/Classic/Cockpit client assets.
     for source_name, target_name in (
         ("ui-atlas/atlas.html", "atlas.html"),
         ("ui-atlas/atlas-app.js", "atlas-app.js"),
+        ("ui-atlas/winddesk-client.js", "winddesk-client.js"),
+        ("ui-atlas/unified.css", "unified.css"),
         ("ui-atlas/atlas-cockpit.html", "atlas-cockpit.html"),
         ("ui-atlas/atlas-cockpit-app.js", "atlas-cockpit-app.js"),
         ("ui-atlas/atlas-full.css", "atlas-full.css"),
@@ -158,12 +156,29 @@ def refresh_candidate(source_candidate: Path, destination: Path):
         ("ui-atlas/screen.css", "atlas-screen.css"),
     ):
         shutil.copyfile(ROOT / "deploy/winddesk" / source_name, destination / "web" / target_name)
+    # Legacy single-skin entry files are replaced by the unified page/redirect.
+    for obsolete in ("atlas.js", "atlas.css"):
+        (destination / "web" / obsolete).unlink(missing_ok=True)
+    (destination / "web" / "index.html").write_text(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>WindDesk</title>'
+        '<script>location.replace("/atlas.html"+location.search+location.hash)</script>'
+        '<noscript><meta http-equiv="refresh" content="0; url=/atlas.html"></noscript></html>\n',
+        encoding="utf-8")
+    # Compress the 67 MB demo seed with zstd (decompressed on first demo launch);
+    # this replaces the raw seed in the embedded sidecar payload.
+    seed = destination / "demo12.seed"
+    if seed.is_file():
+        zstd = shutil.which("zstd")
+        if not zstd:
+            raise ValueError("zstd CLI is required to build the compact unified package")
+        zst = destination / "demo12.seed.zst"
+        subprocess.run([zstd, "-19", "--no-progress", "-q", "-f", str(seed), "-o", str(zst)], check=True)
+        seed.unlink()
     # Generate a safe frozen catalog for the package sidecar (no weights, data, station or credentials).
     from windpower.fleet import champion_runtime
 
     payload = champion_runtime.status_payload()
     safe_portable = {}
-    portable_root = destination / "portable"
     for task, status in payload.get("portable", {}).items():
         entry = {"available": bool(status.get("available")), "reason": status.get("reason"),
                  "target_day": status.get("target_day"), "format": status.get("format")}
@@ -199,7 +214,6 @@ def refresh_candidate(source_candidate: Path, destination: Path):
     safe_bytes("atlas/champion_catalog.json", data)
     (atlas / "champion_catalog.json").write_bytes(data)
 
-
 def _payload(exe: bytes) -> ZipFile:
     end = exe.rfind(b"PK\x05\x06")
     if end < 0:
@@ -226,9 +240,12 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
         overrides[rel] = path.read_bytes()
     entries = {}
     order = []
+    skip_base = {"web/atlas.js", "web/atlas.css"}
+    if "demo12.seed.zst" in overrides:
+        skip_base.update({"demo12.seed", "build/demo12.seed"})
     with ZipFile(base_payload) as base:
         for name in base.namelist():
-            if name.endswith("/"):
+            if name.endswith("/") or name in skip_base:
                 continue
             order.append(name)
             entries[name] = overrides.get(name, base.read(name))
@@ -239,7 +256,7 @@ def build_exe(candidate: Path, tools: Path, build_dir: Path, base_payload: Path)
     payload_path = build_dir / "payload.zip"
     manifest_path = build_dir / "manifest"
     included = list(order)
-    with ZipFile(payload_path, "w", ZIP_DEFLATED, compresslevel=2) as archive, manifest_path.open("w") as manifest:
+    with ZipFile(payload_path, "w", ZIP_DEFLATED, compresslevel=9) as archive, manifest_path.open("w") as manifest:
         for rel in order:
             data = entries[rel]
             if rel in overrides and rel.endswith((".py", ".js", ".css", ".html", ".json", ".txt", ".md", ".cmd")):
@@ -303,6 +320,8 @@ def source_files(commit: str) -> dict[str, bytes]:
         "deploy/winddesk/server.py",
         "deploy/winddesk/ui-atlas/atlas.html",
         "deploy/winddesk/ui-atlas/atlas-app.js",
+        "deploy/winddesk/ui-atlas/winddesk-client.js",
+        "deploy/winddesk/ui-atlas/unified.css",
         "deploy/winddesk/ui-atlas/atlas-cockpit.html",
         "deploy/winddesk/ui-atlas/atlas-cockpit-app.js",
         "deploy/winddesk/ui-atlas/atlas-full.css",
@@ -416,35 +435,22 @@ def build(args) -> dict:
             "WebView2Loader.dll": webview.read_bytes(),
         }
         variants = {
-            "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix": ("WindDesk-Tauri-OriginalStyle", {
-                "启动 WindDesk 增强版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "启动 WindDesk 增强版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 原版风格 Tauri 2 包（Models / EnergyFix）
-复用原版 WindDesk 1.5 浅色蓝白界面、原始左侧导航、综合驾驶舱、机组概览、功率预测和原有暗色主题，仅在综合驾驶舱/功率预测原位补紧凑的算法选择、可信度、推荐与输入就绪说明；可携带推理电量按后端显式步长计算（V7 每点 10 分钟/1/6 h、日前/中期小时均值 1 h，未知步长显示 —），中期提前日不再误标为分钟；原生 WindDesk 15 分钟预测仍按 0.25 h。
-同包含内嵌 CPython 的原版 sidecar 与 WebView2Loader.dll；双击 WindDesk-Champion-Tauri.exe 或“启动 WindDesk 增强版.cmd”无需开发环境，自动启动同目录 WindDesk-Champion.exe 并在退出时结束。
-“启动 WindDesk 增强版.cmd”默认进入独立历史示例库（演示脱敏）；“启动 WindDesk 增强版（本机工作区）.cmd”使用本机工作区模式（不注入演示种子，按本机实际工作区显示）。
-需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
-""" + CANDIDATE_NOTE).encode("utf-8-sig"),
-            }),
-            "WindDesk-Tauri-WebStyle-win-x64-EnergyFix": ("WindDesk-Tauri-WebStyle", {
-                "启动 WindDesk 网页风格版.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "启动 WindDesk 网页风格版（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_UI=atlas\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
-                "ui_mode_atlas": b"web-atlas-style\n",
-                "使用说明.txt": ("""风迹 WindDesk 1.5 增强版 · 网页版全功能黑航电 Tauri 2 包（Cockpit / Models / EnergyFix）
-与原版风格包共用同一 Tauri 后端/sidecar/模型/数据口径/权限/批次；入口 /atlas.html 在风迹黑色航电视觉中完整提供原版增强版功能：综合驾驶舱、功率预测、批次对比、自动运行、广西考核、双目标验证、整月验证、模型评估、风机/数据/模型管理、系统设置、备份恢复、使用说明与冠军模型面板（V7/V38/V33、可信度/推荐、可携带推理）。
-顶栏“航电三栏主视图”进入 /atlas-cockpit.html：恢复原风迹航电三栏预测主视图（日前/超短期/中期七日、验证回放与提前量控制、三栏仪表、验证回放风速/误差热力图、V7/V38/V33 可携带推理曲线及不同提前量复用），与 12 个完整模块同属黑色航电视图并可互相切换，不跳回蓝白界面。
-两版及三栏主视图统一按后端显式步长计算电量：V7 固定/模拟单次起报每点 10 分钟（1/6 h，与提前量无关，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh）；日前/中期小时均值每点 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 — 而不按 0.25 h 误报；中期提前量按 D+1～D+7 日单位显示，不再标注为分钟。
-所有功能均在当前黑色航电视图原位提供，不依赖跳回原版蓝白界面，也无重复算法或数据副本；Cockpit 包含全部已输出提前量选择与复用、模拟单次起报 24 步、导出时验证最大差标注，以及延迟请求/跨任务隔离、脏节点脱敏和 sidecar 有界启动清理修复；原版独立风格包及旧包保留不覆盖。两包共用同一内核但使用独立启动入口；同一时间只启动一个版本可避免历史库/工作区写入竞争。
-“启动 WindDesk 网页风格版.cmd”默认独立历史示例库（演示脱敏）；带“（本机工作区）”的启动脚本使用本机工作区模式（不注入演示种子）。
+            "WindDesk-Tauri-Unified-win-x64": ("WindDesk-Tauri-Unified", {
+                "启动 WindDesk.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=history\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "启动 WindDesk（本机工作区）.cmd": b'@echo off\r\ncd /d "%~dp0"\r\nset WINDDESK_PROFILE=workspace\r\nstart "" "%~dp0WindDesk-Champion-Tauri.exe"\r\n',
+                "使用说明.txt": ("""风迹 WindDesk 1.5 统一增强客户端（Windows x64 Tauri 2，EnergyFix）
+同一 Tauri 主程序、同一 sidecar、同一工作区与同一数据库；无需重启即可在顶栏“风迹航电 / WindDesk 经典”之间切换，并保留当前页面、任务、输入、日期、批次、进行中推理和已运行结果。
+保留经典蓝白界面、风迹黑色完整 12 模块界面与风迹航电三栏预测主视图；三处顶栏均提供“风迹航电 / WindDesk 经典”切换，风迹内部保留“航电三栏主视图 / 完整功能 12 模块”切换；首次默认风迹，上次界面偏好由本机服务按工作区持久保存（演示库与本机工作区隔离），跨随机端口重启仍生效。
+可携带推理电量统一按后端显式步长计算（V7 每点 10 分钟/1/6 h，默认 60 分钟 144 点约 305.5 MWh、模拟实时 24 步约 56.3 MWh；日前/中期小时均值 1 h；原生 WindDesk 15 分钟预测保持 0.25 h；缺失/未知步长显示 —），中期提前日按 D+1～D+7 日单位显示。内置 6 个模型与外置“候选模型/”4 个原文件均保留，6+4 兼容、登记/导出/切换与默认值回归保持。
+体积优化：单一统一包合并两套界面；移除重复页面/旧资源，演示种子以 zstd 压缩（首次演示启动解压）、sidecar 载荷改用最高压缩，保留全部模型、离线能力与既有功能。
+“启动 WindDesk.cmd”默认独立历史示例库（演示脱敏）；“启动 WindDesk（本机工作区）.cmd”使用本机工作区模式（不注入演示种子）。
 需要 Windows 10/11 x64 + WebView2 Runtime；Linux 交叉构建 PE GUI 已校验，未 Windows 真机验收、未签名。
 """ + CANDIDATE_NOTE).encode("utf-8-sig"),
             }),
         }
         outputs = {}
         for filename, (prefix, extra) in variants.items():
-            if only == "webstyle" and not filename.startswith("WindDesk-Tauri-WebStyle"):
-                continue
-            if only == "originalstyle" and not filename.startswith("WindDesk-Tauri-OriginalStyle"):
+            if only not in ("all", "tauri", "unified"):
                 continue
             files = dict(common); files.update(extra); files["SOURCE_COMMIT"] = (commit + "\n").encode()
             files.update(candidate_models)
@@ -467,8 +473,8 @@ def main() -> int:
                         default=Path("周进展/2026-W51（12-14～12-20）/归档/本地交付"))
     parser.add_argument("--candidate-models-dir", type=Path, default=DEFAULT_CANDIDATE_MODELS_DIR,
                         help="local ignored directory holding the four original 候选模型/*.wdmodel files")
-    parser.add_argument("--only", choices=("all", "tauri", "webstyle", "originalstyle"), default="all",
-                        help="tauri: write only both new Tauri model zips; keeps existing packages untouched")
+    parser.add_argument("--only", choices=("all", "tauri", "unified"), default="all",
+                        help="tauri/unified: write only the unified Tauri Windows zip; keeps existing packages untouched")
     args = parser.parse_args()
     result = build(args)
     report = args.build_root / "package-report.json"

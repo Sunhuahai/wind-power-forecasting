@@ -91,8 +91,8 @@ def test_windows_packages_include_external_candidate_models_and_document_isolati
     server = (ROOT / "deploy/winddesk/server.py").read_text(encoding="utf-8")
     for token in ("day-R3.wdmodel", "ET-Local-R2.wdmodel", "ultra-R3.wdmodel", "XGB-Residual-R2.wdmodel",
                   "CANDIDATE_NOTE", "**candidate_models", "files.update(candidate_models)",
-                  "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix", "WindDesk-Tauri-WebStyle-win-x64-EnergyFix",
-                  "atlas-cockpit.html", "atlas-cockpit-app.js"):
+                  "WindDesk-Tauri-Unified-win-x64", "WindDesk-Tauri-Unified",
+                  "atlas-cockpit.html", "atlas-cockpit-app.js", "winddesk-client.js", "unified.css"):
         assert token in package
     for token in ("WindDesk-Atlas", "WindDesk-Atlas-History", "WindDesk-History-1.5"):
         assert token in package

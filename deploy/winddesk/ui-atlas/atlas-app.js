@@ -105,7 +105,7 @@
 
   function showHelp() {
     const html = `<h1>使用说明 <small class="micro">WIND ATLAS · FULL CONSOLE</small></h1>
-      <p>风迹 WebStyle 完整版与独立原版包共用同一本机 WindDesk 1.5 服务、模型目录、数据、权限与批次库；所有原版增强功能均在本黑色航电视图中原位提供，不依赖跳回原版界面。</p>
+      <p>统一 WindDesk 客户端在同一本机 WindDesk 1.5 服务、模型目录、数据、权限与批次库上提供经典蓝白与风迹黑色界面，可在顶栏“风迹航电 / WindDesk 经典”之间即时切换且保留当前页面、任务、输入、日期、批次、进行中推理与已运行结果；不依赖重启或跳回旧页面。</p>
       <h2>建议用这三步评审</h2>
       <p>① 在“功率预测”选择任务/日期/小时与预测对象、方案，查看主曲线、指标与逐点明细，并导出 CSV；点击下游机组卡片或“风机管理”可切换逐机曲线。② 在“快速预测”一键预测或用“自选时间与模型”新建本机批次，再到“批次对比”按任务/日期/版本筛选并叠加最多四个批次，导出 Excel。③ 在“模型管理”查看独立引擎与浏览器试用模型，在“数据管理”检查 CSV 导入、质检报告、特征生成、输入下载和浏览器试算，在“系统设置”保存偏好并备份/还原本机工作区。</p>
       <h2>综合驾驶舱 · 功率预测</h2>
@@ -136,7 +136,15 @@
   function bindChrome() {
     bindUnitArchive()
     const help = $('help')
-    if (help) help.onclick = showHelp
+    if (help) {
+      const classicHelp = help.onclick
+      help.onclick = () => {
+        if (document.body.dataset.ui === 'classic' && typeof classicHelp === 'function') {
+          return classicHelp.call(help)
+        }
+        return showHelp()
+      }
+    }
     const refresh = $('waRefresh')
     if (refresh) refresh.onclick = () => location.reload()
     const full = $('waFull')

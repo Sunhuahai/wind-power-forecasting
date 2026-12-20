@@ -89,7 +89,7 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 30.0):
         return json.loads(response.read())
 
 
-def start_server(candidate: Path, work: Path):
+def start_server(candidate: Path, work: Path, demo: bool = True):
     env = os.environ.copy()
     env["LOCALAPPDATA"] = str(work / "localappdata")
     env["WIND_ATLAS_PROJECT_ROOT"] = str(work / "jobs")
@@ -99,8 +99,11 @@ def start_server(candidate: Path, work: Path):
     (work / "localappdata").mkdir(parents=True, exist_ok=True)
     (work / "jobs").mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
+    command = [sys.executable, "-c", LAUNCHER, "--no-browser", "--port", "0"]
+    if demo:
+        command.insert(3, "--demo")
     proc = subprocess.Popen(
-        [sys.executable, "-c", LAUNCHER, "--demo", "--no-browser", "--port", "0"],
+        command,
         cwd=candidate, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
     )
@@ -166,9 +169,32 @@ def wait_boot(page, timeout=30000):
     page.wait_for_function(
         "() => document.querySelectorAll('#nav a').length>=12 && "
         "document.querySelectorAll('#championInline .ci-card').length>=3 && "
-        "document.querySelector('#waBadge') && !document.querySelector('#waBadge').textContent.includes('加载')",
+        "document.querySelector('#waBadge') && !document.querySelector('#waBadge').textContent.includes('加载') && "
+        "document.body.dataset.uiReady==='1'",
         timeout=timeout,
     )
+
+
+def set_ui_preference(base_url, ui="atlas", atlas_view="console"):
+    payload = {"ui": ui, "atlas_view": atlas_view}
+    return http_json(base_url.rstrip("/") + "/api/ui-preference", payload)
+
+
+def get_ui_preference(base_url):
+    return http_json(base_url.rstrip("/") + "/api/ui-preference")
+
+
+def wait_preference(base_url, ui, atlas_view=None, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pref = get_ui_preference(base_url)
+        if pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view):
+            return pref
+        time.sleep(0.04)
+    pref = get_ui_preference(base_url)
+    check(pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view),
+          f"preference did not persist: expected {ui}/{atlas_view}, got {pref}")
+    return pref
 
 
 def wait_page(page, key, timeout=30000):
@@ -241,7 +267,60 @@ def audit_page(page, key):
     )
 
 
+def audit_classic_page(page, key):
+    return page.evaluate(
+        """(key) => {
+          const vw = innerWidth;
+          const visible = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 1 && r.height > 1 && s.display !== 'none' && s.visibility !== 'hidden';
+          };
+          const navLinks = [...document.querySelectorAll('#nav a')];
+          const active = (document.querySelector('#nav a.selected') || {}).getAttribute
+            ? document.querySelector('#nav a.selected').getAttribute('href') : null;
+          const pending = [];
+          const switchButtons = [...document.querySelectorAll('#classicHeader .ui-switch button')];
+          for (const button of switchButtons) {
+            const r = button.getBoundingClientRect();
+            if (!visible(button) || r.left < -0.5 || r.right > vw + 0.5) {
+              pending.push(['switch', button.textContent.trim(), Math.round(r.left), Math.round(r.right)]);
+            }
+          }
+          for (const el of document.querySelectorAll('main button, main select, main input, main textarea, main a')) {
+            if (!visible(el)) continue;
+            if (el.closest('.scroll') || el.closest('details:not([open])')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.left < -0.5 || r.right > vw + 0.5) {
+              pending.push([el.tagName, el.id || String(el.className).slice(0, 24), Math.round(r.left), Math.round(r.right)]);
+            }
+          }
+          const sourceTitle = (document.querySelector('#title') || {}).textContent || '';
+          const mirrorTitle = (document.querySelector('#classicTitle') || {}).textContent || '';
+          return {
+            ui: document.body.dataset.ui,
+            page: document.body.dataset.page,
+            title: sourceTitle,
+            mirrorTitle,
+            navCount: navLinks.length,
+            active,
+            switchVisible: switchButtons.length === 2 && switchButtons.every(visible),
+            asideVisible: visible(document.querySelector('#classicAside')),
+            headerVisible: visible(document.querySelector('#classicHeader')),
+            waHeaderVisible: visible(document.querySelector('.wa-header')),
+            badControls: pending.slice(0, 12),
+            scrollWidth: document.documentElement.scrollWidth,
+            bodyWidth: document.body.scrollWidth,
+            innerWidth: vw,
+            bodyBackground: getComputedStyle(document.body).backgroundColor,
+            atlasClass: document.body.classList.contains('atlas-full'),
+          };
+        }""", key,
+    )
+
+
 def audit_viewport(browser, base_url, workspace, vw, vh, screenshots_dir, report):
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": vw, "height": vh})
     page = context.new_page()
     recorder = Recorder(page)
@@ -270,10 +349,48 @@ def audit_viewport(browser, base_url, workspace, vw, vh, screenshots_dir, report
             page.screenshot(path=str(shot), full_page=True)
             info["screenshot"] = str(shot.relative_to(ROOT)) if shot.is_relative_to(ROOT) else str(shot)
         pages[key] = info
+
+    # Same DOM/state under the classic blue-white skin at this viewport/zoom.
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
+    page.wait_for_function(
+        "() => document.body.dataset.ui==='classic' && !document.body.classList.contains('atlas-full') && "
+        "!!document.querySelector('#classicAside').offsetWidth", timeout=10000,
+    )
+    page.wait_for_timeout(250)
+    classic_pages = {}
+    for key in PAGE_ORDER:
+        page.click(f'#nav a[href="#{key}"]')
+        wait_page(page, key)
+        info = audit_classic_page(page, key)
+        check(info["ui"] == "classic" and not info["atlasClass"],
+              f"{vw}x{vh} classic {key}: wrong skin {info}")
+        check(info["page"] == key, f"{vw}x{vh} classic {key}: wrong data-page {info['page']}")
+        check(info["title"] == NAV_LABELS[key] and info["mirrorTitle"] == NAV_LABELS[key],
+              f"{vw}x{vh} classic {key}: title/mirror mismatch {info['title']}/{info['mirrorTitle']}")
+        check(info["navCount"] == 12, f"{vw}x{vh} classic {key}: expected 12 nav links")
+        check(info["active"] == "#" + key, f"{vw}x{vh} classic {key}: active nav is {info['active']}")
+        check(info["switchVisible"], f"{vw}x{vh} classic {key}: switch not visible")
+        check(info["asideVisible"] and info["headerVisible"] and not info["waHeaderVisible"],
+              f"{vw}x{vh} classic {key}: chrome visibility wrong")
+        check(not info["badControls"], f"{vw}x{vh} classic {key}: clipped controls {info['badControls']}")
+        check(info["scrollWidth"] <= info["innerWidth"] and info["bodyWidth"] <= info["innerWidth"],
+              f"{vw}x{vh} classic {key}: horizontal overflow {info['scrollWidth']}/{info['innerWidth']}")
+        check(info["bodyBackground"] not in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"),
+              f"{vw}x{vh} classic {key}: classic body still black")
+        assert_masked(page, workspace)
+        if key in ("dashboard", "forecast", "models", "settings") and (vw, vh) == (1366, 768):
+            shot = screenshots_dir / f"unified-classic-{key}-{vw}x{vh}.png"
+            page.screenshot(path=str(shot), full_page=True)
+            info["screenshot"] = str(shot.relative_to(ROOT)) if shot.is_relative_to(ROOT) else str(shot)
+        classic_pages[key] = info
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    page.wait_for_function("() => document.body.dataset.ui==='atlas' && document.body.classList.contains('atlas-full')",
+                           timeout=10000)
     recorder.assert_clean(f"{vw}x{vh} viewport audit")
     report["viewports"][f"{vw}x{vh}"] = {
         "viewport": [vw, vh],
         "pages": pages,
+        "classic_pages": classic_pages,
         "console_errors": recorder.console,
         "failed_requests": recorder.failed,
         "http_errors": recorder.http_errors,
@@ -422,24 +539,25 @@ def constant_power_suite(browser, base_url, workspace, report):
             "values_mw": [10, 10, 10, 10], "aggregation": "unknown_step",
         }, None),
     )
-    for path, label in (("/atlas.html", "webstyle"), ("/", "originalstyle")):
+    for label in ("webstyle", "originalstyle"):
+        set_ui_preference(base_url, "atlas", "console")
         context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
         page = context.new_page()
         recorder = Recorder(page)
         install_constant_power_hook(page)
-        page.goto(base_url + path, wait_until="domcontentloaded")
-        if path == "/atlas.html":
-            wait_boot(page)
-            page.click('#nav a[href="#forecast"]')
-            wait_page(page, "forecast")
-        else:
+        page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        if label == "originalstyle":
+            page.click('#waUiSwitch button[data-ui-choice="classic"]')
             page.wait_for_function(
-                "() => document.querySelectorAll('#nav a').length>=12 && "
-                "document.querySelectorAll('#championInline .ci-card').length>=3 && "
-                "document.querySelector('#ciRun') && !document.querySelector('#ciRun').disabled",
-                timeout=30000,
+                "() => document.body.dataset.ui==='classic' && !document.body.classList.contains('atlas-full')",
+                timeout=10000,
             )
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(250)
+        page.click('#nav a[href="#forecast"]')
+        wait_page(page, "forecast")
+        page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }",
+                               timeout=15000)
         entries = {}
         for name, spec, expected in cases:
             set_constant_power_curve(page, spec)
@@ -474,6 +592,7 @@ def constant_power_suite(browser, base_url, workspace, report):
         context.close()
 
     # Cockpit view uses the same explicit step contract in its stats row.
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
@@ -525,6 +644,7 @@ def constant_power_suite(browser, base_url, workspace, report):
     report["constant_power_energy"] = result
 
 def functional_suite(browser, base_url, workspace, proc, work, report):
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
@@ -1069,6 +1189,7 @@ def set_fetch_rules(page, rules):
 
 def race_suite(browser, base_url, workspace, report):
     """Real browser JS behavior for delayed replay/records, task switching and dirty masking."""
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page, ignore_aborted=True)
@@ -1310,18 +1431,25 @@ def race_suite(browser, base_url, workspace, report):
 
 
 def original_style_suite(browser, base_url, workspace, report):
-    """Both UIs share the champion panel; verify lead selection and reference label on OriginalStyle."""
+    """Classic blue-white skin in the unified client: layout, state and champion panel contract."""
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
-    page.goto(base_url + "/", wait_until="domcontentloaded")
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
     page.wait_for_function(
-        "() => document.querySelectorAll('#nav a').length>=12 && "
-        "document.querySelectorAll('#championInline .ci-card').length>=3 && "
+        "() => document.body.dataset.ui==='classic' && !document.body.classList.contains('atlas-full') && "
+        "document.querySelector('#classicAside').offsetWidth>0 && "
         "document.querySelector('#ciRun') && !document.querySelector('#ciRun').disabled",
         timeout=30000,
     )
     page.wait_for_timeout(400)
+    check(page.locator("#classicHeader").is_visible() and not page.locator(".wa-header").is_visible(),
+          "classic skin did not replace the avionics top bar")
+    bg = page.evaluate("getComputedStyle(document.body).backgroundColor")
+    check(bg not in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"), f"classic skin still black: {bg}")
     assert_masked(page, workspace)
     install_fetch_wrapper(page)
     set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "dropMaxDiff": True}])
@@ -1365,11 +1493,14 @@ def original_style_suite(browser, base_url, workspace, report):
     check(mid_before and mid_after and mid_before != mid_after, "OriginalStyle V33 lead switch did not update curve")
     check(page.evaluate("() => window.__inferCalls || 0") == mid_calls,
           "OriginalStyle V33 lead switch reran inference")
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    page.wait_for_function("() => document.body.dataset.ui==='atlas' && document.body.classList.contains('atlas-full')",
+                           timeout=10000)
     recorder.assert_clean("OriginalStyle suite")
     result = {
         "v7_leads": 24, "v7_default": "60", "v7_switched": "70", "v7_reused_result": True,
         "v33_leads": 7, "v33_reused_result": True,
-        "missing_diff_tag": tag, "masked": True,
+        "missing_diff_tag": tag, "masked": True, "classic_bg": bg, "unified_switch": True,
         "console_errors": recorder.console, "failed_requests": recorder.failed, "http_errors": recorder.http_errors,
     }
     report["race_regressions"]["original_style"] = result
@@ -1399,6 +1530,7 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
     check(defaults.get("ultra", {}).get("version") == "XGB-B" and defaults.get("day", {}).get("version") == "ET-1",
           f"unexpected initial defaults: {defaults}")
 
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
@@ -1471,15 +1603,19 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
           f"defaults not restored after switching: {final_defaults}")
     check(len(final["packages"]) == 10, "expected 6+4 package registry")
 
-    # Shared model management UI on OriginalStyle also sees all ten packages.
-    page.goto(base_url + "/", wait_until="domcontentloaded")
+    # Shared model management UI switches to classic in-place without losing the
+    # current page, registry rows or ten packages.
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
     page.wait_for_function(
-        "() => document.querySelectorAll('#nav a').length>=12 && "
-        "document.querySelectorAll('#championInline .ci-card').length>=3", timeout=30000,
+        "() => document.body.dataset.ui==='classic' && document.body.dataset.page==='models' && "
+        "document.querySelectorAll('#registry tbody tr').length===10", timeout=15000,
     )
-    page.click('#nav a[href="#models"]')
-    page.wait_for_function("() => document.querySelectorAll('#registry tbody tr').length===10", timeout=15000)
     original_rows = page.locator("#registry tbody tr").count()
+    check(page.locator("#classicTitle").inner_text() == "模型管理",
+          f"model management page changed across skin: {page.locator('#classicTitle').inner_text()}")
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    page.wait_for_function("() => document.body.dataset.ui==='atlas' && document.body.classList.contains('atlas-full')",
+                           timeout=10000)
     recorder.assert_clean("model management suite")
     report["model_management"] = {
         "builtin_models": 6,
@@ -1501,6 +1637,7 @@ def model_management_suite(browser, base_url, candidate_models_dir, report):
 def cockpit_suite(browser, base_url, workspace, report):
     """Restored original black avionics three-column prediction main view."""
     result = {}
+    set_ui_preference(base_url, "atlas", "console")
     context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
     page = context.new_page()
     recorder = Recorder(page)
@@ -1532,7 +1669,17 @@ def cockpit_suite(browser, base_url, workspace, report):
     wait_boot(page)
     page.wait_for_selector('#waCockpit[href="/atlas-cockpit.html"]', timeout=10000)
     page.click("#waCockpit")
-    page.wait_for_url("**/atlas-cockpit.html", timeout=15000)
+    page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
+    page.wait_for_function(
+        "() => { const f=document.querySelector('#cockpitFrame'); "
+        "return f && f.contentWindow && f.contentDocument && f.contentDocument.querySelector('#chart path'); }",
+        timeout=30000,
+    )
+    check(page.url.rstrip('/').endswith('/atlas.html'), "cockpit entry should stay in the unified client")
+    wait_preference(base_url, "atlas", "cockpit")
+    page.wait_for_timeout(200)
+    # Detailed cockpit functional regression uses the same standalone cockpit route/assets.
+    page.goto(base_url + "/atlas-cockpit.html", wait_until="domcontentloaded")
     wait_cockpit_ready()
     check(page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(0, 0, 0)",
           "cockpit view is not the black avionics surface")
@@ -1802,6 +1949,386 @@ def cockpit_suite(browser, base_url, workspace, report):
     report["cockpit_view"] = result
 
 
+def unified_client_suite(browser, base_url, workspace, candidate, report, screenshots_dir):
+    """Unified client: three-entry switching, state preservation, in-progress jobs,
+    cross-port restart preference and demo/workspace isolation."""
+    result = {}
+    set_ui_preference(base_url, "atlas", "console")
+
+    def wait_ui(page, ui, timeout=15000):
+        page.wait_for_function("(ui) => document.body.dataset.ui===ui", arg=ui, timeout=timeout)
+
+    def wait_pref(base_url_value, ui, atlas_view=None, timeout=5000):
+        deadline = time.time() + timeout / 1000
+        while time.time() < deadline:
+            pref = get_ui_preference(base_url_value)
+            if pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view):
+                return pref
+            time.sleep(0.05)
+        pref = get_ui_preference(base_url_value)
+        check(pref.get("ui") == ui and (atlas_view is None or pref.get("atlas_view") == atlas_view),
+              f"preference did not persist: expected {ui}/{atlas_view}, got {pref}")
+        return pref
+
+    # 1) Initial default and three-entry mutual switching, without page reloads.
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    wait_ui(page, "atlas")
+    check(page.locator("#waUiSwitch button[data-ui-choice]").count() == 2
+          and "风迹航电" in page.locator("#waUiSwitch").inner_text()
+          and "WindDesk 经典" in page.locator("#waUiSwitch").inner_text(),
+          "WebStyle top bar missing unified two-way switch")
+    check(page.locator(".wa-header").is_visible() and not page.locator("#classicAside").is_visible(),
+          "initial client did not default to black avionics UI")
+    page.evaluate("() => { window.__winddeskSentinel = 'same-document'; }")
+    page.click('#nav a[href="#forecast"]')
+    wait_page(page, "forecast")
+    page.click("#da")
+    page.wait_for_function("() => document.querySelector('#da').className==='on' && "
+                           "document.querySelector('#date') && document.querySelector('#date').options.length>0",
+                           timeout=20000)
+    page.wait_for_timeout(350)
+    page.select_option("#target", "F05")
+    page.wait_for_function("() => document.querySelector('#method') && document.querySelector('#method').options.length>0",
+                           timeout=10000)
+    if page.locator("#method option").count() > 1:
+        page.select_option("#method", index=1)
+    if page.locator("#actual").is_checked():
+        page.uncheck("#actual")
+    date_before = page.locator("#date").input_value()
+    method_before = page.locator("#method").input_value()
+    check(bool(date_before), "forecast date not ready")
+    # Classic toggle from WebStyle top bar: same route/task/inputs preserved.
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
+    wait_ui(page, "classic")
+    page.wait_for_function(
+        "() => document.body.dataset.page==='forecast' && "
+        "document.querySelector('#classicTitle').textContent==='功率预测' && "
+        "document.querySelector('#classicHeader').offsetParent!==null && "
+        "document.querySelector('#classicAside').offsetWidth>0", timeout=10000,
+    )
+    check(page.evaluate("() => window.__winddeskSentinel === 'same-document'"),
+          "classic switch reloaded the page instead of in-place reskin")
+    check(page.locator("#da").get_attribute("class") == "on"
+          and page.locator("#target").input_value() == "F05"
+          and page.locator("#date").input_value() == date_before
+          and page.locator("#method").input_value() == method_before
+          and not page.locator("#actual").is_checked(),
+          "classic switch lost current page/task/date/target/method inputs")
+    check(not page.locator(".wa-header").is_visible()
+          and page.evaluate("getComputedStyle(document.body).backgroundColor") not in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"),
+          "classic skin visuals or chrome not applied")
+    wait_pref(base_url, "classic", "console")
+    # Back to avionics: state and DOM identity preserved.
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    wait_ui(page, "atlas")
+    page.wait_for_function("() => document.body.dataset.page==='forecast' && "
+                           "document.querySelector('#target').value==='F05'", timeout=10000)
+    check(page.evaluate("() => window.__winddeskSentinel === 'same-document'"),
+          "atlas switch reloaded the page instead of in-place reskin")
+    check(page.locator("#date").input_value() == date_before and page.locator("#da").get_attribute("class") == "on"
+          and page.locator("#method").input_value() == method_before
+          and not page.locator("#actual").is_checked(),
+          "atlas switch lost forecast inputs/date/task")
+    wait_pref(base_url, "atlas", "console")
+    # Saved batch state preserved across skin switch.
+    page.click('#nav a[href="#dashboard"]')
+    wait_page(page, "dashboard")
+    page.wait_for_function("() => !document.querySelector('#quickRun').disabled", timeout=10000)
+    page.click("#quickRun")
+    page.wait_for_function(
+        "() => /已保存批次|已复用批次/.test(document.querySelector('#jobState').textContent||'')",
+        timeout=60000,
+    )
+    page.wait_for_timeout(400)
+    saved_source = page.locator("#sourceTag").inner_text()
+    saved_pick = page.locator("#recordsPick").input_value()
+    check("本机预测" in saved_source, f"quick run did not create/open saved batch: {saved_source}")
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
+    wait_ui(page, "classic")
+    page.wait_for_function(
+        "() => document.body.dataset.page==='dashboard' && "
+        "(document.querySelector('#sourceTag').textContent||'').includes('本机预测') && "
+        "!document.querySelector('#trace').hidden", timeout=10000,
+    )
+    check(page.locator("#recordsPick").input_value() == saved_pick and page.locator("#source").input_value() == "saved",
+          "skin switch lost saved batch/source selection")
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    wait_ui(page, "atlas")
+    check(page.locator("#recordsPick").input_value() == saved_pick and "本机预测" in page.locator("#sourceTag").inner_text(),
+          "atlas switch lost saved batch state")
+    # Cockpit layer: enter in-place, switch classic from its top bar, return to
+    # the same kept-alive cockpit, then switch back to full console.
+    page.click('#nav a[href="#forecast"]')
+    wait_page(page, "forecast")
+    page.click("#waCockpit")
+    page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
+    page.wait_for_function(
+        "() => { const f=document.querySelector('#cockpitFrame'); return f && f.contentWindow && "
+        "f.contentDocument && f.contentDocument.querySelector('#chart path'); }", timeout=30000,
+    )
+    check("/atlas.html" in page.url and "/atlas-cockpit.html" not in page.url,
+          f"cockpit opened via navigation instead of unified layer: {page.url}")
+    if screenshots_dir is not None:
+        shot = Path(screenshots_dir) / "unified-cockpit-1366x768.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(shot), full_page=False)
+        result["cockpit_screenshot"] = str(shot)
+    frame = page.frame_locator("#cockpitFrame")
+    check(frame.locator("#cockpitUiSwitch button").count() == 2
+          and "风迹航电" in frame.locator("#cockpitUiSwitch").inner_text()
+          and "WindDesk 经典" in frame.locator("#cockpitUiSwitch").inner_text(),
+          "cockpit top bar missing unified two-way switch")
+    wait_pref(base_url, "atlas", "cockpit")
+    frame.locator('#cockpitUiSwitch button[data-ui-choice="classic"]').click()
+    wait_ui(page, "classic")
+    page.wait_for_function("() => !document.body.classList.contains('cockpit-active') && "
+                           "document.querySelector('#cockpitFrameWrap').hidden", timeout=10000)
+    check(page.evaluate("() => window.__winddeskSentinel === 'same-document'"),
+          "cockpit -> classic switch reloaded page")
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    wait_ui(page, "atlas")
+    page.wait_for_function("() => document.body.classList.contains('cockpit-active') && "
+                           "!document.querySelector('#cockpitFrameWrap').hidden", timeout=10000)
+    frame = page.frame_locator("#cockpitFrame")
+    frame.locator("#title").wait_for(timeout=10000)
+    cockpit_title = frame.locator("#title").inner_text()
+    check("日前" in cockpit_title, f"cockpit job/view state lost after skin round-trip: {cockpit_title}")
+    frame.locator("#fullConsoleLink").click()
+    page.wait_for_function("() => !document.body.classList.contains('cockpit-active') && "
+                           "document.querySelector('#appShell').offsetParent!==null", timeout=10000)
+    wait_pref(base_url, "atlas", "console")
+    check(page.evaluate("() => window.__winddeskSentinel === 'same-document'"),
+          "cockpit -> full console escaped the unified client")
+    recorder.assert_clean("unified switching and state preservation")
+    result["switching_state"] = {
+        "three_entries": ["classic", "atlas_console", "cockpit"],
+        "switches": ["wa_classic", "classic_atlas", "cockpit_classic", "classic_cockpit_restore",
+                     "cockpit_full_console"],
+        "same_document": True, "forecast_task_date_target_preserved": True,
+        "saved_batch_preserved": True, "cockpit_return_preserved": True,
+        "cockpit_restored_title": cockpit_title,
+    }
+    context.close()
+
+    # 2) In-progress inference while switching classic/avionics: no rerun/loss.
+    set_ui_preference(base_url, "atlas", "console")
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.click('#nav a[href="#forecast"]')
+    wait_page(page, "forecast")
+    wait_ui(page, "atlas")
+    install_fetch_wrapper(page)
+    set_fetch_rules(page, [{"path": "/api/atlas", "action": "champion_job", "delay": 350}])
+    infer_requests = []
+    page.on("request", lambda request: infer_requests.append(request.post_data or "")
+            if "/api/atlas" in request.url and '"champion_infer"' in (request.post_data or "") else None)
+    page.wait_for_function("() => { const b=document.querySelector('#ciRun'); return b && !b.disabled; }",
+                           timeout=15000)
+    page.click("#ciRun")
+    page.wait_for_function("() => (document.querySelector('#championInline')?.textContent||'').includes('推理任务已启动')",
+                           timeout=10000)
+    page.click('#waUiSwitch button[data-ui-choice="classic"]')
+    wait_ui(page, "classic")
+    check(len(infer_requests) == 1, "in-progress switch did not submit exactly one inference")
+    page.wait_for_function(
+        "() => { const p=document.querySelector('#championInline'); "
+        "return p && p.textContent.includes('可携带模型推理完成') && p.querySelector('.ci-curve svg') && "
+        "p.textContent.includes('305.5 MWh'); }", timeout=60000,
+    )
+    check("导出时验证最大差 0.0007 kW" in page.locator("#championInline").inner_text(),
+          "in-progress result did not finish in classic skin")
+    check(len(infer_requests) == 1, "switching mid-inference reran the job")
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    wait_ui(page, "atlas")
+    page.wait_for_function("() => { const p=document.querySelector('#championInline'); "
+                           "return p && p.textContent.includes('305.5 MWh') && p.querySelector('.ci-curve svg'); }",
+                           timeout=10000)
+    check(len(infer_requests) == 1, "returning to avionics reran inference")
+    recorder.assert_clean("unified in-progress inference switch")
+    result["in_progress_switch"] = {
+        "infer_requests": len(infer_requests), "classic_completed": True,
+        "energy_mwh": 305.5, "no_rerun": True,
+    }
+    context.close()
+
+    # 3) Cockpit in-progress switch: run inside iframe, switch classic mid-job,
+    # return to cockpit and confirm same result, no rerun.
+    set_ui_preference(base_url, "atlas", "console")
+    context = browser.new_context(viewport={"width": 1366, "height": 768}, accept_downloads=True)
+    page = context.new_page()
+    recorder = Recorder(page)
+    page.goto(base_url + "/atlas.html", wait_until="domcontentloaded")
+    wait_boot(page)
+    page.click("#waCockpit")
+    page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
+    page.wait_for_function(
+        "() => { const f=document.querySelector('#cockpitFrame'); return f && f.contentDocument && "
+        "f.contentDocument.querySelector('#chart path'); }", timeout=30000,
+    )
+    frame = page.frame_locator("#cockpitFrame")
+    frame.locator('#nav button[data-task="ultra_short"]').click()
+    frame.locator('#modeSwitch button[data-mode="run"]').wait_for(timeout=15000)
+    frame.locator('#modeSwitch button[data-mode="run"]').click()
+    frame.locator("#runInfer").wait_for(timeout=15000)
+    frame.locator("#runInfer").click()
+    frame.locator("#inferLead").wait_for(timeout=60000)
+    frame.locator("#stats").wait_for()
+    sub_before = frame.locator("#sub").inner_text()
+    check("305.5" in frame.locator("#stats").inner_text(), "cockpit V7 energy missing before switch")
+    frame.locator('#cockpitUiSwitch button[data-ui-choice="classic"]').click()
+    wait_ui(page, "classic")
+    page.wait_for_timeout(300)
+    page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+    wait_ui(page, "atlas")
+    page.wait_for_function("() => document.body.classList.contains('cockpit-active') && "
+                           "!document.querySelector('#cockpitFrameWrap').hidden", timeout=10000)
+    frame = page.frame_locator("#cockpitFrame")
+    check(frame.locator("#sub").inner_text() == sub_before and
+          "305.5" in frame.locator("#stats").inner_text(),
+          "cockpit result changed after classic round-trip")
+    result["cockpit_state_switch"] = {"sub_preserved": True, "energy_mwh": 305.5}
+    recorder.assert_clean("unified cockpit state switch")
+    context.close()
+
+    # 4) Cross-random-port restart preference + demo/workspace isolation.
+    restart_work = Path(tempfile.mkdtemp(prefix="winddesk-unified-restart-"))
+    server = None
+    try:
+        server, base_one, _ = start_server(candidate, restart_work, demo=True)
+        check(get_ui_preference(base_one) == {"ui": "atlas", "atlas_view": "console"},
+              "fresh demo workspace should default to avionics")
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+        page.goto(base_one + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        wait_ui(page, "atlas")
+        page.click('#waUiSwitch button[data-ui-choice="classic"]')
+        wait_ui(page, "classic")
+        wait_pref(base_one, "classic", "console")
+        context.close()
+        stop_server(server)
+        server = None
+        # Restart on a guaranteed new random port and verify classic is restored.
+        base_two = None
+        for _ in range(4):
+            server, candidate_base, _ = start_server(candidate, restart_work, demo=True)
+            if candidate_base != base_one:
+                base_two = candidate_base
+                break
+            stop_server(server)
+            server = None
+        check(base_two and base_two != base_one, "restart did not change random port")
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+        page.goto(base_two + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        page.wait_for_function(
+            "() => document.body.dataset.ui==='classic' && document.body.classList.contains('ui-classic') && "
+            "document.querySelector('#classicAside').offsetWidth>0", timeout=15000,
+        )
+        check(page.evaluate("getComputedStyle(document.body).backgroundColor") not in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"),
+              "restart with classic preference did not render classic blue-white")
+        # Persist cockpit as last avionics view, then restart again.
+        page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
+        wait_ui(page, "atlas")
+        page.click("#waCockpit")
+        page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=10000)
+        page.wait_for_function(
+            "() => { const f=document.querySelector('#cockpitFrame'); return f && f.contentDocument && "
+            "f.contentDocument.querySelector('#chart path'); }", timeout=30000,
+        )
+        wait_pref(base_two, "atlas", "cockpit")
+        context.close()
+        stop_server(server)
+        server = None
+
+        def restart_on_new_port(previous, demo=True):
+            for _ in range(4):
+                proc, url, _ready = start_server(candidate, restart_work, demo=demo)
+                if url != previous:
+                    return proc, url
+                stop_server(proc)
+            raise AssertionError("could not allocate a different random port")
+
+        server, base_three = restart_on_new_port(base_two, demo=True)
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+        page.goto(base_three + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        wait_ui(page, "atlas")
+        page.wait_for_function("() => document.body.classList.contains('cockpit-active')", timeout=15000)
+        page.wait_for_function(
+            "() => { const f=document.querySelector('#cockpitFrame'); return f && f.contentDocument && "
+            "f.contentDocument.querySelector('#chart path'); }", timeout=30000,
+        )
+        context.close()
+        stop_server(server)
+        server = None
+
+        # Workspace mode under the same LOCALAPPDATA has its own preference file
+        # because DB.parent is WindDesk-Atlas vs WindDesk-Atlas-History.
+        server, workspace_base, _ = start_server(candidate, restart_work, demo=False)
+        workspace_pref = get_ui_preference(workspace_base)
+        check(workspace_pref == {"ui": "atlas", "atlas_view": "console"},
+              f"workspace preference leaked from demo workspace: {workspace_pref}")
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+        page.goto(workspace_base + "/atlas.html", wait_until="domcontentloaded")
+        wait_boot(page)
+        wait_ui(page, "atlas")
+        check(not page.locator("#classicAside").is_visible(), "workspace should default to avionics")
+        page.click('#waUiSwitch button[data-ui-choice="classic"]')
+        wait_ui(page, "classic")
+        wait_pref(workspace_base, "classic", "console")
+        context.close()
+        check(get_ui_preference(workspace_base)["ui"] == "classic", "workspace preference did not persist")
+        stop_server(server)
+        server = None
+        # Re-open demo database: its atlas/cockpit preference must not be touched.
+        check((restart_work / "localappdata" / "WindDesk-Atlas-History" / "ui_preference.json").is_file()
+              and (restart_work / "localappdata" / "WindDesk-Atlas" / "ui_preference.json").is_file(),
+              "isolation preference files missing")
+        server, base_four = restart_on_new_port(base_three, demo=True)
+        demo_pref = get_ui_preference(base_four)
+        check(demo_pref == {"ui": "atlas", "atlas_view": "cockpit"},
+              f"workspace preference affected demo preference: {demo_pref}")
+        stop_server(server)
+        server = None
+        result["restart_persistence"] = {
+            "ports": [base_one, base_two, base_three, base_four],
+            "fresh_default": "atlas/console",
+            "classic_restored_after_restart": True,
+            "cockpit_view_restored_after_restart": True,
+            "demo_workspace_isolated": True,
+            "demo_preference": demo_pref,
+            "workspace_preference": "classic/console",
+        }
+    finally:
+        if server is not None:
+            stop_server(server)
+        shutil.rmtree(restart_work, ignore_errors=True)
+
+    report["unified_client"] = result
+
+
+def stop_server(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=DEFAULT_CANDIDATE)
@@ -1858,6 +2385,7 @@ def main() -> int:
                 model_management_suite(browser, base_url, candidate_models, report)
                 cockpit_suite(browser, base_url, workspace, report)
                 constant_power_suite(browser, base_url, workspace, report)
+                unified_client_suite(browser, base_url, workspace, candidate, report, args.screenshots)
                 functional_suite(browser, base_url, workspace, proc, work, report)
             finally:
                 browser.close()
@@ -1905,6 +2433,7 @@ def main() -> int:
                 "V38_day_ahead": report["cockpit_view"]["V38_day_ahead"]["energy_mwh"],
                 "V33_medium_term": report["cockpit_view"]["V33_medium_term"]["energy_mwh"],
             },
+            "unified_client": report["unified_client"],
             "output": str(args.output),
         }, ensure_ascii=False, indent=2))
         return 0

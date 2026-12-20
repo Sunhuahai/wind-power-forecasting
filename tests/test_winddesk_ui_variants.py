@@ -10,6 +10,7 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
                  "live.js", "champion-inline.js", "champion-inline.css"):
         assert (original / name).is_file()
     for name in ("atlas.html", "atlas-app.js", "atlas-full.css",
+                 "unified.css", "winddesk-client.js",
                  "atlas-cockpit.html", "atlas-cockpit-app.js",
                  "atlas-instruments.js", "screen.css"):
         assert (web / name).is_file()
@@ -23,6 +24,8 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     web_css = (web / "atlas-full.css").read_text(encoding="utf-8")
     cockpit_html = (web / "atlas-cockpit.html").read_text(encoding="utf-8")
     cockpit_js = (web / "atlas-cockpit-app.js").read_text(encoding="utf-8")
+    client_js = (web / "winddesk-client.js").read_text(encoding="utf-8")
+    unified_css = (web / "unified.css").read_text(encoding="utf-8")
     # Original style keeps its native navigation and places the compact panel in-place.
     assert "championInline" in original_html
     assert "id=\"atlas\"" not in original_html
@@ -59,6 +62,22 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "/index.html#" not in web_html
     assert "原版独立入口" not in web_html
     assert "原版独立入口" not in web_js
+    # Unified WindDesk client: one DOM/state for classic + avionics full view,
+    # and a kept-alive cockpit frame, with compact two-way switches on all bars.
+    for token in ("classicAside", "classicHeader", "waUiSwitch", "classicUiSwitch",
+                  "cockpitFrameWrap", "cockpitFrame", "unified.css", "winddesk-client.js",
+                  "data-ui-choice=\"atlas\"", "data-ui-choice=\"classic\""):
+        assert token in web_html, token
+    assert web_html.count('data-ui-choice="atlas"') == 2
+    assert web_html.count('data-ui-choice="classic"') == 2
+    assert "风迹航电" in web_html and "WindDesk 经典" in web_html
+    for token in ("/api/ui-preference", "applyUi", "atlasView", "cockpit-active",
+                  "atlasScreenCss", "atlasFullCss", "winddesk-ui-state", "winddesk-view",
+                  "winddesk-ui", "postMessage", "location.origin"):
+        assert token in client_js, token
+    assert "#cockpitFrameWrap" in unified_css and "body.ui-classic .wa-chrome" in unified_css
+    assert "body.cockpit-active #cockpitFrameWrap" in unified_css
+    assert "localStorage" in client_js and "location.protocol === 'file:'" in client_js
     # The restored original avionics three-column prediction view remains a
     # first-class black-avionics view and links to the 12-module full console.
     assert 'href="/atlas-cockpit.html"' in web_html and "waCockpit" in web_html
@@ -76,8 +95,13 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
                   "导出时验证最大差", "renderMatrix", "cellColor",
                   "state.leadChoices", "formatLeadLabel",
                   "stepHoursFromSeries", "energyFromSeries", "step_hours",
-                  "step_minutes", "lead_days", "预计电量"):
+                  "step_minutes", "lead_days", "预计电量",
+                  "cockpitUiSwitch", "window.parent !== window", "winddesk-ui-state",
+                  "winddesk-view", "winddesk-ui"):
         assert token in cockpit_js
+    for token in ("cockpitUiSwitch", "unified.css", "data-ui-choice=\"atlas\"",
+                  'data-ui-choice="classic"'):
+        assert token in cockpit_html
     assert "hourly_mean' ? 1 : 0.25" not in cockpit_js
     # Native WindDesk 15-minute forecast energy keeps its explicit 0.25 h step.
     assert "p.reduce((v,x)=>v+x,0)/4" in original_ui
@@ -106,22 +130,33 @@ def test_two_ui_variants_share_backend_and_keep_demo_masking():
     assert "stop_child(&mut child)" in tauri_main and "MIN_STARTUP_TIMEOUT" in sidecar_rs
     # Package produces independently launched Windows x64 Tauri zips.
     package = (ROOT / "scripts/package_winddesk_champion.py").read_text(encoding="utf-8")
-    assert "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix" in package
-    assert "WindDesk-Tauri-WebStyle-win-x64-EnergyFix" in package
+    assert "WindDesk-Tauri-Unified-win-x64" in package
+    assert '"WindDesk-Tauri-Unified", {' in package
+    assert "WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix" not in package
+    assert "WindDesk-Tauri-WebStyle-win-x64-EnergyFix" not in package
     assert '"WindDesk-Tauri-OriginalStyle-win-x64-Perf":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-FullLeadFix":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-Models":' not in package
     assert '"WindDesk-Tauri-WebStyle-win-x64-Cockpit":' not in package
     assert "atlas-cockpit.html" in package and "atlas-cockpit-app.js" in package
+    assert "winddesk-client.js" in package and "unified.css" in package
     assert "--candidate-models-dir" in package and "候选模型" in package
     assert "runs/winddesk15/original/候选模型" in package
     assert "depth: only 4" not in package
-    assert "--only" in package and "tauri" in package and "webstyle" in package
+    assert "--only" in package and "tauri" in package and "unified" in package
     assert "WINDDESK_PROFILE=workspace" in package
-    assert "ui_mode_atlas" in package
+    assert "demo12.seed.zst" in package and "compresslevel=9" in package
     assert "ui-atlas/atlas-full.css" in package
+    assert "url.set_path(\"/atlas.html\")" in tauri_main
+    assert "WindDesk 1.5 增强版" in tauri_main
     # The old Tauri package name is preserved (never overwritten by the new variants).
     assert 'out / "WindDesk-Tauri-win-x64.zip"' not in package
+    server_py = (ROOT / "deploy/winddesk/server.py").read_text(encoding="utf-8")
+    for token in ("UI_PREFERENCE_FILE", "ui_preference_path", "read_ui_preference",
+                  "write_ui_preference", "demo12.seed.zst", "materialize_demo_seed",
+                  "SAMEORIGIN", "'/atlas.html'"):
+        assert token in server_py, token
+    assert "DB.parent / UI_PREFERENCE_FILE" in server_py
     assert "旗开风电场" not in original_html + original_js + web_js + web_html
 
 
@@ -144,7 +179,11 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
                   "V33_medium_term", "stale ultra-short result",
                   "constant_power_suite", "constant_power_energy",
                   "expected_energy_mwh", "missing_step", "energy_mwh",
-                  "305.5", "56.3", "6.7", "40.0", "lead_days"):
+                  "305.5", "56.3", "6.7", "40.0", "lead_days",
+                  "unified_client_suite", "switching_state", "in_progress_switch",
+                  "cockpit_state_switch", "restart_persistence", "audit_classic_page",
+                  "set_ui_preference", "demo_workspace_isolated", "saved_batch_preserved",
+                  "ui-preference", "WindDesk 经典", "风迹航电"):
         assert token in script
     for label in ("综合驾驶舱", "功率预测", "批次对比", "自动运行", "广西考核",
                   "双目标验证", "整月验证", "模型评估", "风机管理", "数据管理",
@@ -153,6 +192,8 @@ def test_webstyle_regression_contract_and_mapping_cover_full_feature_surface():
     for token in ("原版独立入口", "atlas-full.css", "atlas-app.js",
                   "atlas-cockpit.html", "atlas-cockpit-app.js", "航电三栏",
                   "step_hours", "lead_days", "305.5", "56.3", "EnergyFix",
+                  "统一客户端", "WindDesk 经典", "风迹航电", "ui-preference",
+                  "unified.css", "winddesk-client.js", "zstd",
                   "verify_winddesk_webstyle.py", "Windows", "未验证"):
         assert token in doc
 

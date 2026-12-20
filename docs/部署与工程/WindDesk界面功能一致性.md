@@ -1,6 +1,6 @@
 # WindDesk WebStyle 全功能界面一致性与操作映射
 
-2026-12-20。范围：Windows x64 WindDesk 1.5 增强版的**风迹 WebStyle**。目标是将原版独立界面（OriginalStyle）的全部子页、弹窗、表单、筛选、逐机/批次操作、自动运行、验证/评估、考核、数据/模型管理、设置/备份恢复、帮助与新增 Champion 面板统一到 `deploy/fleet-dashboard` 的黑色航电视觉中。12 个完整功能模块在 `/atlas.html` 内原位提供，**不再依赖跳回 `/index.html` 的“原版独立入口”链接**；同时恢复原风迹黑色航电三栏预测主视图 `/atlas-cockpit.html`，由 `/atlas.html` 顶栏“航电三栏主视图”进入并通过“完整功能 12 模块 ↗”返回，两个主视图均在同一黑色航电视图内切换，不跳蓝白界面。`OriginalStyle` 独立包仍独立保留，两者共用同一套本机 sidecar、SQLite/批次库、模型目录、权限、备份与脱敏边界。
+2026-12-20。范围：Windows x64 WindDesk 1.5 增强版的**统一客户端**（经典蓝白、风迹黑色完整 12 模块、风迹航电三栏三可见界面）。目标是将原版独立界面的全部子页、弹窗、表单、筛选、逐机/批次操作、自动运行、验证/评估、考核、数据/模型管理、设置/备份恢复、帮助与新增 Champion 面板统一到同一套本机 sidecar、同一 SQLite/批次库、同一工作区与同一 Tauri 主程序中。12 个完整功能模块在 `/atlas.html` 内原位提供，**不再依赖跳回 `/index.html` 的“原版独立入口”链接**；同时保留原风迹黑色航电三栏预测主视图 `/atlas-cockpit.html`（统一客户端中以内嵌保活层原地切换）。三处顶栏均有“风迹航电 / WindDesk 经典”切换，风迹内部保留“完整功能 12 模块 / 航电三栏主视图”切换；切换不重启、不跳蓝白旧页、不丢当前页面/任务/输入/日期/批次/进行中推理与已运行结果。偏好由服务端 `/api/ui-preference` 按工作区目录持久化（演示库 `WindDesk-Atlas-History` 与本机工作区 `WindDesk-Atlas` 隔离），初次默认风迹；随机端口变化不影响记忆。
 
 ## 1. 统一视觉与入口
 
@@ -44,6 +44,9 @@
 - **导出时验证最大差口径**：曲线结果中的最大差来自导出制品 `validation_reference`（`comparison_source=export_validation_reference`），两版界面统一标注“导出时验证最大差”，并注明不是本次独立实测；缺值用 `fmt` 的 null/undefined/空串保护显示“—”，绝不显示为 0。
 - **电量步长口径统一（EnergyFix）**：`winddesk_extension._curve_step_metadata` 与 `champion_runtime._curve_step_metadata` 为每条曲线显式输出 `step_minutes`/`step_hours`：V7 固定/模拟单次起报每点 10 分钟（1/6 h，与提前量无关）、日前/中期 `hourly_mean` 每点 1 h；两版 `champion-inline.js` 与 `atlas-cockpit-app.js` 用同一 `step_hours`→`step_minutes` 规则积分，缺失/未知/非正步长返回 null 并显示“— MWh”，绝不回退按 0.25 h 误报；原生 WindDesk `ui.js` 的 15 分钟预测保持 `×0.25 h`。后端中期/日前曲线改用 `lead_days`/`lead_unit=day`，不再写入错误的 `lead_minutes`；界面按分钟/提前日（D+0～D+7）显示。修复后实际包默认 60 分钟 V7 为 305.5 MWh（70 分钟 305.6）、模拟实时 24 步 56.3、V38 68.3、V33 D+4 67.5/D+1 81.3。
 - **冠军面板提交上下文隔离**：`champion-inline.js` 以 `task + model + target_day + fixed/live` 作为上下文键保存提交、轮询、结果与错误；每个提交捕获自己的任务/模型/日期/job_id，轮询校验返回的 `job_id`，只把结果写入提交时的上下文，切换任务、日期或模型时不会把结果展示到另一上下文，切换回原上下文仍可看到结果。
+- **统一客户端三入口与原地换肤**：`atlas.html` 是唯一完整功能页面，同时容纳经典蓝白 DOM（`#classicAside`/`#classicHeader`）与风迹黑色完整 12 模块 DOM；`winddesk-client.js` 通过切换 `body.ui-classic` / `body.atlas-full`、启停 `atlas-screen.css` / `atlas-full.css` 与移动同一个 `#nav` 节点完成原地换肤，不重载页面、不重新初始化共享功能脚本（当前页面 hash、任务、日期/小时、预测对象/方案、批次、冠军面板提交/结果均保留）。`unified.css` 负责两套 chrome 显隐与三处顶栏“风迹航电 / WindDesk 经典”紧凑切换；`atlas-cockpit.html` 在统一客户端中作为同源保活 iframe（`#cockpitFrame`）按需加载，切走仅隐藏，iframe 内任务/日期/推理结果保留；三栏顶栏切换通过 `postMessage` 与父页通信。`
+- **跨端口持久界面偏好**：`deploy/winddesk/server.py` 新增 `/api/ui-preference` GET/POST，将 `{ui: atlas|classic, atlas_view: console|cockpit}` 原子写入 `DB.parent/ui_preference.json`；`WindDesk-Atlas-History`（演示）与 `WindDesk-Atlas`（本机工作区）天然隔离。初次读取缺失/非法文件返回默认 `atlas/console`；随机端口重启后仍读取同一工作区偏好；`localStorage` 仅在 `file:` 离线预览作为回退，不作为本地服务主存储。
+- **体积优化与离线保持**：统一包只保留一份共享功能脚本/页面（`index.html` 为极小重定向，删除未使用的旧 `atlas.js/atlas.css`），演示种子 `demo12.seed` 改为 zstd 压缩 `demo12.seed.zst`（首次演示启动流式解压，内容字节不变），嵌入式 sidecar payload 压缩级别由 2 提升到 9；界面与后端均保留全部 6+4 模型、V7/V38/V33 可携带推理、三栏热力图/回放/EnergyFix 电量步长与全部既有功能。
 
 ## 4. 自动化回归
 
@@ -67,6 +70,7 @@
 - 2026-12-20 本次实跑结果：`passed=true`，三个视口全部页面通过，11 个下载文件有效，推理导出时验证最大差 V7 固定 `0.0007 kW`、V7 模拟实时 `0.0004 kW`、V38 `0.0061 kW`、V33 `0.0317 kW`；V7 固定 24 档默认 60→70、V33 7 档默认 4→1 切换均更新曲线且未重跑推理；模拟单次起报保留 24 步；控制台错误 0、失败请求 0、HTTP≥400 0；`race_regressions` 的 `record_race / mode_race / champion_cross_task / champion_cross_date / champion_cross_model / missing_diff / dirty_mask / original_style` 全部通过，两版缺失参考值均显示“导出时验证最大差 —”。
 - 原风迹航电三栏主视图回归（`cockpit_view`，同一脚本）：从 `/atlas.html` 点击“航电三栏主视图”进入 `/atlas-cockpit.html`，确认黑底三栏并排布局、验证回放热力图 `168` 个色块及悬停读数（1366×768）、宽高 1093×614/911×512 无横向溢出且脱敏无报错；超短期回放 60→70 分钟、V33 回放 D+4→D+2 刷新曲线；固定 V7 24 个提前量默认 60、切换 70 重绘且 `champion_infer` 请求数不变，模拟实时保留 24 步且无拆分下拉；V38 1,440 点/V33 7 档 D+4→D+1 复用结果；超短期推理提交后立即切日前，延迟返回的超短期任务不污染日前面板，切回超短期后恢复曲线。
 - 电量自动回归（`constant_power_energy` + `champion`/`cockpit_view`）：在三栏主视图与 WebStyle/OriginalStyle 两版分别注入恒功率 10 MW×4 点，显式 10 分钟步长应显示 `6.7 MWh`、1 小时步长 `40.0 MWh`、缺失/未知步长 `— MWh`；对实际候选包 V7 固定/模拟实时、V38、V33 曲线从捕获的 `champion_job` 取得 `series`/`series_by_lead` 及显式步长，校验 UI 电量与后端积分一致：V7 固定 305.5/切 70 后 305.6 MWh、V7 模拟实时 56.3 MWh、V38 68.3 MWh、V33 D+4 67.5/切 D+1 后 81.3 MWh；另校验 V33 `lead_days=4` 且无 `lead_minutes`、`lead_unit=day`，V38 提前日 D+0 单位。
+- 统一客户端回归（`unified_client_suite`）：三入口互切（WebStyle `#waUiSwitch`、经典 `#classicUiSwitch`、三栏 `#cockpitUiSwitch`）与风迹内部完整功能↔三栏切换均不导航重载（哨兵变量保持、URL 仍在 `/atlas.html`）；经典↔风迹切换保留当前 `#forecast` 页面、日前任务、日期/对象/方案/显隐输入与已保存本机批次；延迟 `champion_job` 350 ms 期间切经典，推理只在经典界面完成一次、切回风迹结果仍在且 `champion_infer` 请求数保持 1；三栏内 V7 推理结果在切经典再返回后保持不变；独立临时工作区跨 4 个随机端口重启验证 `atlas→classic→atlas/cockpit` 记忆，首次默认 `atlas/console`，演示偏好 `atlas/cockpit` 与本机工作区 `classic/console` 隔离且各自 `ui_preference.json` 存在；三视口 `1366×768/1093×614/911×512` 对风迹与经典两套皮肤遍历 12 页均通过布局/无横向溢出/无控件截断/脱敏校验，并保存 `unified-classic-*.png`、`unified-cockpit-1366x768.png` 等截图。
 
 复现命令：
 
@@ -82,6 +86,6 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --offline --with playwright \
 - **数据与算法边界**：仅 validation；`test_unlocked=false`，未读取测试集；V38/V33 可携带制品当前仅覆盖固定验证目标日 2026-04-19（V33 含 D+1～D+7），V7 模拟实时起报为验证窗内 2025-10-21 12:00 历史逐机 SCADA+NWP 因果切片，**未接入生产实时 SCADA 或真实新日期特征切片，未生成 ONNX**。
 - 原生 10 分钟研究代理口径不等同正式 15 分钟场站考核；`official_site_accuracy` 保持 `null`。
 - 原版历史归档数据包（`results15.js`/`nov14.js`/`year13.js` 等）为固定历史快照；回归只验证交互和渲染成功，不重新训练或改写冻结结果。
-- 独立原版风格包、兼容版包与旧包均保留不覆盖；历史包 `WindDesk-Tauri-OriginalStyle-win-x64-Models.zip`、`WindDesk-Tauri-WebStyle-win-x64-Models.zip`、`WindDesk-Tauri-WebStyle-win-x64-Cockpit.zip` 保留；本轮电量步长修复重打两版新命名 `WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix.zip`、`WindDesk-Tauri-WebStyle-win-x64-EnergyFix.zip`，具体文件名、SHA-256 与 `SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json` 与最终汇报为准。
+- 旧双包与历史包全部保留不覆盖（`WindDesk-Tauri-OriginalStyle-win-x64-Models/EnergyFix.zip`、`WindDesk-Tauri-WebStyle-win-x64-Models/Cockpit/EnergyFix.zip` 等）；本轮统一客户端生成单一交付包 `WindDesk-Tauri-Unified-win-x64.zip`，具体大小、SHA-256 与 `SOURCE_COMMIT` 以 `runs/winddesk15/champion_package/package-report.json`、`docs/部署与工程/WindDesk统一客户端与打包优化.md` 与最终汇报为准。
 - 本地 `winddesk_extension.py` 回放缓存（f8801a5 已落地，本次补失效/上限测试）：实测冷解析 ultra.json 约 `21.64 ms`，热身 2 次后 30 次超短期 60 min `dispatch` 中位 `0.0137 ms`（均值 `0.0143 ms`，最大 `0.0233 ms`）；文件 stat 变化会失效重读，LRU 最多 4 个文件。
 - Rust Tauri 外壳 `deploy/winddesk/tauri/src/sidecar.rs` + `main.rs`：sidecar 首行读取改为线程+通道 `recv_timeout`，默认 15 s（`WINDDESK_STARTUP_TIMEOUT_MS`，限幅 0.5–120 s）；超时、无回环地址、地址解析失败、窗口构建失败均 kill+wait 子进程并清理，退出事件仍清理；`rustc --test sidecar.rs` 2 项通过（120 ms 超时测试 <2 s 并回收子进程），Windows x64 交叉构建成功。

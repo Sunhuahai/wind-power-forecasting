@@ -5,32 +5,42 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#030508">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; connect-src 'self'; style-src 'self' 'unsafe-inline' file:; object-src 'none'; base-uri 'none'">
-<title>风迹 · WindDesk 增强版</title>
+<title>WindDesk 1.5 增强版</title>
 <link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="base.css">
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="desk.css">
 <link rel="stylesheet" href="live.css">
 <link rel="stylesheet" href="champion-inline.css">
-<link rel="stylesheet" href="atlas-screen.css">
-<link rel="stylesheet" href="atlas-full.css">
+<link rel="stylesheet" id="atlasScreenCss" href="atlas-screen.css">
+<link rel="stylesheet" id="atlasFullCss" href="atlas-full.css">
+<link rel="stylesheet" href="unified.css">
 </head>
-<body class="atlas-full" data-page="dashboard">
-<header class="wa-header">
+<body class="atlas-full" data-page="dashboard" data-ui="atlas">
+<aside id="classicAside" class="classic-chrome">
+  <div class="logo"><svg viewBox="0 0 40 40" fill="none" stroke="#61e0cd" stroke-width="3.4" stroke-linecap="round"><path d="M3 15H23a5 5 0 1 0-5-5M7 22H32a5 5 0 1 0-5-5M3 29H20a4 4 0 1 1-4 4"/></svg>风序 <span>WindDesk</span></div>
+  <div id="classicNavSlot"></div>
+  <div class="bottom">旗舰版 · V1.5<br><span id="classicService">本地数据加载中</span></div>
+</aside>
+<header class="wa-header wa-chrome">
   <div class="brand">
     <svg width="23" height="22" viewBox="0 0 24 22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 6H15a2.5 2.5 0 1 0-2.5-2.5M1 16H9"/><path stroke="#38BDF8" d="M1 11H19a2.5 2.5 0 1 1-2.5 2.5"/></svg>
     风迹 <span>//</span> <small>WIND ATLAS</small>
   </div>
-  <div id="waMission">WINDESK 1.5 · 全功能增强工作台</div>
+  <div id="waMission">WINDESK 1.5 · 统一增强工作台</div>
   <div class="tools">
+    <div id="waUiSwitch" class="ui-switch" role="group" aria-label="界面风格">
+      <button type="button" data-ui-choice="atlas" aria-pressed="true">风迹航电</button>
+      <button type="button" data-ui-choice="classic" aria-pressed="false">WindDesk 经典</button>
+    </div>
     <span class="badge" id="waBadge">LOCAL SERVICE</span>
     <time id="clock" title="北京时间"></time>
     <button type="button" id="waRefresh" title="刷新数据" aria-label="刷新数据">↻</button>
     <button type="button" id="waFull" title="全屏显示" aria-label="全屏显示"><svg width="18" height="18" viewBox="0 0 20 20"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
   </div>
 </header>
-<nav id="nav" class="wa-nav" aria-label="WindDesk 功能导航"></nav>
-<div class="wa-pagebar">
+<div id="waNavSlot" class="wa-chrome"><nav id="nav" class="wa-nav" aria-label="WindDesk 功能导航"></nav></div>
+<div class="wa-pagebar wa-chrome">
   <div class="wa-crumb"><b id="title">综合驾驶舱</b><span class="sep">/</span><span id="stationHeader">示范风电场</span></div>
   <div class="wa-pagemeta">
     <span id="sourceTag" class="tag">历史回放</span>
@@ -40,7 +50,20 @@
     <button type="button" id="help" class="wa-linkbtn">使用说明</button>
   </div>
 </div>
-<main class="wa-main">
+<div class="shell" id="appShell">
+<header id="classicHeader" class="classic-chrome">
+  <div class="flex">
+    <b id="classicTitle">综合驾驶舱</b><span class="sep">/</span><span id="classicStationHeader">示范风电场</span>
+    <div class="push"></div>
+    <span id="classicSourceTag" class="tag">历史回放</span>
+    <div id="classicUiSwitch" class="ui-switch" role="group" aria-label="界面风格">
+      <button type="button" data-ui-choice="atlas" aria-pressed="true">风迹航电</button>
+      <button type="button" data-ui-choice="classic" aria-pressed="false">WindDesk 经典</button>
+    </div>
+    <button type="button" id="classicHelp">使用说明</button>
+  </div>
+</header>
+<main id="appMain" class="wa-main">
 <div id="alert" hidden></div>
 <section id="progressBox" hidden role="status"><div class="flex"><strong id="jobTitle"></strong><span id="jobState"></span><b class="push" id="pct"></b><button id="closeJob" hidden>关闭</button></div><progress id="meter" value="0" max="100"></progress><div id="phases"></div></section>
 <div id="liveFlag" hidden></div><section id="auto" hidden></section><section id="stage15" hidden></section><section id="month14" hidden></section><section id="lab" hidden></section><section id="gx" hidden></section><section id="analysis" hidden></section>
@@ -81,8 +104,10 @@
 <select id="snapshots" aria-label="本机备份"></select><button id="restore">还原所选备份</button><button id="shutdown">备份并退出</button></div>
 <p id="safetyStatus" role="status"></p><p class="sub">将 %LOCALAPPDATA%\WindDesk\backups 中的完整文件复制到其他磁盘，定期清理旧副本。</p></div>
 <div class="panel"><h2>本机环境</h2><a href="examples.html" target="_blank">示例数据与操作流程 ↗</a><p id="system"></p><p>时区为北京时间，间隔 15 分钟。系统未接入实时 SCADA，未启用商业授权检查。</p></div></section>
-<footer class="sub">北京时间 · 本机预测与历史回放　｜　仅供评审，不能直接用于调度报送　｜　风迹 WebStyle 全功能版</footer>
+<footer class="sub">北京时间 · 本机预测与历史回放　｜　仅供评审，不能直接用于调度报送<span id="webFooterSuffix">　｜　风迹 WebStyle 全功能版</span></footer>
 </main>
+</div>
+<div id="cockpitFrameWrap" hidden><iframe id="cockpitFrame" title="风迹航电三栏预测视图"></iframe></div>
 <dialog id="modal"><form method="dialog"><button style="float:right">关闭 ×</button></form><div id="body"></div></dialog>
 <script defer src="ultra-model.js"></script>
 <script defer src="ultra-data.js"></script>
@@ -100,5 +125,6 @@
 <script defer src="champion-inline.js"></script>
 <script defer src="atlas-instruments.js"></script>
 <script defer src="atlas-app.js"></script>
+<script defer src="winddesk-client.js"></script>
 </body>
 </html>

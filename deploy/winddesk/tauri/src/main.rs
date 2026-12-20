@@ -117,14 +117,8 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let (mut url, mut child) = start_sidecar().map_err(|e| e.to_string())?;
-            let atlas_style = std::env::var("WINDDESK_UI").ok().as_deref() == Some("atlas")
-                || sidecar_root().join("ui_mode_atlas").is_file();
-            let window_title = if atlas_style {
-                url.set_path("/atlas.html");
-                "WindDesk 增强版 · 风迹网页风格"
-            } else {
-                "WindDesk 增强版 · 原版风格"
-            };
+            url.set_path("/atlas.html");
+            let window_title = "WindDesk 1.5 增强版";
             if let Err(error) = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title(window_title)
                 .inner_size(1366.0, 768.0)

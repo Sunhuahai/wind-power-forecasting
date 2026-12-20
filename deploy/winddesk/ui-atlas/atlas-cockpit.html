@@ -60,6 +60,7 @@ body.atlas-web #modeSwitch button.on{background:var(--primary);color:#03111d;fon
   body.atlas-web #list{max-height:none}
 }
 </style>
+<link rel="stylesheet" href="unified.css">
 </head>
 <body class="atlas-web" data-tab="power">
 <header>
@@ -68,10 +69,10 @@ body.atlas-web #modeSwitch button.on{background:var(--primary);color:#03111d;fon
   <button data-task="day_ahead" class="on">日前功率</button>
   <button data-task="ultra_short">超短期</button>
   <button data-task="medium_term">中期七日</button>
-  <a href="/atlas.html" id="fullConsoleLink" title="打开完整 12 模块黑航电功能视图">完整功能 12 模块 ↗</a>
+  <a href="/atlas.html" id="fullConsoleLink" title="返回风迹完整功能 12 模块视图">完整功能 12 模块 ↗</a>
 </nav>
 <div id="mission"></div>
-<div class="tools"><span class="badge" id="badge">载入中</span><time id="clock" title="北京时间"></time><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button></div>
+<div class="tools"><div id="cockpitUiSwitch" class="ui-switch" role="group" aria-label="界面风格"><button type="button" data-ui-choice="atlas" aria-pressed="true">风迹航电</button><button type="button" data-ui-choice="classic" aria-pressed="false">WindDesk 经典</button></div><span class="badge" id="badge">载入中</span><time id="clock" title="北京时间"></time><button id="refresh" title="刷新数据" aria-label="刷新数据">↻</button></div>
 </header>
 <main>
 <p id="error" role="alert" hidden></p>

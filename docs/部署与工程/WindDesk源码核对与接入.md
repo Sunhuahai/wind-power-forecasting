@@ -52,3 +52,10 @@ Windows 上用 64 位 CPython 3.14 安装生成目录的 requirements.txt，运�
 
 - `winddesk_extension._curve_step_metadata` 与 `champion_runtime._curve_step_metadata` 显式输出 `step_minutes`/`step_hours`：V7 超短期曲线每点 10 分钟（1/6 h），日前/中期小时均值每点 1 h；中期/日前曲线使用 `lead_days`/`lead_unit=day`，不再写入 `lead_minutes`。两版 `champion-inline.js` 与恢复三栏 `atlas-cockpit-app.js` 缺失/未知步长显示 —；原生 `ui.js` 15 分钟预测保持 0.25 h。
 - 回归捕获实际包曲线检查 V7 固定 305.5 MWh、V7 模拟实时 56.3 MWh、V38 68.3 MWh、V33 D+4 67.5 MWh，并用恒功率 6.7/40.0/— MWh 覆盖三视图；重打两版新包 `WindDesk-Tauri-OriginalStyle-win-x64-EnergyFix.zip` 与 `WindDesk-Tauri-WebStyle-win-x64-EnergyFix.zip`，旧包保留不覆盖。
+
+
+## 2026-12-20 统一客户端与体积优化
+
+- `deploy/winddesk/ui-atlas/atlas.html` 成为统一完整客户端：同一 DOM 承载经典蓝白与风迹黑色 12 模块，共享功能脚本；`unified.css` + `winddesk-client.js` 实现原地换肤、三处顶栏切换、状态保留与按需保活的三栏 `#cockpitFrame`；`atlas-cockpit.html` 通过 `window.parent`/`postMessage` 与统一主页面互切。
+- `deploy/winddesk/server.py` 新增 `/api/ui-preference`（`DB.parent/ui_preference.json`，演示与本机隔离），`/` 指向 `/atlas.html`，并支持 `demo12.seed.zst` 首次流式解压；Tauri 主程序统一打开 `/atlas.html`。打包脚本生成单一 `WindDesk-Tauri-Unified-win-x64.zip`，用 zstd + payload level 9 缩小体积，同时保持 6+4 模型、离线功能与旧包不覆盖。
+- 回归覆盖三入口互切、跨随机端口重启偏好、任务中切换、三视口两套皮肤、旧功能/性能；详见 `docs/部署与工程/WindDesk统一客户端与打包优化.md` 与 `runs/winddesk15/bench/webstyle_full_verify.json`。
