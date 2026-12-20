@@ -1881,7 +1881,7 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
           and "WindDesk 经典" in page.locator("#waUiSwitch").inner_text(),
           "WebStyle top bar missing unified two-way switch")
     check(page.locator(".wa-header").is_visible() and not page.locator("#classicAside").is_visible(),
-          "initial client did not default to black avionics UI")
+          "saved atlas preference did not render the black avionics UI")
     page.evaluate("() => { window.__winddeskSentinel = 'same-document'; }")
     page.click('#nav a[href="#forecast"]')
     wait_page(page, "forecast")
@@ -2101,12 +2101,15 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
     server = None
     try:
         server, base_one, _ = start_server(candidate, restart_work, demo=True)
-        check(get_ui_preference(base_one) == {"ui": "atlas", "atlas_view": "console"},
-              "fresh demo workspace should default to avionics")
+        check(get_ui_preference(base_one) == {"ui": "classic", "atlas_view": "console"},
+              "fresh demo workspace should default to classic")
         context = browser.new_context(viewport={"width": 1366, "height": 768})
         page = context.new_page()
         page.goto(base_one + "/atlas.html", wait_until="domcontentloaded")
         wait_boot(page)
+        wait_ui(page, "classic")
+        check(page.locator("#classicAside").is_visible(), "demo should default to classic")
+        page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
         wait_ui(page, "atlas")
         page.click('#waUiSwitch button[data-ui-choice="classic"]')
         wait_ui(page, "classic")
@@ -2175,14 +2178,16 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
         # because DB.parent is WindDesk-Atlas vs WindDesk-Atlas-History.
         server, workspace_base, _ = start_server(candidate, restart_work, demo=False)
         workspace_pref = get_ui_preference(workspace_base)
-        check(workspace_pref == {"ui": "atlas", "atlas_view": "console"},
+        check(workspace_pref == {"ui": "classic", "atlas_view": "console"},
               f"workspace preference leaked from demo workspace: {workspace_pref}")
         context = browser.new_context(viewport={"width": 1366, "height": 768})
         page = context.new_page()
         page.goto(workspace_base + "/atlas.html", wait_until="domcontentloaded")
         wait_boot(page)
+        wait_ui(page, "classic")
+        check(page.locator("#classicAside").is_visible(), "workspace should default to classic")
+        page.click('#classicUiSwitch button[data-ui-choice="atlas"]')
         wait_ui(page, "atlas")
-        check(not page.locator("#classicAside").is_visible(), "workspace should default to avionics")
         page.click('#waUiSwitch button[data-ui-choice="classic"]')
         wait_ui(page, "classic")
         wait_pref(workspace_base, "classic", "console")
@@ -2202,7 +2207,7 @@ def unified_client_suite(browser, base_url, workspace, candidate, report, screen
         server = None
         result["restart_persistence"] = {
             "ports": [base_one, base_two, base_three, base_four],
-            "fresh_default": "atlas/console",
+            "fresh_default": "classic/console",
             "classic_restored_after_restart": True,
             "cockpit_view_restored_after_restart": True,
             "demo_workspace_isolated": True,

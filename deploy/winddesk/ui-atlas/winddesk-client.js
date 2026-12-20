@@ -13,15 +13,15 @@
   const $ = id => document.getElementById(id)
   const local = location.protocol === 'file:'
   const STORAGE_KEY = 'winddesk-ui-preference-v1'
-  const DEFAULT_PREF = {ui: 'atlas', atlas_view: 'console'}
-  const state = {ui: 'atlas', atlasView: 'console', frameLoaded: false}
+  const DEFAULT_PREF = {ui: 'classic', atlas_view: 'console'}
+  const state = {ui: DEFAULT_PREF.ui, atlasView: DEFAULT_PREF.atlas_view, frameLoaded: false}
   const prefQueue = {inFlight: false, pending: null, seq: 0, appliedSeq: 0, userInteracted: false}
   const isLocalUi = protocol => protocol === 'file:'
 
   function normalizePreference(raw) {
     const value = raw && typeof raw === 'object' ? raw : {}
     return {
-      ui: value.ui === 'classic' ? 'classic' : 'atlas',
+      ui: value.ui === 'atlas' ? 'atlas' : DEFAULT_PREF.ui,
       atlas_view: value.atlas_view === 'cockpit' ? 'cockpit' : 'console',
     }
   }
@@ -218,7 +218,7 @@
 
   async function init() {
     bind()
-    applyUi('atlas', {showView: false})
+    applyUi(DEFAULT_PREF.ui, {showView: false})
     const pref = await loadPreference()
     if (!prefQueue.userInteracted && prefQueue.seq === 0) {
       state.atlasView = pref.atlas_view

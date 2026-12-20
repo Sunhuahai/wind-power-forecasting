@@ -69,7 +69,7 @@ ASSETS = {p.name: p for p in WEB.iterdir() if p.suffix in {'.html', '.js', '.css
 STATIC_MIME = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.svg':'image/svg+xml',
                '.f32':'application/octet-stream'}
 DEFAULT = {'theme':'light','task':'ultra','compare':False}
-UI_PREFERENCES = {'ui':'atlas','atlas_view':'console'}
+UI_PREFERENCES = {'ui':'classic','atlas_view':'console'}
 UI_PREFERENCE_FILE = 'ui_preference.json'
 MODEL_SCRIPTS = {'/ultra-model.js': ('ultra', 'boost'), '/day-model.js': ('day', 'forest')}
 
